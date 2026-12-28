@@ -48,6 +48,24 @@ class FeatherQuilldWebSpaceController
         return ApiResponse::success(WebSpace::toDaemonConfig($space), 'OK', 200);
     }
 
+    public function listWebSpaces(Request $request): Response
+    {
+        $webNode = $request->attributes->get('quilld_node');
+        if (!is_array($webNode)) {
+            return ApiResponse::error('Invalid FeatherQuilld authentication', 'INVALID_QUILLD_AUTH', 403);
+        }
+
+        $items = [];
+        foreach (WebSpace::listByNodeId((int) $webNode['id']) as $space) {
+            $uuid = $space['uuid'] ?? null;
+            if (is_string($uuid) && $uuid !== '') {
+                $items[] = ['uuid' => $uuid];
+            }
+        }
+
+        return ApiResponse::success(['webspaces' => $items], 'OK', 200);
+    }
+
     public function getInstall(Request $request, string $uuid): Response
     {
         $webNode = $request->attributes->get('quilld_node');

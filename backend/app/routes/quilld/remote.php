@@ -46,6 +46,16 @@ return function (RouteCollection $routes): void {
 
     App::getInstance(true)->registerQuilldRoute(
         $routes,
+        'quilld-remote-webspaces',
+        '/api/quilld-remote/webspaces',
+        function (Request $request) {
+            return (new FeatherQuilldWebSpaceController())->listWebSpaces($request);
+        },
+        ['GET']
+    );
+
+    App::getInstance(true)->registerQuilldRoute(
+        $routes,
         'quilld-remote-webspace',
         '/api/quilld-remote/webspaces/{uuid}',
         function (Request $request, array $args) {
