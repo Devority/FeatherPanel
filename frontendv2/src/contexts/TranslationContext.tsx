@@ -123,9 +123,21 @@ type TranslationProviderProps = {
     children: ReactNode;
     initialLocale?: string;
     initialTranslations?: Record<string, unknown>;
+    /**
+     * True when the SSR catalog was trimmed to the public-route subset (login/status/...
+     * pages): hydrate renders correct strings for anonymous chrome, and the full catalog
+     * is fetched in the background right after mount so later authenticated routes are
+     * complete. The partial catalog must NOT be written into the localStorage cache.
+     */
+    initialTranslationsPartial?: boolean;
 };
 
-export function TranslationProvider({ children, initialLocale, initialTranslations }: TranslationProviderProps) {
+export function TranslationProvider({
+    children,
+    initialLocale,
+    initialTranslations,
+    initialTranslationsPartial,
+}: TranslationProviderProps) {
     const { settings, loading: settingsLoading } = useSettings();
     const isLocaleLocked = settings?.app_locale_lock === 'true';
     const adminLocaleDefault = normalizeLocaleCode(settings?.app_locale_default || '') || DEFAULT_LOCALE;
@@ -297,7 +309,8 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
 
     // Seed client caches from SSR so soft navigations / later boots stay warm.
     useEffect(() => {
-        if (ssrTranslations) {
+        // A trimmed public-route catalog must never replace the full cached catalog.
+        if (ssrTranslations && !initialTranslationsPartial) {
             seedClientTranslationCache(ssrLocale, ssrTranslations);
         }
 
@@ -328,6 +341,11 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
         );
         if (!hasStoredLocaleRef.current && settingsLoading && !hasCache) return;
         if (ssrCoveredLocaleRef.current !== null && ssrCoveredLocaleRef.current === locale) {
+            // SSR sent only the public-route subset: silently backfill the full catalog
+            // so authenticated screens reached later have every key available.
+            if (initialTranslationsPartial) {
+                void loadFullTranslations(locale);
+            }
             loadAvailableLanguages();
             return;
         }

@@ -261,17 +261,20 @@ export interface AppSettings {
 
 export interface CoreInfo {
     version: string;
-    upstream: string;
-    os: string;
-    php_version: string;
-    server_software: string;
-    server_name: string;
-    kernel: string;
-    os_name: string;
-    hostname: string;
     telemetry: boolean;
-    startup: string;
     request_id: string;
+    /** Only present for Mythic-authenticated callers; hidden from the public response. */
+    upstream?: string;
+    os?: string;
+    php_version?: string;
+    server_software?: string;
+    server_name?: string;
+    kernel?: string;
+    os_name?: string;
+    hostname?: string;
+    startup?: string;
+    channel?: string;
+    commit?: string | null;
 }
 
 export interface SettingsResponse {

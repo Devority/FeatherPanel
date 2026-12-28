@@ -14,6 +14,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 */
 
 import { cache } from 'react';
+import { headers } from 'next/headers';
 import { readFile, stat } from 'fs/promises';
 import path from 'path';
 import type { AppSettings, CoreInfo } from '@/types/settings';
@@ -28,8 +29,94 @@ export type ServerBootData = {
     core: CoreInfo | null;
     locale: string;
     translations: Record<string, unknown>;
+    /**
+     * True on static public routes (login, status, ...): only the namespaces anonymous
+     * chrome needs are inlined into the RSC payload and the client backfills the full
+     * catalog after hydration (see TranslationProvider).
+     */
+    translationsPartial: boolean;
     iconLibrary: IconLibrary;
 };
+
+/**
+ * Namespaces only reachable behind authentication. The shipped catalog is ~1.4 MB and
+ * was serialized into every page payload - including the anonymous login page, where it
+ * made up almost all of the >1 MB HTML. Public routes skip these namespaces; the client
+ * fetches the full catalog in the background after hydration.
+ */
+const AUTHENTICATED_ONLY_NAMESPACES = new Set([
+    'admin',
+    'admin_updates',
+    'adminWingsBackups',
+    'adminBackupSchedules',
+    'adminInactive',
+    'adminNodeAlerts',
+    'adminSecurity',
+    'adminHealth',
+    'adminServerBandwidth',
+    'adminWebsiteUptime',
+    'webSpaces',
+    'files',
+    'vds',
+    'vms',
+    'featheros',
+    'teams',
+    'servers',
+    'server',
+    'serverConsole',
+    'serverAllocations',
+    'serverActivities',
+    'serverDatabases',
+    'serverBackups',
+    'serverImport',
+    'serverFirewall',
+    'serverFastDl',
+    'serverProxy',
+    'serverSubdomains',
+    'serverSchedules',
+    'serverTasks',
+    'serverSubusers',
+    'serverStartup',
+    'serverSettings',
+    'serverCrashes',
+    'serverDevices',
+    'serverBandwidth',
+    'serverPrivateNetworks',
+    'privateNetworks',
+    'bandwidth',
+    'lifecycleHooks',
+    'keptBackups',
+    'setup_wizard',
+    'onboarding',
+    'globalSearch',
+    'chatbot',
+    'modules',
+    'activityLabels',
+    'breadcrumbs',
+    'shortcuts',
+    'impersonation',
+    'twoFactorGrace',
+    'openSource',
+]);
+
+function pickPublicNamespaces(catalog: Record<string, unknown>): Record<string, unknown> {
+    const subset: Record<string, unknown> = {};
+    for (const key of Object.keys(catalog)) {
+        if (!AUTHENTICATED_ONLY_NAMESPACES.has(key)) {
+            subset[key] = catalog[key];
+        }
+    }
+    return subset;
+}
+
+/** src/proxy.ts marks static public routes so the layout can ship a trimmed catalog. */
+async function isPublicRouteRequest(): Promise<boolean> {
+    try {
+        return (await headers()).get('x-feather-public-route') === '1';
+    } catch {
+        return false;
+    }
+}
 
 const DEFAULT_LOCALE = 'en';
 const PRIMARY_LOCALE = 'en';
@@ -194,11 +281,17 @@ export const getServerBootData = cache(
             translations = deepMerge(translations, backendLang);
         }
 
+        const translationsPartial = await isPublicRouteRequest();
+        if (translationsPartial) {
+            translations = pickPublicNamespaces(translations);
+        }
+
         return {
             settings,
             core,
             locale,
             translations,
+            translationsPartial,
             iconLibrary,
         };
     },

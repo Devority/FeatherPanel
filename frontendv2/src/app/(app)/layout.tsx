@@ -266,7 +266,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                 <SettingsProvider initialSettings={boot.settings} initialCore={boot.core}>
                     <ThemeProvider>
                         <PluginUiProvider>
-                            <TranslationProvider initialLocale={boot.locale} initialTranslations={boot.translations}>
+                            <TranslationProvider
+                                initialLocale={boot.locale}
+                                initialTranslations={boot.translations}
+                                initialTranslationsPartial={boot.translationsPartial}
+                            >
                                 <Suspense fallback={null}>
                                     <AnalyticsScript />
                                 </Suspense>
