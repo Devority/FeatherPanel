@@ -14,6 +14,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 */
 
 import { Server } from 'lucide-react';
+import { EmptyState as FeatherEmptyState } from '@/components/featherui/EmptyState';
 
 interface EmptyStateProps {
     searchQuery: string;
@@ -22,12 +23,10 @@ interface EmptyStateProps {
 
 export function EmptyState({ searchQuery, t }: EmptyStateProps) {
     return (
-        <div className='flex flex-col items-center justify-center py-24 text-center'>
-            <Server className='text-muted-foreground/30 mb-6 h-20 w-20' />
-            <h3 className='mb-2 text-2xl font-bold'>{t('servers.noServersFound')}</h3>
-            <p className='text-muted-foreground max-w-md'>
-                {searchQuery ? t('servers.adjustFilters') : t('servers.getStarted')}
-            </p>
-        </div>
+        <FeatherEmptyState
+            icon={Server}
+            title={t('servers.noServersFound')}
+            description={searchQuery ? t('servers.adjustFilters') : t('servers.getStarted')}
+        />
     );
 }

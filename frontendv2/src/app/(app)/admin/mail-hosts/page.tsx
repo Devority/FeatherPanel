@@ -15,6 +15,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import axios from 'axios';
@@ -25,9 +26,10 @@ import { PageHeader } from '@/components/featherui/PageHeader';
 import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable, type ResourceBadge } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Select } from '@/components/ui/select-native';
 import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -100,6 +102,7 @@ export default function AdminMailHostsPage() {
     const [externalForm, setExternalForm] = useState(externalEmptyForm);
     const [busy, setBusy] = useState(false);
     const [ensuringNodeId, setEnsuringNodeId] = useState<number | null>(null);
+    const [loadError, setLoadError] = useState<string | null>(null);
 
     const load = useCallback(async () => {
         setLoading(true);
@@ -111,8 +114,9 @@ export default function AdminMailHostsPage() {
             setRows((hostsRes.data?.data?.hosts || []) as MailHostRow[]);
             const rawNodes = (nodesRes?.data?.data?.web_nodes || nodesRes?.data?.data?.nodes || []) as WebNodeOption[];
             setNodes(rawNodes);
+            setLoadError(null);
         } catch (err) {
-            toast.error(getApiErrorMessage(err, t, 'admin.mailHosts.loadFailed'));
+            setLoadError(getApiErrorMessage(err, t, 'admin.mailHosts.loadFailed'));
         } finally {
             setLoading(false);
         }
@@ -206,7 +210,7 @@ export default function AdminMailHostsPage() {
         }
     };
 
-    const isEmpty = !loading && rows.length === 0 && nodesWithoutMail.length === 0;
+    const isEmpty = !loading && !loadError && rows.length === 0 && nodesWithoutMail.length === 0;
 
     return (
         <div className='space-y-6'>
@@ -226,11 +230,61 @@ export default function AdminMailHostsPage() {
                 <TableSkeleton count={3} />
             ) : (
                 <>
-                    <Alert className='border-primary/20 bg-primary/5'>
-                        <CheckCircle2 className='text-primary h-4 w-4' />
+                    <Alert>
+                        <CheckCircle2 className='text-primary' />
                         <AlertTitle>{t('admin.mailHosts.autoTitle')}</AlertTitle>
                         <AlertDescription>{t('admin.mailHosts.autoHint')}</AlertDescription>
                     </Alert>
+
+                    <PageCard
+                        title={t('admin.mailHosts.helpTitle')}
+                        description={t('admin.mailHosts.helpHint')}
+                        icon={Wrench}
+                    >
+                        <div className='space-y-4 text-sm'>
+                            <details className='border-border/60 rounded-lg border p-3' open>
+                                <summary className='cursor-pointer font-semibold'>
+                                    {t('admin.mailHosts.helpCaseA')}
+                                </summary>
+                                <ol className='text-muted-foreground mt-2 list-decimal space-y-1 pl-5'>
+                                    <li>{t('admin.mailHosts.helpA1')}</li>
+                                    <li>{t('admin.mailHosts.helpA2')}</li>
+                                    <li>{t('admin.mailHosts.helpA3')}</li>
+                                    <li>{t('admin.mailHosts.helpA4')}</li>
+                                    <li>{t('admin.mailHosts.helpA5')}</li>
+                                </ol>
+                                <p className='text-muted-foreground mt-2 text-xs'>
+                                    {t('admin.mailHosts.helpAPitfalls')}
+                                </p>
+                            </details>
+
+                            <details className='border-border/60 rounded-lg border p-3'>
+                                <summary className='cursor-pointer font-semibold'>
+                                    {t('admin.mailHosts.helpCaseB')}
+                                </summary>
+                                <ol className='text-muted-foreground mt-2 list-decimal space-y-1 pl-5'>
+                                    <li>{t('admin.mailHosts.helpB1')}</li>
+                                    <li>{t('admin.mailHosts.helpB2')}</li>
+                                    <li>{t('admin.mailHosts.helpB3')}</li>
+                                    <li>{t('admin.mailHosts.helpB4')}</li>
+                                    <li>{t('admin.mailHosts.helpB5')}</li>
+                                </ol>
+                                <p className='text-muted-foreground mt-2 text-xs'>
+                                    {t('admin.mailHosts.helpBPitfalls')}
+                                </p>
+                            </details>
+
+                            <a
+                                className='text-primary inline-flex items-center gap-1 text-xs hover:underline'
+                                href='https://github.com/MythicalLTD/FeatherQuilld/blob/master/docs/mail-backends.md'
+                                target='_blank'
+                                rel='noreferrer'
+                            >
+                                <ExternalLink className='h-3 w-3' />
+                                {t('admin.mailHosts.helpDocs')}
+                            </a>
+                        </div>
+                    </PageCard>
 
                     {nodesWithoutMail.length > 0 && (
                         <PageCard
@@ -238,7 +292,7 @@ export default function AdminMailHostsPage() {
                             description={t('admin.mailHosts.setupHint')}
                             icon={Server}
                         >
-                            <div className='space-y-3'>
+                            <ResourceTable>
                                 {nodesWithoutMail.map((node) => (
                                     <ResourceCard
                                         key={node.id}
@@ -267,7 +321,7 @@ export default function AdminMailHostsPage() {
                                         }
                                     />
                                 ))}
-                            </div>
+                            </ResourceTable>
                         </PageCard>
                     )}
 
@@ -277,7 +331,7 @@ export default function AdminMailHostsPage() {
                             description={t('admin.mailHosts.builtinHint')}
                             icon={Mail}
                         >
-                            <div className='space-y-3'>
+                            <ResourceTable>
                                 {builtinHosts.map((row) => (
                                     <ResourceCard
                                         key={row.id}
@@ -334,7 +388,7 @@ export default function AdminMailHostsPage() {
                                                     type='button'
                                                     variant='ghost'
                                                     size='sm'
-                                                    className='text-destructive hover:bg-destructive/10 hover:text-destructive'
+                                                    className='hover:bg-destructive/10 hover:text-destructive'
                                                     title={t('common.delete')}
                                                     onClick={() => void removeHost(row.id)}
                                                 >
@@ -344,7 +398,7 @@ export default function AdminMailHostsPage() {
                                         }
                                     />
                                 ))}
-                            </div>
+                            </ResourceTable>
                         </PageCard>
                     )}
 
@@ -354,7 +408,7 @@ export default function AdminMailHostsPage() {
                             description={t('admin.mailHosts.externalHint')}
                             icon={Mail}
                         >
-                            <div className='space-y-3'>
+                            <ResourceTable>
                                 {externalHosts.map((row) => (
                                     <ResourceCard
                                         key={row.id}
@@ -371,7 +425,7 @@ export default function AdminMailHostsPage() {
                                                 type='button'
                                                 variant='ghost'
                                                 size='sm'
-                                                className='text-destructive hover:bg-destructive/10 hover:text-destructive'
+                                                className='hover:bg-destructive/10 hover:text-destructive'
                                                 title={t('common.delete')}
                                                 onClick={() => void removeHost(row.id)}
                                             >
@@ -380,9 +434,13 @@ export default function AdminMailHostsPage() {
                                         }
                                     />
                                 ))}
-                            </div>
+                            </ResourceTable>
                         </PageCard>
                     )}
+
+                    {loadError && rows.length === 0 ? (
+                        <ErrorState message={loadError} onRetry={() => void load()} />
+                    ) : null}
 
                     {isEmpty ? (
                         <EmptyState
@@ -460,6 +518,7 @@ export default function AdminMailHostsPage() {
                                             <Input
                                                 id='mail-ext-key'
                                                 type='password'
+                                                data-fp-sensitive=''
                                                 value={externalForm.provision_api_key}
                                                 onChange={(e) =>
                                                     setExternalForm({
@@ -506,6 +565,7 @@ export default function AdminMailHostsPage() {
                                             <Label htmlFor='mail-ext-imap'>{t('admin.mailHosts.form.imapHost')}</Label>
                                             <Input
                                                 id='mail-ext-imap'
+                                                data-fp-sensitive=''
                                                 value={externalForm.imap_host}
                                                 onChange={(e) =>
                                                     setExternalForm({
@@ -520,6 +580,7 @@ export default function AdminMailHostsPage() {
                                             <Label htmlFor='mail-ext-smtp'>{t('admin.mailHosts.form.smtpHost')}</Label>
                                             <Input
                                                 id='mail-ext-smtp'
+                                                data-fp-sensitive=''
                                                 value={externalForm.smtp_host}
                                                 onChange={(e) =>
                                                     setExternalForm({
@@ -545,6 +606,7 @@ export default function AdminMailHostsPage() {
                     </PageCard>
                 </>
             )}
+            <AdminPageTips page='mail-hosts' />
         </div>
     );
 }

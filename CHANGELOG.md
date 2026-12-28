@@ -1,5 +1,373 @@
 # Changelog
 
+## v1.6.0 STABLE
+
+### Added
+- Schedules 2.0: programmable steps (variables, if / else if / else, wait for state or console line with regex captures, HTTP requests, file write / copy / delete / compress / download / edit, startup variables), weekly cron presets, resource and state run conditions, and a step-by-step run history. by @nayskutzu
+- File editor gets File History (revisions, diff, restore) and optional live collaborative editing; the console gets a Command Snippets bar and an install stop button; wings_rs servers get trash entry details, backup browsing and live daemon feature detection. by @nayskutzu
+- Admin → Servers can filter the server list by status (online, offline, suspended, needs reconciliation, active) with a count per status. (#548) by @nayskutzu
+- WebSpace settings get an optional **Performance** card for WebP/AVIF image optimization and cache headers. by @nayskutzu
+- Server creation can pick the least loaded node automatically. by @nayskutzu
+- A new server can be created from a kept backup. by @nayskutzu
+- Spells keep a version history with update preview, pin and rollback. by @nayskutzu
+- Nodes get an optional **Allocation firewall** card that opens the host firewall for allocations assigned to a server (FeatherWings only).
+- Node visibility: a role or an admin can be limited to selected Wings, VM and web nodes; nodes outside the selection, and the servers, allocations and database hosts tied to them, are no longer listed or reachable for that admin. (#560) by @Vider06
+- Servers and VDS can be marked as **System**: owned by the panel instead of a user, managed only by admins, with a System badge and filter in the admin lists. by @nayskutzu
+- Default roles can be deleted, with anti-lockout safeguards (last role, own role, last admin.root role, registration default, moving assigned users) and permission hierarchy checks for role changes. by @nayskutzu
+- API keys can be limited to selected permissions, an expiration date and an IP allowlist, and show when and from where they were last used; existing keys keep working unchanged. by @nayskutzu
+- **Teams**: share servers, VDS and WebSpaces with a group of users through ranked roles and presets, member invites by username (several at once, expiring after 30 days, can be sent again), adding several servers at once with live status, VDS and WebSpace permissions in roles, and a team activity feed filtered by member or event type; shared servers show a team badge. by @nayskutzu
+- Spell configurations: scoped overrides (config files, startup, image, variables, features) for selected realms, spells, locations or nodes, with a preview; and custom Git repositories that sync egg files for browsing, import and update. by @nayskutzu
+- Feature flags (Admin → Settings → Servers, all on by default): node viewer tabs, node daemon health, node diagnostics, node system logs, user node viewer (status page), database table browser, file history, live collaborative editing, command snippets, crash history, teams and server groups. A disabled feature is hidden in the UI and its API answers `FEATURE_DISABLED`. by @nayskutzu
+- Server databases get a table browser (for users who may see the database password), dashboard server groups are saved to the account, admins can map OAuth / OIDC claims to roles and retry failed backup deletions in bulk, and new password hashes use Argon2id (existing bcrypt passwords keep working and upgrade on sign-in). by @nayskutzu
+- Servers get a **Crash history** page (latest 100 crashes with exit code, out of memory badge and console log) and per-server crash settings that inherit from the spell, subusers can get hidden file patterns, and admins can pass host devices such as `/dev/net/tun` into servers from **Admin → Devices**. by @nayskutzu
+- **Private networks** (FeatherProxy): an encrypted WireGuard mesh between FeatherWings nodes with private Docker networks, internal DNS (`<alias>.<network>.internal`), allow/deny rules and L4 proxies with optional PROXY protocol v2. Admins enable nodes and manage networks under **Admin → Private networks**; users and teams (new `team.networks.manage` permission) can run their own networks, servers join from their settings page or automatically through spell configurations. Needs the FeatherProxy agent on the node; nothing changes until a node is enabled. by @nayskutzu
+- Mailkube can deliver panel mail through its HTTP API in the async runner, or through the new Mailkube (SMTP) preset. by @walidtra
+
+### Improved
+- The node edit page header shows the node name: "Edit Node - <name>" and "Edit the selected node - <name>".
+- The admin Edit User page is more compact and shows resource counts, linked sign-in methods, account dates and addresses in one view, with a Web spaces tab. by @nayskutzu
+
+### Fixed
+- API keys follow their stored scopes, and only keys created before v1.6.0 can still sign in with their public key (deprecated: shown on the API keys page, can be turned off per key or for the whole panel). (#558) by @redstonerthebest
+- Subusers without startup read no longer receive startup details, and owners keep access after a server transfer. (#556) by @Vider06
+- VM create and reinstall task results no longer include access credentials for anyone but the VM owner. (#556) by @Vider06
+- Plugin setting saves and deletes keep a transaction the caller already opened; a save that starts its own transaction is retried when MariaDB reports a changed row. (#553, #556) by @Vider06
+- Changing the language no longer resets the plugin detail page to the Overview tab. (#553) by @Vider06
+- Allocation firewall syncs skip the rest of an offline node, and Sync now pushes the saved settings first.
+- At the allocation limit, admins can select a free allocation to replace the current default without losing any additional allocations.
+- The database hosts page explains dedicated database servers, and PostgreSQL user passwords are quoted through the connection. (#549) by @nayskutzu
+- Builder Studio pages render natively, with working tables, filters, detail panels and row installs. by @nayskutzu
+- Spell version updates and rollbacks are refused when the spell changed after the preview. by @nayskutzu
+- Automatic node selection rejects invalid node lists and handles nodes at their overallocation limit. by @nayskutzu
+- Deleting a server with kept backups is consistent when the node cannot be reached. by @nayskutzu
+- Custom variables can no longer take a name the new spell defines. by @nayskutzu
+- Schedule tasks are skipped when their subuser no longer holds the permission they need. by @nayskutzu
+- A reinstalled VDS keeps the network bridge of the VM it replaces instead of falling back to vmbr0. (#563)
+- Crash emails are only sent for a server the panel had as running or starting, at most once per 30 minutes per server, and plugin actions in Recent Activity read as plain sentences. by @nayskutzu
+
+
+## v1.5.7 STABLE
+
+### Fixed
+- Admin → Plugins shows a working addon as Active even if an earlier error is still in its health log. by @nayskutzu
+- A successful plugin load no longer resets the failure count used to stop a repeatedly failing addon. by @nayskutzu
+- Only failures close together count toward automatically stopping an addon. by @nayskutzu
+- Addons that were stopped after a "PHP syntax check failed" message are checked again and switched back on automatically. Syntax checks now run inside PHP instead of starting a separate process, so installed addons load reliably on busy panels and in Docker. by @nayskutzu
+- Restoring addons stopped by that check ignores helper scripts that call `exit`. by @nayskutzu
+
+## v1.5.6 STABLE
+
+### Added
+- Plugin Builder template gallery and full plugin coverage: mail templates, frontend assets, UI hooks, plus ready-made server stats, ticket form, webhook notifier and player list plugins. by @nayskutzu
+- Plugin Builder page designer: a visual canvas of shadcn components with data binding to routes or logic graphs, a native in-panel preview, and device widths. by @nayskutzu
+- Plugin Builder logic graphs: a node canvas with if/else, loops, data nodes and actions, plus a test run that shows each step. by @nayskutzu
+- Broken plugins are skipped automatically so core pages and `/api/system/settings` keep working, with health details and a retry action in Admin → Plugins. by @nayskutzu
+- Visual drag-and-drop Plugin Builder in Admin → Dev → Plugins, with live preview, install, and .fpa export. by @nayskutzu
+- Plugin iframe SDK, enable/disable, pending-migration runner, clean uninstall, and custom plugin permissions. by @nayskutzu
+- Plugin event filters, safer listeners, select and per-server settings, and Admin plugin health diagnostics. by @nayskutzu
+- Plugin settings, health diagnostics, and event filter follow-ups. by @nayskutzu
+- Reusable mail components that update every template that uses them. by @nayskutzu
+- WebSpace AI copilot for DNS, WAF, SSL, deploys, backups and files (read + actions). by @nayskutzu
+- Unified status page: web nodes, VDS nodes, sanitized incidents, and location map. by @nayskutzu
+- Import Pelican eggs (PLCN_v1–v3) as spells, including from URL. by @nayskutzu
+- Live CPU/RAM/disk usage on Admin → Servers and Nodes → Status. by @nayskutzu
+- Start / Restart / Stop / Kill controls in the server sidebar. by @nayskutzu
+- External IDs for VDS and WebSpaces (billing lookups). by @nayskutzu
+- Admin webhooks for panel events (HMAC signed, queued, delivery log). by @nayskutzu
+
+### Improved
+- Mail templates use a clean monochrome layout, with reusable components in the visual builder. by @nayskutzu
+- Mail templates: visual builder, placeholder picker, live preview, and cleaner default layouts. by @nayskutzu
+
+### Fixed
+- Plugin Builder preview follows the panel light or dark theme, and the Logic tab no longer shows a missing-resource toast when opening the native preview. by @nayskutzu
+- Plugin listener failures are attributed to the plugin that registered them, quarantined listeners are skipped for the rest of the request, plugin routes keep valid results, and syntax checks use a PHP CLI. by @nayskutzu
+- Plugin Builder default drafts and editor controls produce valid plugins, schema changes apply on update, and public routes stay limited to public data. by @nayskutzu
+- Mail component edits keep HTML, keys, and previews consistent. by @nayskutzu
+- Mail template editor keeps previews, copy names, and links consistent after save. by @nayskutzu
+- Mail template preview and save keep HTML edits, unique copy names, and filled-in server links. by @nayskutzu
+- Saves of the same file from the editor run in order. by @nayskutzu
+- File editor tabs no longer show or save another tab's content after switching; Cancel now asks about unsaved edits and closes the tab. by @nayskutzu
+- User external ID `0` lookup, validation, and concurrent conflict handling. by @nayskutzu
+- Lighter admin user details; mail body loaded on demand. by @nayskutzu
+- Async runner respects `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD`. by @nayskutzu
+- Server/user create returns 201 even if welcome email or plugins fail. by @nayskutzu
+- User external IDs accept text (up to 191 chars), not only numbers. by @nayskutzu
+- Admin VDS edits and disk resize now persist on the instance. by @nayskutzu
+- Docker images pinned to PHP 8.5. by @nayskutzu
+- Schedule, AI, and SFTP permissions aligned; sessions close on revoke. by @nayskutzu
+- WebSpace DNS-with-token works without panel mail; clearer errors. by @nayskutzu
+- Console network chart shows separate download and upload lines. by @nayskutzu
+- Stricter database names; schedule run/enable needs every task permission. by @nayskutzu
+- Multi-task schedules no longer block cron or repeat the first task. (#483) by @nayskutzu
+- File manager no longer doubles folder paths on fast clicks. by @nayskutzu
+- Billing external IDs safer under retries and bad requests. by @nayskutzu
+- Backend CI waits for MariaDB before migrations. by @nayskutzu
+- CI enforces lint/PHPStan; frontend Playwright smoke tests. by @nayskutzu
+
+## v1.5.5 STABLE
+
+### Added
+- Observability: Prometheus metrics, health probes, JSON logs, optional Loki push. by @nayskutzu
+- Re-auth for sensitive actions; panel-wide per-route rate limits. by @nayskutzu
+- Daemon health badges and live metrics on admin nodes / web nodes. by @nayskutzu
+- WebSpace mail DNS via customer API token (Cloudflare, Hetzner, IONOS, DO, deSEC). (#473) by @Crackhead-gsk
+
+### Improved
+- Shared HTML-safe mail template renderer; sandboxed mail previews. by @nayskutzu
+- Stricter CSP / CORS defaults; cookie API writes require panel Origin. by @nayskutzu
+- Quieter shared suspended layout for servers, VDS, and WebSpaces. by @nayskutzu
+- Sign-in rules aligned for SFTP keys, Discord, and LDAP. by @nayskutzu
+
+### Fixed
+- Admin 403 responses no longer leak the full user object. by @nayskutzu
+- Ticket attachments force download; SVG blocked; content matches extension. by @nayskutzu
+- Mail DNS-with-token works for redirect domains. (Fixes #476, #479) by @nayskutzu and @Crackhead-gsk
+- Mail DNS-with-token retries provider rate limits (HTTP 429). (#475) by @Crackhead-gsk
+- IDN WebSpace domains stored as Punycode. (#472) by @Crackhead-gsk
+- Unsuspend mail `{unsuspension_time}`; test mail encodes username/email. by @nayskutzu
+
+## v1.5.4 STABLE
+
+### Added
+- Node status map with optional lat/lng and panel→Wings latency. by @nayskutzu
+- Admin impersonation allows writes (audit logged; deletion still blocked). by @nayskutzu
+- Optional AI helper in file editor and crash console (suggests diffs only). by @nayskutzu
+- PWA Web Push for inbox events when PWA is enabled. by @nayskutzu
+- MCP admin tools mirror `/api/admin/*` for keys with `admin.*`. by @nayskutzu
+- Live activity feed on user dashboard and admin home (Mercure). by @nayskutzu
+
+### Improved
+- Faster phpMyAdmin sign-on (direct 302, less bridge copying). by @nayskutzu
+
+### Fixed
+- Suspend/unsuspend syncs state to Wings. (#461) by @nayskutzu
+- VDS cloud-init uses the IP pool CIDR, not always `/24`. (#460) by @nayskutzu
+- phpMyAdmin no longer redirects to the demo host when `APP_URL` is unset. (#462) by @nayskutzu
+- OAuth sign-in `OAuthStateCookie` class load failure. (#459) by @nayskutzu
+- Webmail uses `app_url` config key correctly. (#448) by @nayskutzu
+- Webmail SSO works when optional mailbox fields are missing. (#449) by @nayskutzu
+
+## v1.5.3 STABLE
+
+### Added
+- FrankenPHP auto-sizing fixed for low-RAM hosts (no more single-worker starvation). by @nayskutzu
+- WebSpaces: invite links, schedule calendar, backup retention, push-to-deploy. by @nayskutzu
+- Web hosting notifications and analytics graphs. by @nayskutzu
+- Multi-provider outbound mail (Resend, SendGrid, SES, SMTP, and more). by @nayskutzu
+- VDS Boot page: boot order, host ISO library, My ISOs. by @nayskutzu
+- Per-node VDS ISO / rescue settings. by @nayskutzu
+- Admin Proxmox host firewall on VDS nodes. by @nayskutzu
+- Extra VNC keys on the embedded VDS console. by @nayskutzu
+- Granular admin permissions for nodes, web, VDS, mail/DNS, packages, audit. by @nayskutzu
+- Source installer FeatherTail / Proxmox host agent path. by @nayskutzu
+- Bring-your-own backup storage (S3, Google Drive, Dropbox, OneDrive, SFTP, WebDAV). by @nayskutzu
+- Working S3 multipart backups with presigned uploads. by @nayskutzu
+- Resumable chunked uploads for server and WebSpace files. by @nayskutzu
+- Email / Discord notifications for server events. (#352) by @nayskutzu
+- Backup schedule calendar, maintenance mode, Ctrl+K palette. (#354–#356) by @nayskutzu
+- Admin Security center and System health pages. (#357–#358) by @nayskutzu
+- View-as-user impersonation (read-only) and role presets. (#359) by @nayskutzu
+- Per-server resource graphs and high-usage alerts. (#360) by @nayskutzu
+- Crash detection with last console lines; per-server auto-restart toggle. (#361) by @nayskutzu
+- Subuser invite links with permission presets. (#362) by @nayskutzu
+- Reset alt detection for all users. (#342) by @nayskutzu
+- FeatherOS native server window and close animation. (#343–#344) by @nayskutzu
+- FeatherWings node options: fail install on error, CPU shares, key push, disk I/O. (#363) by @nayskutzu
+- Server transfers restore power state on the new node. by @nayskutzu
+- Premium clarified as optional donation; Hack Club HCB donation card. (#370) by @nayskutzu
+- Plugin conf.yml defaults / required settings. (#365) by @nayskutzu
+- Google and GitHub SSO next to Discord / OIDC. by @nayskutzu
+- Node alerts (unreachable, disk, failed backups). by @nayskutzu
+- Inactive server cleanup and per-user disk quotas. by @nayskutzu
+- Require 2FA for admins; user sessions tab. by @nayskutzu
+- Ctrl+K upgrades: commands, file search, scopes. (#424) by @nayskutzu
+
+### Improved
+- Clearer settings editor change tracking. by @nayskutzu
+- Much faster admin audit log filters. by @nayskutzu
+- WebSpace files and hosting pages match redesigned server UI. by @nayskutzu
+- VDS ISO flow, VNC reconnect, and firewall page polish. by @nayskutzu
+- Email settings UX and VDS settings search. by @nayskutzu
+- Bounded Docker memory use; dropped FrankenPHP file watcher. (#338, #341) by @nayskutzu
+- API reference, search bars, setup wizard, and debug console refresh. by @nayskutzu
+- Mobile / accessibility polish across lists, safe areas, and auth screens. by @nayskutzu
+- Panel visual polish: skeletons, cards, console, toasts, empty states, bottom nav. by @nayskutzu
+- Shared AdminListToolbar; admin dashboard stat tiles. by @nayskutzu
+- File manager / editor header and bulk-selection bar polish. by @nayskutzu
+- PHPUnit tests for `IpAddressMatcher`. (#373) by @Devority
+
+### Fixed
+- Async runner glibc mismatch on Debian Trixie. by @nayskutzu
+- Spell editor, sessions, node status, and file manager mobile layout. by @nayskutzu
+- FeatherOS icon overlap; audit log date filters. by @nayskutzu
+- Node alerts no longer skip out-of-order failed backups. by @nayskutzu
+- WebSpace console 404 spam; Users permission empty state. by @nayskutzu
+- Backup storage counts, Dropbox hash verify, SFTP host key UX. by @nayskutzu
+- Domain-in-use returns 409; migrations stop on any failed statement. by @nayskutzu
+- Web hosting permission and WAF validation hardening. by @nayskutzu
+- Container OOM / double cron; alt detection IP links. (#338, #342) by @nayskutzu
+- Setup wizard translations; FeatherOS menu / console / sidebar bugs. by @nayskutzu
+- Crash detection and Wings auto-start / auto-restart settings. (#361) by @nayskutzu
+- FeatherOS theme preference; plugin CLI / Cron loading. (#365) by @nayskutzu
+- VDS VNC proxy on all setups; Admin WebSpace domains sync. (#408) by @Devority
+
+### Security
+- Logout is POST/DELETE only (GET no longer signs you out). by @nayskutzu
+- 2FA codes cannot be reused. by @nayskutzu
+- Non-subusers are no longer treated as server owners. by @nayskutzu
+- Secrets redacted from panel logs. by @nayskutzu
+- Policy-required 2FA cannot be turned off in account settings. by @nayskutzu
+- Audit CSV formula injection fixed; literal search wildcards. by @nayskutzu
+- FeatherOS trash access check enforced. by @nayskutzu
+- Discord / OAuth hand-off tokens bound to the finishing browser. by @nayskutzu
+- Full-server backups check storage destination ownership. by @nayskutzu
+- OAuth state cookie + lifecycle hook SSRF hardening. by @nayskutzu
+- Non-root admins cannot manage root accounts or custom roles. (#371) by @redstonerthebest
+- Granting / impersonating `admin.root` restricted. (#371) by @redstonerthebest
+- File transfer and VDS backup/subuser access checks. (#371) by @redstonerthebest
+- Lifecycle hooks block private/loopback callback URLs. (#371) by @redstonerthebest
+- Optional disable of public-key API client auth. (#371) by @nayskutzu
+- Malformed CIDR masks no longer match-all. (#406) by @Devority
+- Daemon token checks use `hash_equals`. (#407) by @Devority
+
+### Notes
+- Breaking: lifecycle hooks / server-mode callbacks need public https URLs.
+- Breaking: granular admin permissions replace broad `admin.nodes.*` coverage (migrations copy grants).
+- Breaking: VDS ISO / rescue settings move to each VDS node.
+
+## v1.5.2 STABLE
+
+### Security
+
+- Bumped the Docker base image from `dunglas/frankenphp:1.13.1-php8.5` (PHP 8.5.11) to `dunglas/frankenphp:1.13.2-php8.5` (PHP 8.5.12), which is the FrankenPHP security release that actually ships the PHP2Shell fixes (CVE-2026-109618 / CVE-2026-109619). Also pinned the OCI image to the same tag. by @nayskutzu
+
+### Added
+
+- First-install setup wizard Modules step now also lets you toggle Ticket system, Knowledge base, and Status page (alongside Game servers, Web hosting, and Virtual servers). by @nayskutzu
+- Server and VDS expiry dates set by admins are now visible to users on the console header, settings, server/VM lists, and dashboard rows (with a warning style when expiry is within 7 days).
+
+### Improved
+
+- Moved CI/CD workflows back from Blacksmith to GitHub-hosted runners (`ubuntu-latest` / `ubuntu-24.04-arm`), with standard Buildx + `pull: true` so Docker base-image updates are not stuck behind sticky Blacksmith caches. by @nayskutzu
+
+### Fixed
+
+- Frontend Docker image no longer crash-loops on missing `@swc/helpers/_/_interop_require_default` (Next standalone omitted the CJS `_/` helpers; Caddy returned 502). The post-build helper copy now ships the full `@swc/helpers` package, including both `_/` and `esm/`. by @nayskutzu
+- Reverted shared frontend CI artifact packaging (it broke pnpm symlinks in standalone and caused `@next/env` MODULE_NOT_FOUND). Frontend images are built again with the full multi-stage Dockerfile per architecture. by @nayskutzu
+- API Bearer auth again accepts the public API key by default (as before v1.5.0), so SSO/billing calls such as `POST /api/admin/users/{uuid}/sso-token` no longer return `INVALID_API_KEY` when a valid public key is used. Private keys are still preferred; set `api_clients_allow_public_key_auth=false` to require private keys only. by @nayskutzu
+
+## v1.5.1 STABLE
+
+### Security
+
+- Patched critical PHP RCE vulnerabilities CVE-2026-109618 and CVE-2026-109619 ("php2shell") by pinning the Docker base image to `dunglas/frankenphp:1.13.1-php8.5` and disabling `session.upload_progress` in the container PHP config as defense-in-depth against the upload-progress use-after-free path. by @nayskutzu
+
+### Improved
+
+- Stripped AI-looking glow decoration across the UI: purple blur orbs, primary wash gradients on heroes and cards, status/selection bloom shadows, and decorative empty-state glows. Surfaces now use flat borders and solid backgrounds. by @nayskutzu
+- Removed the dashboard "What's new" announcement card next to the greeting (it duplicated the notification bell). Greeting is full-width. by @nayskutzu
+- Retired the dot-grid (`pattern`) background option. Existing pattern prefs migrate to solid; light mode falls back to solid instead of dots. by @nayskutzu
+
+### Fixed
+
+- Banned IPs list no longer nests inside itself on desktop (which pushed the table into the wrong columns when there were multiple bans), and long IPv6 addresses wrap inside the name column instead of overflowing. by @nayskutzu
+- First-install setup wizard: **Add a node** / **View nodes** no longer bounce back to `/setup` (SetupGate required defer before leaving for admin). Skipping the infrastructure step now completes setup the same way **Finish** does, so done-step links work. by @nayskutzu
+- FeatherOS desktop widgets: **Edit Widgets** stays on until **Done**; leaving the widgets panel with the mouse no longer exits edit mode. by @nayskutzu
+
+## v1.5.0 STABLE
+
+### Added
+
+- Added FeatherOS, a browser desktop workspace for managing servers, files, notes, transfers, backups, databases, logs, schedules, terminals, settings, and other panel tools from one place. by @nayskutzu
+- Added a redesigned user dashboard with a greeting hero, server overview, customizable widgets, arrange mode, saved layout preferences, 24-hour resource history, sparklines, trends, and an improved responsive layout. by @nayskutzu
+- Added admin KPI analytics with date ranges, growth, capacity, top consumers, and infrastructure/server/user views. by @nayskutzu
+- Added an admin audit log with searchable activity history and detailed records for administrative actions. by @nayskutzu
+- Added a first-install setup wizard and a setup checklist for new nodes. by @nayskutzu
+- Added a notifications centre in the top bar with an in-panel notification inbox and unread state. by @nayskutzu
+- Added per-device account sessions, including the ability to sign out one device or all other devices. by @nayskutzu
+- Added a guided onboarding tour for new users. by @nayskutzu
+- Added configurable Game, Web Hosting, and VDS modules with module badges and admin controls. by @nayskutzu
+- Added bulk server actions for start, stop, restart, kill, and reinstall. by @nayskutzu
+- Added a shared server-list data table with sorting, filtering, pagination, and consistent layouts across server lists.
+- Added a new file manager with redesigned browsing, breadcrumbs, thumbnails, file information, quick access, bulk actions, trash improvements, file templates, and transfer progress. by @nayskutzu
+- Added cross-server file copy and move with transfer tracking and notifications. by @nayskutzu
+- Added shared admin table layouts and redesigns across users, servers, nodes, roles, API keys, tickets, plugins, mail, knowledgebase, databases, updates, and remaining admin pages. by @nayskutzu
+- Added admin breadcrumbs, section-aware command palette entries, helpful empty states, node setup checklists, and improved server creation defaults and review flow.  by @nayskutzu
+- FrankenPHP worker mode is now the default for `/api/*`: the backend boots once per worker and serves requests from memory (about 2x the throughput and half the latency of classic mode in our benchmark). Chatbot streams and downloads run in a separate small pool; phpMyAdmin, webmail and addon PHP files stay classic. Plugin installs/removals and `.env` changes restart the workers automatically. Set `FRANKENPHP_WORKER=false` to go back to classic mode. Also new: `/api/system/health` for container health checks, a bounded web `memory_limit` (`PHP_MEMORY_LIMIT`, default 512M) and FrankenPHP thread limits (`FRANKENPHP_MAX_THREADS`, `FRANKENPHP_MAX_WAIT_TIME`). by @nayskutzu
+- Live updates: FrankenPHP's built-in Mercure hub pushes server, backup, notification and WebSpace changes to the browser over one event stream per tab (`/api/mercure`), so these pages refresh right away instead of polling every 5-10 seconds. Subscribers get a short-lived token from `POST /api/user/realtime/token` that only covers topics they can access. Keys are generated on first start; set `FEATHERPANEL_MERCURE=off` to turn it off. Without a hub (php-fpm, `php -S`) the pages keep polling as before. by @nayskutzu
+- Faster API: the compiled route table is cached on disk and the routes are only built when it is stale (about 3.2 ms to 0.6 ms per boot), the admin user and server lists no longer run a query per row (211 to 6 and 410 to 10 queries for 50 rows, about 4x and 5x the throughput), new indexes for the activity, server activity and backup lists, one shared database connection per request, `zend.assertions` off and faster response compression (zstd, brotli level 4). by @nayskutzu
+- Source installer and updater: the backend now runs on FrankenPHP (worker mode, Mercure, OPcache) as the `featherpanel-backend` service on `127.0.0.1:8721` behind nginx, installed from the official FrankenPHP packages with all extensions FeatherPanel uses. Updates move existing nginx + php-fpm installs over automatically and roll back if FrankenPHP does not start (`FEATHERPANEL_BACKEND=fpm` keeps php-fpm). Settings live in `/etc/featherpanel/backend.env`. by @nayskutzu
+- Privacy mode: one switch in the top bar, the user menu and Preferences hides IP addresses, ports, hostnames, emails, API keys, SFTP details, database credentials, node addresses and Wings tokens across the user and admin areas. Hidden values show `••••••••` and can be revealed with a click; sensitive inputs are masked until focused. It is stored per account and replaces the hide-IP switch from #258, so accounts that already hid IPs keep it on and the admin default still applies. by @nayskutzu
+- Unsaved changes bar (Discard / Save with a leave-page warning) on every full-page form with a save button: admin users, nodes, spells, roles, webplates, VDS and web nodes, knowledgebase articles, plugin settings and plugin editor, backup schedules and Wings backup policies/destinations, rate limits, AI agent settings, and their create pages; server and webspace schedules and tasks, server database creation, webspace settings and VDS hardware settings. Forms in side panels and dialogs (locations, realms, mail templates, notifications, translations, database hosts, subuser permissions) keep their own Save button and now ask before closing with edits. The server creation wizard warns before leaving. by @nayskutzu
+- New `user.api_keys.create` role permission: lets a role create personal API keys (including MCP keys) when "Allow users to create API keys" is turned off panel-wide. by @nayskutzu
+- Compact server console: slim page header with address chip, server hero with status, address, uptime and node chips, a full-height console with a single-row toolbar (filters, quick rules, search, auto-scroll, clear, fullscreen) and CPU, memory, disk and network cards with sparklines. by @nayskutzu
+- ClickHouse can now be used as a remote database host, including WebSpace database provisioning, dumps and restores (#255). by @Devority
+- Proxmox VNC consoles can now be proxied through the panel, so the Proxmox node is never exposed to the browser (#256). by @Devority
+- ARK: Survival Ascended servers now show their player count, read over RCON (#259). by @Devority
+- Per-user switch to hide server IP addresses in the panel, handy for screen shares and streams (#258). by @redstonerthebest
+- Allocation notes: server users with the allocation update permission can add, edit and remove a short note on each of their server's allocations (up to 255 characters). The note is cleared automatically when the allocation leaves the server, and the admin's own allocation note is left untouched. by @nayskutzu
+
+### Fixed
+
+- Active sessions no longer surface a generic internal-server-error toast when an older installation has not applied the user-session migration yet; the account page keeps working and provides an inline retry state. by @nayskutzu
+- Re-running the source installer no longer replaces `DATABASE_ENCRYPTION_KEY` (which made encrypted data unreadable) or the database password, the default `change-me` database password is replaced by a random one, and the no-SSL nginx config no longer points at a backend that was never set up. by @nayskutzu
+- Hardcoded English in the frontend moved into translations: about 400 strings (page text, placeholders, titles, labels, select options, empty states, the VDS node setup tutorials, the cron editor) are now translatable keys, and 157 dead English fallbacks after existing translation keys were removed. `scan:hardcoded-ui` now covers the whole frontend (JSX text and user-facing attributes as well as toasts, confirms and page titles) and runs in CI; use an `i18n-ignore` comment for intentional English such as code samples. by @nayskutzu
+- Top bar no longer crowds or overlaps at tablet and laptop widths: the search box now shrinks between the page title and the actions instead of being centered on top of them, the keyboard shortcut hint only shows when there is room, and on phones the admin area, privacy mode and appearance buttons move into the user menu. by @nayskutzu
+- API key creation no longer depends on the admin `admin.api.bypass_restrictions` permission. Creation follows the "Allow users to create API keys" setting (or the new `user.api_keys.create` permission), and `admin.api.bypass_restrictions` now does what it says: authenticated users with it skip per-route rate limits, everyone else keeps them. The account page also read the `'true'`/`'false'` setting strings as truthy, so the create button and the profile field toggles ignored a disabled setting. by @nayskutzu
+- Bottom dock: the dock is now centered at every icon size and only as wide as its items; icons sit in fixed-width slots and hover magnification scales the icon in place, so neighbours no longer shift; long labels truncate cleanly with a tooltip (icons-only mode shows tooltips on hover); section pills are replaced by slim dividers and the collapse toggle is a compact icon button. by @nayskutzu
+- Translation placeholders render their values again (`{{name}}` and `{name}`, zero and empty values), e.g. the file manager upload progress showing `UPLOADING {FILE}`. A new `scan:translation-params` step fails the build when a call misses a placeholder value. by @nayskutzu
+- Tab bars that overflow (admin settings, user, node, server, spell and webplate editors) keep every tab reachable with scroll fades, arrow buttons and the active tab kept in view; admin settings uses a dropdown on phones. by @nayskutzu
+- The mobile top bar no longer disappears when opening folders in the file manager, and the file manager toolbar fits on one row on phones. by @nayskutzu
+- Dashboard no longer fires duplicate requests on load (which hit the rate limit and logged `429` errors): the background wrapper stopped remounting the whole page after hydration, identical in-flight GETs are shared, and `429` responses are retried after the `Retry-After` delay the API now sends. by @nayskutzu
+- Aurora background handles WebGL context loss/restore, pauses in hidden tabs, respects reduced motion and frees its context on unmount. by @nayskutzu
+- Service worker ignores non-GET, cross-origin, API and non-http(s) requests instead of failing them, and is no longer registered in development. by @nayskutzu
+- Background and banner images only accept http(s), relative, `data:image` and `blob:` URLs, so pasted `file:///` paths no longer trigger browser security errors. by @nayskutzu
+- Web node setup no longer suggests invalid `bash -s -- featherquilld`. Panel install command now uses `FP_COMPONENT=featherquilld` like Wings. Installer accepts `--quilld-install-only` and positional `featherquilld`. Args are validated before any apt work. Early unconditional `apt upgrade`/`purge`/`autoremove` was removed. Cleanup is opt-in via `--system-cleanup`. by @nayskutzu
+- WebSpace `/sync` and `/reinstall` create on the daemon when it returns 404. Failed first pushes (e.g. `daemon_sync_failed`) can be retried without DELETE + recreate. by @nayskutzu
+- Task updates no longer accept `sequence_id`. Reordering stays on the sequence endpoint. by @nayskutzu
+- Addon packages fail closed when ZipArchive cannot validate entries. by @nayskutzu
+- File-backed rate counters periodically purge expired keys. by @nayskutzu
+- Password reset tokens no longer mark verified accounts as unverified. Legacy tokens keep a compatibility state. by @nayskutzu
+- Rate limiting is on by default when `_enabled` is absent. Auto-written `_enabled: false` is migrated once. by @nayskutzu
+- Safe URL fetches pin the validated IP per hop. IPv4-mapped private addresses are rejected. by @nayskutzu
+- `X-Forwarded-For` is scanned right-to-left. Trusted proxies and Cloudflare are skipped. by @nayskutzu
+- WebSpace share create/delete require `file.update`. Read-only subusers cannot manage shares. by @nayskutzu
+- API client validate returns only `valid`. It uses a stricter unauthenticated rate limit. OAuth2 expiry applies only to pending requests. by @nayskutzu
+- WebSpace listing no longer returns HTTP 500 on a legacy domain conflict, and MongoDB password resets no longer crash (#257). by @Devority
+- The account page now shows the **Disable 2FA** button again; it checked `'1'` instead of `'true'` (#260). by @MyMonsterVR
+- The 2FA setup QR code now has a white margin in dark mode so it can be scanned (#261). by @MyMonsterVR
+- Server disk limits and usage are shown correctly: the server page no longer serves a cached copy of the limits after an admin change, and stopped servers show their real disk usage instead of 0. by @nayskutzu
+- Admins can save servers that have no allocation limit set; the edit form sent it back as empty and every save was rejected. Errors of this kind now show the real reason instead of "Name must be a string". by @nayskutzu
+- Size fields no longer keep the old value when you type a number and then pick the unit (typing 12 and choosing GB used to save 5 GB). by @nayskutzu
+- On phones the sidebar opens from the side you picked in Appearance; the right-hand position used to be ignored. by @nayskutzu
+- Startup, server settings, account profile, admin server edit, admin settings and Wings config show a sticky "unsaved changes" bar with Save and Discard, and ask before you leave with unsaved edits. by @nayskutzu
+- Fixed runtime and console errors across the panel, including invalid list query strings, wrong permission checks, email-login code abuse, Cloudflare IP range matching, ticket attachment names, and WebSpace read-only access. by @nayskutzu
+- Fixed admin and server page layout issues where cards, headers, toasts, borders, or controls could overlap, leave gaps, or render inconsistently. by @nayskutzu
+- Fixed dashboard card packing so widgets fill available space regardless of their order. by @nayskutzu
+- Fixed account, appearance, and server pages to use the shared card and page-header surfaces consistently. by @nayskutzu
+- Bumped the PWA service-worker cache version so updated frontend assets are picked up after the UI redesign. by @nayskutzu
+
+### Improved 
+
+- FeatherOS Terminal now fits saved windows inside the available viewport, starts at a more useful compact size, and uses a single flat macOS-style surface instead of a card nested inside another bordered window. by @nayskutzu
+- The Code Editor can now open a persisted workspace folder from the taskbar welcome screen: choose a server and directory, browse its files in Explorer, and open them into tabs without starting from “No file open.” by @nayskutzu
+- Dock magnification was toned down to a more natural 1.32× maximum. The Code Editor now opens with a VS Code-inspired welcome workspace, activity bar, Explorer panel, file-opening flow, and multi-file workspace guidance. by @nayskutzu
+- Dock magnification now scales only an icon overlay inside a fixed hit slot, so the navbar footprint stays unchanged. FeatherOS app icons were simplified from glossy gradients to a consistent flat color-and-glyph system. by @nayskutzu
+- Refined dock magnification so the dock keeps its normal footprint while the hovered icon scales above the bar and stays in front of neighboring icons. by @nayskutzu
+- FeatherOS Code Editor now includes a workspace explorer, multi-file tabs, dirty-file indicators, Save All, refreshable folder contents, and a fuller Monaco workspace experience. FeatherOS Terminal now uses a macOS-style chrome with traffic-light controls and a darker terminal surface. by @nayskutzu
+- FeatherOS dock magnification now scales icons inside fixed slots so hovering no longer resizes or shifts the whole dock. Finder now has visible multi-selection with Ctrl/Cmd-click, Shift-range selection, Select All/None, and bulk copy, cut, and delete actions. by @nayskutzu
+- Expanded auth customization with four visual presets (Aurora, Glass, Minimal, Contrast) that can be combined with the selectable login templates. by @nayskutzu
+- Added admin-selectable login templates: split, centered, and spotlight layouts, with safe fallback to the split template for existing installations. Removed generic server start/stop copy from the login marketing panel. by @nayskutzu
+- Security Settings now use a clearer status overview for 2FA, active devices, and passkeys, with better grouping and responsive card hierarchy. Login copy was also rewritten to be concise and product-specific instead of generic marketing text. by @nayskutzu
+- Refreshed the dashboard, server pages, authentication pages, account pages, admin pages, marketplace, plugin store, database management, and settings with consistent glass surfaces, borders, spacing, page headers, cards, and dark/light mode treatment. by @nayskutzu
+- Added shared server headers, compact activity lists, server-side activity filters, full-width stat rows, and equal-height console stat cards. by @nayskutzu
+- Improved mobile layouts, responsive tables, navigation, notifications, toasts, focus rings, tab handling, and light-mode contrast across the panel. by @nayskutzu
+- Server announcements are rendered on the server to avoid post-hydration layout shifts. by @nayskutzu
+- Session, settings, notification, and preference contexts now avoid unnecessary rerenders; date-fns locales are loaded on demand to reduce route bundles. by @nayskutzu
+- Error-code messages and active-session errors are translated, and the frontend translation scanners now cover additional user-facing strings. by @nayskutzu
+- The installer prompt handling was improved, and the Pterodactyl importer can be hidden when dismissed or no longer usable. by @nayskutzu
+
 ## v1.4.1 STABLE
 
 ### Fixed
@@ -24,7 +392,7 @@
 - Server **lifecycle hooks**: Discord webhook steps resolve container environment placeholders (e.g. `{{env.SERVER_PORT}}`, `{{env.YOUR_VAR}}`) in content, username, and embeds when the webhook is sent. by @nayskutzu
 - Server **lifecycle hooks**: new `post_stop` hook (runs after the server has stopped; webhook / HTTP / sleep steps only) and Container Shell steps now capture and log truncated stdout/stderr. by @nayskutzu
 - Server **lifecycle hooks** can now run a **Backup** step (server files, database dumps or full backup) just like schedule backup tasks, sharing the same limit/FIFO handling. Available on every hook type. by @nayskutzu
-- Schedules can now run a **Container Shell** task: a Linux command executed inside the server's Docker container (`docker exec … sh -c`) with a 1–120s timeout, captured stdout/stderr in the activity log, behind the existing admin Container Shell switch and the `control.console` permission. by @nayskutzu
+- Schedules can now run a **Container Shell** task: a Linux command executed inside the server's Docker container (`docker exec … sh -c`) with a 1-120s timeout, captured stdout/stderr in the activity log, behind the existing admin Container Shell switch and the `control.console` permission. by @nayskutzu
 - Webmail links now use short-lived signed SSO tokens with encrypted mailbox credentials for both web-node Roundcube and the panel's Roundcube instance; plaintext credentials are no longer placed in URLs. by @nayskutzu
 - Servers can be chosen to be hidden from the public status page. by @nayskutzu
 - WebHosting was now added to the panel. by @nayskutzu
@@ -111,7 +479,7 @@
 - Server console on phones no longer scrolls the page instead of the terminal buffer; touch pans stay in the console, and auto-scroll pauses while reading older output so the scrollbar does not jump. by @nayskutzu
 - Rules & filters on mobile no longer shows the title and description twice when the sheet opens. by @nayskutzu
 - Opening Rules & filters on tablet/desktop no longer also pops the mobile side sheet (it was ignoring `sm:hidden` because the sheet portals to the document body). by @nayskutzu
-- Subuser management endpoints now enforce `user.read` / `user.create` / `user.update` / `user.delete`, reject self-modification, validate permission names against the known set, and block assigning permissions the actor does not hold — closing privilege escalation where any invited subuser could rewrite their own permission list. by @nayskutzu
+- Subuser management endpoints now enforce `user.read` / `user.create` / `user.update` / `user.delete`, reject self-modification, validate permission names against the known set, and block assigning permissions the actor does not hold - closing privilege escalation where any invited subuser could rewrite their own permission list. by @nayskutzu
 - Fixed an issue where the server would incorrectly display "Java version 69 required" instead of showing the correct Java version (it was displaying the internal class file version). by @nayskutzu
 - Frontend Docker image no longer crash-loops on Next.js 16.3.1 (`Cannot find module @swc/helpers/esm/_interop_require_default.js`), which left Caddy returning 502. by @nayskutzu
 
@@ -127,7 +495,7 @@
 - File download signed JWTs now include `user_uuid`, matching Wings revocation checks. Missing that claim made Wings return 404 on `/download/file` so clicks appeared to do nothing. by @nayskutzu
 - Deleting a firewall rule no longer shows a false error when the rule was actually removed (delete now returns 200 with a JSON body instead of 204). by @nayskutzu
 - Ticket priorities now sort by severity level (Low → Medium → High) instead of alphabetically (High → Low → Medium). Admins can also reorder priorities. (FeatherPanel#125) by @nayskutzu
-- Installing phpMyAdmin no longer fails with `Failed to delete directory: .../public/pma` when that path is a Docker volume mount — the installer clears and writes into the mount instead of trying to remove it. by @nayskutzu
+- Installing phpMyAdmin no longer fails with `Failed to delete directory: .../public/pma` when that path is a Docker volume mount - the installer clears and writes into the mount instead of trying to remove it. by @nayskutzu
 - Marketplace/plugin updates no longer wipe addon `Storage/` uploads (e.g. Digital File Store product images and downloadable files). Existing Storage is backed up and restored during plugin reinstall. by @nayskutzu
 
 ### Added
@@ -186,11 +554,11 @@
 - Optional **Wings Remote URL** (`wings_remote_url`) under Admin → Settings → App so FeatherWings can call the panel via a DNS-only hostname when Cloudflare Prenayskutzu / Under Attack Mode blocks daemon traffic to App URL (fixes SFTP “wrong password” when Maximize Security is on). Re-fetch node config after changing. by @nayskutzu
 - Mythic Cloud (Panels API) integration updates: OAuth link via `https://my.mythicalsystems.org/oauth2`, Panel API client defaulting to `https://panels.mythicalsystems.org` (configurable / `panels-dev`), handshake + finish routes, marketplace/eggs/pastes/issues client surfaces, and admin issue reporter. by @nayskutzu
 - User self-service **account deletion** with admin-configurable verification (2FA and/or email OTP) and deletion modes (instant, delayed with cancellable grace period, or after active services expire). by @nayskutzu
-- **Proxmox Backup Server (PBS)** destination for Docker server backups: when Wings has `system.backups.pbs` enabled, new backups stream via `proxmox-backup-client` (pxar) instead of local tar.gz — no zip/archive on the Wings backup folder, with PBS chunk deduplication. Restore/delete use PBS snapshots; file download is disabled for PBS backups. by @nayskutzu
+- **Proxmox Backup Server (PBS)** destination for Docker server backups: when Wings has `system.backups.pbs` enabled, new backups stream via `proxmox-backup-client` (pxar) instead of local tar.gz - no zip/archive on the Wings backup folder, with PBS chunk deduplication. Restore/delete use PBS snapshots; file download is disabled for PBS backups. by @nayskutzu
 - AbuseIPDB integration: configure an API key under Admin → Settings → Security, check registering IPs (block / log / auto-ban), scan existing users for reported IPs, and optionally report a user's IP to AbuseIPDB when banning (with official category dropdown). by @nayskutzu
 - Roles can now use custom icon/image badges, uploadable from the role editor and shown on role badges throughout the panel. by @nayskutzu
 - Server **lifecycle hooks**: added **Server-crash Hook** pipeline that runs when Wings reports a crashed container (Discord webhooks, HTTP requests, container commands). by @nayskutzu
-- Server **lifecycle hooks**: added **Sleep** step type (1–300 seconds) that can be placed between other pipeline steps. by @nayskutzu
+- Server **lifecycle hooks**: added **Sleep** step type (1-300 seconds) that can be placed between other pipeline steps. by @nayskutzu
 - Server **lifecycle hooks**: added **Container Shell** step type that runs `/bin/sh -c` inside the Docker container via Wings docker exec (with configurable timeout and non-zero exit failure). Gated by admin setting `server_lifecycle_hooks_container_shell_enabled` (default off) under Settings → Servers. by @nayskutzu
 - Button in the admin are to mass start, restart, kill, stop servers by @nayskutzu
 - Roles can now have custom icons by @nayskutzu
@@ -211,7 +579,7 @@
 ### Fixed
 
 - Cloudflare Under Attack Mode / challenge HTML no longer clears the panel session or empties permissions (admin appearing as a normal user, owned-server access errors, console JWT failures). by @nayskutzu
-- Marketplace/cloud `.fpa` installs failing with `ADDON_EXTRACT_FAILED`: Mythic packages use AES-256 (PKZIP 5.1) while Info-ZIP `unzip` only supports ZipCrypto — extraction now uses PHP `ZipArchive` (with unzip fallback). by @nayskutzu
+- Marketplace/cloud `.fpa` installs failing with `ADDON_EXTRACT_FAILED`: Mythic packages use AES-256 (PKZIP 5.1) while Info-ZIP `unzip` only supports ZipCrypto - extraction now uses PHP `ZipArchive` (with unzip fallback). by @nayskutzu
 - Admin area stats were not loading correctly. by @nayskutzu
 - Fixed the issue with unlimited backup limit. by @nayskutzu
 - Issues related to port allocation were fixed. by @nayskutzu
@@ -224,7 +592,7 @@
 ### Added
 
 - Configurable default avatar provider in admin settings (Gravatar by default, with panel logo, UI Avatars, RoboHash, DiceBear, and custom URL template support). by @nayskutzu
-- Admin SSO token settings: configure the default token lifetime in App settings, and optionally pass `expires_in` (minutes, 1–1440) when calling `POST /api/admin/users/{uuid}/sso-token`. by @nayskutzu
+- Admin SSO token settings: configure the default token lifetime in App settings, and optionally pass `expires_in` (minutes, 1-1440) when calling `POST /api/admin/users/{uuid}/sso-token`. by @nayskutzu
 - Admin list pages (users, servers, VDS nodes, nodes, VM instances, spells, roles, tickets, and others) now remember search, filters, sort, and pagination in localStorage. by @nayskutzu
 - Spells now support a configurable default Docker image (star icon on the spell Docker tab) so new servers use the correct runtime on first install when game images are updated. by @nayskutzu
 - Server startup Docker image selection is locked to spell-configured images by default; admins can enable custom Docker image input under Settings → Servers (`server_allow_custom_docker_image`, default off). by @nayskutzu
@@ -360,12 +728,12 @@
 - Server **lifecycle hooks**: configurable pre-start and pre-stop pipelines (container commands, Discord webhooks with multi-embed builder and preview, HTTP requests). by @nayskutzu
 - Enhanced OAuth2 configuration by displaying the authorization URL, allowing users to easily identify and verify their OCID endpoint. by @nayskutzu
 - Introduced UUID-based response for /admin/api/users when creating a new user, aligning with other API endpoints that rely on UUID identifiers. by @nayskutzu
-- Added server and VM instance expiry date feature with automatic suspension—set an expiration date on any server or VDS/VPS instance, and it will be automatically suspended when the date is reached. by @nayskutzu
+- Added server and VM instance expiry date feature with automatic suspension-set an expiration date on any server or VDS/VPS instance, and it will be automatically suspended when the date is reached. by @nayskutzu
 - Enhance power control with state-based actions and kill confirmation by @nayskutzu
 - Support for a really early in development player counter by @nayskutzu
 - Added an email domain blacklist feature, allowing you to block registrations from unwanted or spammy domains, keeping your platform cleaner. by @nayskutzu
-- Added the ability to assign databases to specific nodes—now you can restrict a database (e.g., "hiyra") to be accessible only on selected nodes such as node 1 or node 2, as desired. by @nayskutzu
-- Seamlessly create new allocations directly from the server creation tab—no need to leave the page or interrupt your workflow. by @nayskutzu
+- Added the ability to assign databases to specific nodes-now you can restrict a database (e.g., "hiyra") to be accessible only on selected nodes such as node 1 or node 2, as desired. by @nayskutzu
+- Seamlessly create new allocations directly from the server creation tab-no need to leave the page or interrupt your workflow. by @nayskutzu
 - Significantly streamlined and enhanced the server creation workflow for a faster, smoother, and more intuitive experience. by @nayskutzu
 - Significantly streamlined and enhanced the vds creation workflow for a faster, smoother, and more intuitive experience. by @nayskutzu
 - Added a Redis notification system to reload settings across all services when settings are updated. by @nayskutzu
@@ -379,9 +747,9 @@
 
 - Fixed an issue where two loading spinners would appear simultaneously when creating a new VDS instance, ensuring only one spinner is shown as intended. by @nayskutzu
 - Resolved an issue where users were redirected to a raw JSON page after logging in via an OIDC provider, ensuring a seamless post-login experience.
-- Fixed Proxmox node selection displaying in inconsistent order when creating VDS instances—nodes are now sorted alphabetically for predictable selection.
+- Fixed Proxmox node selection displaying in inconsistent order when creating VDS instances-nodes are now sorted alphabetically for predictable selection.
 - Fixed inconsistency where /admin/api/users returned userId instead of UUID, which caused issues when interacting with endpoints such as user retrieval and SSO token creation that require UUID. by @nayskutzu
-- Resolved an issue where email subjects were previously hardcoded and could not be customized—subjects are now fully editable. by @nayskutzu
+- Resolved an issue where email subjects were previously hardcoded and could not be customized-subjects are now fully editable. by @nayskutzu
 - The copy and the move files operations now work correctly and display progress indicators to the user. by @nayskutzu
 - Fixed an issue where in the sidebar you would see the node be active when you were on the status page. by @nayskutzu
 
@@ -392,7 +760,7 @@
 - Made the kill button less prominent (ghost variant) to further reduce accidental clicks. by @nayskutzu
 - Completely reimagined the admin sidebar user experience for enhanced usability and navigation. by @nayskutzu
 - Completely removed the FeatherPanel partner showcases from the UI for a cleaner user experience. by @nayskutzu
-- You can now seamlessly create a new location while creating a node—no more jumping between steps or prerequisites, making your setup process much easier. by @nayskutzu
+- You can now seamlessly create a new location while creating a node-no more jumping between steps or prerequisites, making your setup process much easier. by @nayskutzu
 - The admin area button now intelligently adapts its destination: on a server page, it directs you to the relevant server or VDS edit page; on the dashboard, it takes you to the main admin area. Additionally, while in the admin section, the admin area button is hidden for a cleaner interface. by @nayskutzu
 - Brand new log file rotation and cleanup system that ensures log files are rotated and old logs are cleaned up automatically, freeing up disk space and keeping logs organized. by @nayskutzu
 - Resolved various issues with the translations import system, ensuring a smoother and more reliable experience. by @nayskutzu
@@ -411,7 +779,7 @@
 
 ### Fixed
 
-- Resolved an issue where the Rust async-runner occasionally used IPv6, leading to instability—now reliably defaults to the intended address family for stable operation. by @nayskutzu
+- Resolved an issue where the Rust async-runner occasionally used IPv6, leading to instability-now reliably defaults to the intended address family for stable operation. by @nayskutzu
 - Fixed a bug where the copy button failed to work as expected by @nayskutzu.
 - Addressed intermittent issues with drag-and-drop file movement by @nayskutzu.
 - Resolved an issue where IP addresses beginning with 172. were incorrectly prioritized as the primary address, ensuring correct IP selection and improved reliability. by @nayskutzu
@@ -462,14 +830,14 @@
 ### Added
 
 - Added a new admin setting to hide IP addresses across server activity logs and account activity views, masking them as `***.***.***.***` for improved privacy. by @nayskutzu
-- Crushed those pesky bugs blocking seamless VM ISO mounting for images larger than 1GB—run your massive ISOs with blana bomba smoothness! by @nayskutzu
+- Crushed those pesky bugs blocking seamless VM ISO mounting for images larger than 1GB-run your massive ISOs with blana bomba smoothness! by @nayskutzu
 - Introduced comprehensive mounts support to FeatherPanel, empowering flexible volume management and unlocking new deployment possibilities. by @nayskutzu
 - Implemented an advanced rotation scheme featuring FIFO (First-In, First-Out) logic, also known as Rolling Backup Retention, delivering reliable and automated backup management for your servers. by @nayskutzu
-- Unleashed API key sign-in: authenticate seamlessly with either API public or private keys—flexibility and security both ways. by @nayskutzu
+- Unleashed API key sign-in: authenticate seamlessly with either API public or private keys-flexibility and security both ways. by @nayskutzu
 - Enhanced API key security with robust access controls and advanced IP restriction support, ensuring even greater protection for your integrations. by @nayskutzu
 - Introduced the Favorite Servers feature: effortlessly mark your most-used servers for instant access and seamless management from your dashboard. by @nayskutzu
 - Introduced the Storage Sense feature: effortlessly analyze and manage old log data with automated cleanup and retention controls for optimal performance and storage efficiency. by @nayskutzu
-- Introduced a convenient new button for seamless management of your FeatherPanel local storage—giving you greater control and visibility right from the panel. by @nayskutzu
+- Introduced a convenient new button for seamless management of your FeatherPanel local storage-giving you greater control and visibility right from the panel. by @nayskutzu
 - Introduced robust file integrity checks, empowering users to effortlessly identify and address anomalies or unexpected changes in their files. by @nayskutzu
 - You can now create realms directly from the Install Spell window, streamlining your workflow with no need to leave the install process. by @nayskutzu
 
@@ -562,16 +930,16 @@
 - Resolved an issue where updating environment variables was not functioning correctly. by @nayskutzu
 - By default, SEO indexing is now turned off to enhance privacy and control over search engine visibility. by @nayskutzu
 - Significantly enhanced the logs uploading process for increased reliability and performance. by @nayskutzu
-- One-click mass plugin installation—no more waiting through endless refreshes. by @nayskutzu
+- One-click mass plugin installation-no more waiting through endless refreshes. by @nayskutzu
 - The node name is now prominently displayed on the server console page for improved clarity. by @nayskutzu
 - Seamless folder upload is now supported in FeatherPanel, allowing users to upload entire directories with a single action. by @nayskutzu
 
 ### Added
 
-- Theme customizer now supports backdrop blur (0–24px), backdrop darken (0–100% overlay), and for custom background images: fit options (Cover, Contain, Fill). Settings apply across the panel including login and error pages. by @nayskutzu
+- Theme customizer now supports backdrop blur (0-24px), backdrop darken (0-100% overlay), and for custom background images: fit options (Cover, Contain, Fill). Settings apply across the panel including login and error pages. by @nayskutzu
 - Animations can be customized app-wide: choose Full, Reduced (default), or Off. Controlled from the theme palette and from the background settings dialog. by @nayskutzu
 - Many new motion and animation improvements: page content fades in on load, cards and server cards have hover lift and scale, dashboard server list uses staggered entrance, welcome banner scales in, and new global utilities (fade-in-up, scale-in, slide-in-right, pulse-soft, glow, hover-lift, hover-scale, stagger-children) for consistent polish across the panel. by @nayskutzu
-- Introduced seamless Ctrl+S (or Cmd+S) keyboard shortcut support in the file manager—enabling quick and convenient file saving. by @nayskutzu
+- Introduced seamless Ctrl+S (or Cmd+S) keyboard shortcut support in the file manager-enabling quick and convenient file saving. by @nayskutzu
 - Default user profile pictures now automatically use the panel’s app logo URL for a more unified look. by @nayskutzu
 - Admin users can now seamlessly access and view all servers directly from the dashboard page. by @nayskutzu
 - Expanded theme customization options for enhanced personalization and flexibility. by @nayskutzu
@@ -649,9 +1017,9 @@
 
 - Resolved an issue affecting the database host selection modal on the server's databases page for a smoother, more reliable user experience. by @nayskutzu
 - Fixed the API documentation button so it now functions correctly and directs users to the intended icanhasfeatherpanel endpoint. by @nayskutzu
-- Resolved an issue where interacting with the file manager's context menu would unintentionally open files—context menu actions now work as intended. by @nayskutzu
+- Resolved an issue where interacting with the file manager's context menu would unintentionally open files-context menu actions now work as intended. by @nayskutzu
 - Fixed an issue where Control + C and copying server console output did not work as expected. You can now reliably copy from the console! by @nayskutzu
-- Fixed an issue where selecting multiple files or folders incorrectly showed a download button that hasn’t worked since the Wings migration—this button now functions as expected, ensuring a smoother file management experience. by @nayskutzu
+- Fixed an issue where selecting multiple files or folders incorrectly showed a download button that hasn’t worked since the Wings migration-this button now functions as expected, ensuring a smoother file management experience. by @nayskutzu
 - Addressed occasional inaccuracies in server KPIs caused by Wings misconfigurations, ensuring analytics are now more reliable and reflective of actual server states. by @nayskutzu
 - Use unhashed password in email templates after hashing for storage. by @nayskutzu
 - Correct command history navigation and indexing in the server terminal. by @nayskutzu
@@ -679,7 +1047,7 @@
 
 - Implement route name validation in admin rate limits API, enhancing error handling for invalid requests. Enable debug mode across various files for improved troubleshooting during development. by @nayskutzu
 - Improve plugin directory handling in PluginManager by adding checks for empty directories and ensuring only directories are returned, enhancing plugin management reliability.
-- Ollama integration is now fully functional—issues preventing it from working have been resolved! by @nayskutzu
+- Ollama integration is now fully functional-issues preventing it from working have been resolved! by @nayskutzu
 - Resolved several issues affecting the reliable saving and persistence of rate limits. by @nayskutzu
 
 ### Updated
@@ -693,22 +1061,22 @@
 
 - Plugins can now seamlessly integrate with and extend existing sidebar routes, including injecting custom previews! by @nayskutzu
 - Introduced a seamless option to resynchronize plugin symlinks, ensuring all plugins remain properly linked and up to date. by @nayskutzu
-- Added a new, interactive flow for users to delete their own servers—requiring completion of one math, one reading, and one spelling challenge for extra security. by @nayskutzu
+- Added a new, interactive flow for users to delete their own servers-requiring completion of one math, one reading, and one spelling challenge for extra security. by @nayskutzu
 - The standard plugins page now also supports update checking, not just the marketplace! by @nayskutzu
 - Plugins can now specify a unique cloud plugin ID, enabling them to automatically detect and fetch their own updates from the cloud. by @nayskutzu
-- Plugins can now specify an exact panel version requirement, not just an SDK version—offering greater precision and reliability for compatibility! by @nayskutzu
+- Plugins can now specify an exact panel version requirement, not just an SDK version-offering greater precision and reliability for compatibility! by @nayskutzu
 - Introduced the new `--skip-path-check` command-line option, allowing developers and advanced users to bypass automatic path validation when running CLI actions. by @nayskutzu
-- Instantly sync your appearance settings to the cloud with the new one click option—no more 5-minute wait times. by @nayskutzu
+- Instantly sync your appearance settings to the cloud with the new one click option-no more 5-minute wait times. by @nayskutzu
 - Added the ability to query user data by external_id and server data via the admin API. by @nayskutzu
 - The API documentation has been significantly enhanced with detailed versioning and additional metadata, offering clearer and more accurate information. by @nayskutzu
 - Plugin Widgets now intelligently detect and adapt to their initialization page, enabling more context-aware behavior and seamless integration. by @nayskutzu
 - Added a streamlined option to automatically reinstall any plugins removed during a panel update, eliminating the need for manual reinstallation. by @nayskutzu
 - You can now seamlessly download premium plugins directly, once your panel is linked to your FeatherCloud account. by @nayskutzu
-- Seamless FeatherCloud OAuth2 integration now available—securely link your panel to the cloud in just a few clicks! by @nayskutzu
+- Seamless FeatherCloud OAuth2 integration now available-securely link your panel to the cloud in just a few clicks! by @nayskutzu
 
 ### Improved
 
-- Significant performance enhancements—optimized resource usage for a faster, more efficient app experience. by @nayskutzu
+- Significant performance enhancements-optimized resource usage for a faster, more efficient app experience. by @nayskutzu
 - Plugin dependency checks are now performed directly via config files instead of in-memory loading, preventing possible conflicts and ensuring more reliable operation. by @nayskutzu
 - Plugin-rendered pages now feature improved layouts with the footer automatically hidden, resulting in a cleaner, more spacious, and visually appealing experience. by @nayskutzu
 
@@ -739,7 +1107,7 @@
 
 ### Added
 
-- Introduced a dedicated user detail page for viewing and editing users, replacing the previous drawer approach—delivering a much improved and more intuitive UX/UI. by @nayskutzu
+- Introduced a dedicated user detail page for viewing and editing users, replacing the previous drawer approach-delivering a much improved and more intuitive UX/UI. by @nayskutzu
 
 ## v1.1.0 STABLE
 
@@ -757,7 +1125,7 @@
 ### Added
 
 - Powerful Wings modules support: create custom modules for Wings and seamlessly manage them through integrated admin pages in the panel. by @nayskutzu
-- Introduced robust "Always Online" server support—now featuring customizable MOTD and kick messages for a seamless, uninterrupted player experience. by @nayskutzu
+- Introduced robust "Always Online" server support-now featuring customizable MOTD and kick messages for a seamless, uninterrupted player experience. by @nayskutzu
 - Introduced a powerful and intuitive firewall manager for servers, easily enabled through the settings area, providing enhanced security and effortless control. by @nayskutzu
 - Seamless phpMyAdmin integration: effortlessly install, upgrade, and access phpMyAdmin directly through FeatherPanel for powerful database management. by @nayskutzu
 - Introduced an intuitive allocation template for creating new allocations, making the process faster and easier than ever! by @nayskutzu
@@ -766,7 +1134,7 @@
 - Introduced an experimental Redis-backed cache layer, offering an alternative to traditional file-based caching for improved performance and scalability. by @nayskutzu
 - Introduced robust API rate limiting to effectively safeguard against abuse and ensure fair use for all users. by @nayskutzu
 - Newly registered panel users now receive their password details directly in their welcome email, making onboarding smoother and more convenient. by @nayskutzu
-- Introducing elegant image previews in the file manager—supported image formats now display crisp, in-panel thumbnails for a more intuitive and visually engaging browsing experience. by @nayskutzu
+- Introducing elegant image previews in the file manager-supported image formats now display crisp, in-panel thumbnails for a more intuitive and visually engaging browsing experience. by @nayskutzu
 - Introduced advanced server reverse proxy support, allowing you to seamlessly expose server ports to the web with optional SSL certificate integration for secure connections! by @nayskutzu
 - Introducing seamless server import capabilities: effortlessly migrate servers from other hosts using SFTP or FTP with a powerful, intuitive importer! by @nayskutzu
 - Added granular control to zero trust verification: now you can selectively skip zero trust checks on individual servers if desired, providing greater flexibility and customization. by @nayskutzu
@@ -778,7 +1146,7 @@
 
 ### Improved
 
-- No more frustrating page refreshes after failed captcha attempts—requests to captcha-protected endpoints are now automatically retried for a seamless experience! by @nayskutzu
+- No more frustrating page refreshes after failed captcha attempts-requests to captcha-protected endpoints are now automatically retried for a seamless experience! by @nayskutzu
 - Revamped node management interface: each node now has its own dedicated page for an improved and more intuitive management experience. by @nayskutzu
 - Log uploads now use the FeatherPanel API instead of mclogs, providing a more seamless and integrated experience. by @nayskutzu
 - Bulk deletion of allocations now offers the flexibility to target and remove allocations from a specific subnet, empowering more precise management. by @nayskutzu
@@ -792,12 +1160,12 @@
 
 - Resolved an issue where user server pagination was not functioning correctly; pagination now works as intended. Fixed by
   @nayskutzu
-- The Pterodactyl importer page has been significantly improved—it now reliably displays your actual API key for seamless integration! by @nayskutzu
+- The Pterodactyl importer page has been significantly improved-it now reliably displays your actual API key for seamless integration! by @nayskutzu
 - Enhanced the Pterodactyl importer page with clear, user-friendly labels for improved navigation and ease of use. by @nayskutzu
 - Resolved various mobile UI issues on the server resources page for a smoother, more polished user experience. by @nayskutzu
 - Resolved longstanding issues with server transfers in FeatherPanel: transfers are now fully functional and reliable. by @nayskutzu
 - Resolved a query error that occurred when a database host was associated with active servers. by @nayskutzu
-- Resolved an issue preventing EULA and egg/spell features from functioning correctly—these are now properly included in server requests, restoring expected functionality. by @nayskutzu
+- Resolved an issue preventing EULA and egg/spell features from functioning correctly-these are now properly included in server requests, restoring expected functionality. by @nayskutzu
 - Fixed an issue where role names and colors were not properly displayed on the frontend; these are now shown as intended. by @nayskutzu
 - Resolved an issue preventing JSON files from being opened and edited; you can now seamlessly edit JSON files as intended. by @nayskutzu
 - Improved the handling of the --skip-os-check flag: the installer will now correctly honor this option even if /etc/os-release is missing, ensuring a smoother and more flexible installation experience. by @nayskutzu
@@ -814,7 +1182,7 @@
 - Introduced a new feature allowing administrators to restrict user access to the client API for enhanced security and control. by @nayskutzu
 - Implemented API documentation caching for significantly faster load times in production environments. by @nayskutzu
 - Enhanced server locations with vibrant country flags for a fresh, modern look! by @nayskutzu
-- Introduced a built-in Knowledgebase, allowing users to easily access essential documentation directly within FeatherPanel—no need for third-party solutions! by @nayskutzu
+- Introduced a built-in Knowledgebase, allowing users to easily access essential documentation directly within FeatherPanel-no need for third-party solutions! by @nayskutzu
 - Introduced a sleek and informative Status Page for users! When enabled, it provides real-time insights into node statuses and other key system information, enhancing transparency and monitoring. by @nayskutzu
 - Introduced seamless SSO authentication support, enabling integration with WHMCS and other external platforms for a unified login experience. by @nayskutzu
 - Rolled out a comprehensive, user-friendly ticket system packed with advanced features and thoughtful enhancements for a seamless support experience. by @nayskutzu
@@ -868,7 +1236,7 @@
 - Allow compression of files in the right click context menu. by @puttydotexe
 - Introduced a brand new Marketplace hub, allowing you to easily choose between installing spells, plugins, or AI agents, all from one unified area. by @nayskutzu
 - Empower users with complete theme customization easily personalize the entire look and feel of FeatherPanel to match your unique style! by @nayskutzu
-- Unleash your creativity with full Accent Color customization—easily personalize the app’s primary color scheme to reflect your individual style! by @nayskutzu
+- Unleash your creativity with full Accent Color customization-easily personalize the app’s primary color scheme to reflect your individual style! by @nayskutzu
 - Introduced a sleek and consistent custom scrollbar for both side panels and the entire app, elevating the overall user experience. by @nayskutzu
 - Added an automated FeatherTrust scan report button to the FeatherZero Trust page, enabling instant access to security scan reports with a single click! by @nayskutzu
 - Introduced FeatherAI, an intelligent AI-powered chatbot assistant built into FeatherPanel, enabling users to get instant help, perform actions, and receive expert guidance right within the app. by @nayskutzu
@@ -880,7 +1248,7 @@
 - Added an advanced Wings configuration file editor in the admin area, enabling effortless direct editing and management of Wings daemon settings. by @nayskutzu
 - Release notes are now written in markdown, enabling enhanced formatting and a more visually appealing presentation. by @nayskutzu
 - Added a stylish and dedicated section to display user social links on navbar, making it easy to connect and showcase your online presence. by @nayskutzu
-- Introduced a feature that lets you pin your favorite pages for easy access—quickly save and revisit the places you care about most! by @nayskutzu
+- Introduced a feature that lets you pin your favorite pages for easy access-quickly save and revisit the places you care about most! by @nayskutzu
 
 ### Fixed
 
@@ -953,7 +1321,7 @@
 - Built-in subdomain manager now available for all users at no additional cost.
 - Added the ability to retrieve comprehensive system diagnostics directly from the admin panel for easier troubleshooting and insight.
 - You can now seamlessly update Wings directly from the admin panel, making upgrades faster and easier than ever before!
-- Added full Wings terminal integration—execute system commands directly on your Wings server from the panel!
+- Added full Wings terminal integration-execute system commands directly on your Wings server from the panel!
 - The panel now updates itself automatically whenever FeatherPanel is restarted this ensures you’re always running the latest version without manual intervention. This feature can be disabled in your docker-compose.yml if desired.
 
 ### Fixed
@@ -978,12 +1346,12 @@
 
 ### Fixed
 
-- Resolved an issue that prevented using Ctrl+C to interrupt processes in the server console—keyboard shortcuts now work as expected.
+- Resolved an issue that prevented using Ctrl+C to interrupt processes in the server console-keyboard shortcuts now work as expected.
 - Fixed an issue where subuser search filters and the table would appear even when there were no subusers these elements now only show when subusers exist.
 - Navigating to a plugin page that does not exist now correctly sends you to the 404 Not Found page.
 - Fixed a connection timeout issue that could occur after being idle (AFK) on the console page connections now remain stable during periods of inactivity.
 - Fixed an issue where the Postgres driver was not detected, ensuring proper database connectivity.
-- Fixed an issue where autoscroll was not functioning properly in the console—the console now automatically scrolls to show the latest output as expected.
+- Fixed an issue where autoscroll was not functioning properly in the console-the console now automatically scrolls to show the latest output as expected.
 
 ### Improved
 
@@ -1030,10 +1398,10 @@
 
 ### Fixed
 
-- Fixed an issue where plugins were not appearing on the server route—plugins now display correctly as intended.
+- Fixed an issue where plugins were not appearing on the server route-plugins now display correctly as intended.
 - Fixed an issue where wings was unable to parse the right env for file edit!
-- Fixed an issue where databases were not properly removed when deleting a server from the admin interface—server database cleanup now works reliably and automatically.
-- Fixed a critical bug where updating server variables would previously delete ALL variables—including read-only and admin-only variables—instead of only modifying the variables provided in the update request.
+- Fixed an issue where databases were not properly removed when deleting a server from the admin interface-server database cleanup now works reliably and automatically.
+- Fixed a critical bug where updating server variables would previously delete ALL variables-including read-only and admin-only variables-instead of only modifying the variables provided in the update request.
 - Fixed an issue where the sidebar logo could become stuck in dark mode and not update correctly when themes were changed.
 - Fixed a broken database schema migration that could cause issues when upgrading from older versions.
 - No longer performing JWT renewals over the WebSocket protocol; authentication tokens must now be refreshed via the REST API and re-established by reconnecting the WebSocket when needed.
@@ -1063,31 +1431,31 @@
 - Added admin analytics dashboard (KPI) for detailed user statistics and insights.
 - Added the ability to bulk delete allocations directly from the admin interface for faster cleanup and management.
 - Introduced an option to quickly remove all unused allocations in one action, streamlining server resource management.
-- Removed the empty content validation for file writes—now only requests with a truly missing (null) body are rejected, allowing writing empty files or clearing content.
-- Added an error message when there are no database hosts configured—users will now see a clear notice instead of an unexpected error.
+- Removed the empty content validation for file writes-now only requests with a truly missing (null) body are rejected, allowing writing empty files or clearing content.
+- Added an error message when there are no database hosts configured-users will now see a clear notice instead of an unexpected error.
 - Added power controls (start, stop, restart, kill) and detailed server resource info to the sidebar when viewing server routes, enabling direct server management and status visibility from the sidebar.
 - Added display of the current app version in the admin UI for easier version awareness and debugging.
-- Introduced Server Transfers—now available for beta testing! Move servers between nodes seamlessly; feedback welcome as we refine this powerful new feature.
+- Introduced Server Transfers-now available for beta testing! Move servers between nodes seamlessly; feedback welcome as we refine this powerful new feature.
 - Added detection and support for classic Minecraft 1.19 "requires running the server with Java 17 or above. Download Java 17 (or above) from https://adoptium.net/" messages to provide users with clear Java requirements.
 - Introduced a modern and intuitive Global Context Menu UI, providing convenient right-click actions and a more seamless app-wide user experience.
 - User preferences are now saved and synced with the database every 5 minutes!
 
 ### Fixed
 
-- Resolved an issue that prevented updating a user's password via the admin UI—admins can now seamlessly modify user passwords from the frontend interface.
+- Resolved an issue that prevented updating a user's password via the admin UI-admins can now seamlessly modify user passwords from the frontend interface.
 - Fixed problems with JWT authentication when connecting to the server console, ensuring reliable and secure access.
 - Fixed an issue where redirect links were sometimes broken or incomplete, ensuring full and correct links are now generated.
 - Fixed an issue where server allocations would not display as expected in the admin UI; allocations are now properly visible.
-- Fixed an issue where destructive action confirmation dialogs (e.g., "Delete Selected", "Delete Unused") were difficult to read in light mode due to poor contrast—these dialogs are now fully legible in both dark and light themes.
+- Fixed an issue where destructive action confirmation dialogs (e.g., "Delete Selected", "Delete Unused") were difficult to read in light mode due to poor contrast-these dialogs are now fully legible in both dark and light themes.
 - Resolved an issue where avatars and images were not displayed correctly in select column dropdowns, ensuring consistent visuals throughout the UI.
 - Fixed a problem where the "empty folder" layout was not shown when a user had no available servers, providing clearer feedback in such cases.
 - Resolved an issue with the Quick Links widget, ensuring only valid and functional links are displayed.
 - Fixed a bug that prevented files from being completely cleared; empty files can now be saved without issue.
 - Fixed an issue where the installer did not automatically install Docker as required for Wings, ensuring a smoother and more reliable Wings installation process.
 - The installer now properly stops and frees port 80 before launching a standalone server, preventing conflicts and ensuring successful SSL certificate generation.
-- File manager URL not updating when navigating directories—browser history (back/forward) support is now enabled.
-- File manager Ctrl + F was not properly focusing the search input—it now works as expected.
-- Fixed an issue where the MacDock would disappear after refreshing the page or navigating to a different route—it now stays visible and persistent across navigation.
+- File manager URL not updating when navigating directories-browser history (back/forward) support is now enabled.
+- File manager Ctrl + F was not properly focusing the search input-it now works as expected.
+- Fixed an issue where the MacDock would disappear after refreshing the page or navigating to a different route-it now stays visible and persistent across navigation.
 - Fixed an issue where it was not possible to directly navigate to a specific tab within the account settings page.
 - Enhanced the Server List page for mobile devices: simplified the layout, removed folder views (which were impractical on smaller screens), and optimized usability for mobile users.
 - Added support for customizable ignored files and folders in the file manager, allowing you to effortlessly hide files or directories you don't want to see.
@@ -1095,7 +1463,7 @@
 
 ### Improved
 
-- Redesigned admin pages to deliver a more modern, visually cohesive experience—replaced old error messages with clean toast notifications for clearer and more user-friendly feedback throughout the admin interface!
+- Redesigned admin pages to deliver a more modern, visually cohesive experience-replaced old error messages with clean toast notifications for clearer and more user-friendly feedback throughout the admin interface!
 - The plugins page has been redesigned to offer a more visually appealing and modern user experience.
 - Sidebar navigation now groups admin sections for improved organization and clarity, making it easier to find settings, content, plugins, and system options.
 - Introduced a brand new sidebar design for the server client interface, providing a modern look and improved usability.
@@ -1104,7 +1472,7 @@
 - Brand new footer design for mobile and pc users (More compact and small)
 - Admin and profile page links are now hidden from the user sidebar while you are actively viewing them.
 - Added new modals for streamlined allocation and spell selection when editing servers. Selections are now managed via a modern, searchable modal interface rather than older dropdowns.
-- Improved Docker Images for Spells: When editing a server, available Docker images are now correctly shown and selectable—images update live with the selected spell.
+- Improved Docker Images for Spells: When editing a server, available Docker images are now correctly shown and selectable-images update live with the selected spell.
 - Updated the admin UI to feature a more appropriate and visually fitting icon for Roles
 - Reordered action buttons in the Realm administration interface for improved visual layout.
 - Adjusted spacing in admin widgets to refine vertical and grid gaps for a cleaner UI.
@@ -1141,7 +1509,7 @@
 
 ### Added
 
-- Introduced support for premium plugins—enhance your panel with exclusive addon features!
+- Introduced support for premium plugins-enhance your panel with exclusive addon features!
 - Enabled plugin server UUID forwarding for advanced developer integrations.
 - Added plugin user UUID forwarding to support custom user tracking and integrations (for developers).
 - Allow plugins to optionally hide their name badges in the sidebar for a cleaner look.
@@ -1150,11 +1518,11 @@
 
 ### Fixed
 
-- Resolved an issue where navigating between plugin-rendered pages wouldn’t work as expected—switching between custom plugin pages is now seamless!
+- Resolved an issue where navigating between plugin-rendered pages wouldn’t work as expected-switching between custom plugin pages is now seamless!
 
 ### Improved
 
-- Significantly enhanced the overall UI experience, bringing smoother interactions, sharper visuals, and a more cohesive feel—special thanks to @Tweenty\_ for the design magic!
+- Significantly enhanced the overall UI experience, bringing smoother interactions, sharper visuals, and a more cohesive feel-special thanks to @Tweenty\_ for the design magic!
 
 ## v0.0.7-Alpha
 
@@ -1164,9 +1532,9 @@
 
 ### Fixed
 
-- Resolved an issue with the sidebar avatar positioning when collapsed—now perfectly aligned!
+- Resolved an issue with the sidebar avatar positioning when collapsed-now perfectly aligned!
 - Addressed a problem where the logo would fail to load until the theme was changed; logos now always appear as expected.
-- Fixed an annoying bug that prevented editing spells without features—you can now edit all spells seamlessly.
+- Fixed an annoying bug that prevented editing spells without features-you can now edit all spells seamlessly.
 - Fixed an issue where server variable visibility and permissions were not respected: variables marked as hidden or non-editable by the user were still shown or editable in the UI. Now, user view/edit restrictions for variables are properly enforced.
 - Fixed an issue where Docker images for Spells could not be viewed or edited because they weren't displayed in the edit drawer. Docker images are now properly shown and editable.
 
@@ -1180,7 +1548,7 @@
 
 ### Removed
 
-- Deprecated legacy realm logos—spells now manage logos for a cleaner and unified experience.
+- Deprecated legacy realm logos-spells now manage logos for a cleaner and unified experience.
 - Removed redundant realm author field, as this information is now fully managed by spells.
 - Removed the refresh button from server settings as it was unused and unnecessary.
 
@@ -1246,7 +1614,7 @@
 - Added comprehensive unit tests for more core admin controllers.
 - Added initial `.nayskutzu/rules/*` files, enabling extensive and fine-grained codebase navigation and enforcing coding standards across CLI commands, controllers, chat models, and routes for improved consistency and contributor onboarding.
 - Added "Pull file" support to the file manager, enabling users to pull/download files directly from remote URLs into the server. Manage and monitor remote downloads in real time from the Active Downloads panel.
-- Added automatic route indexing for plugins: Rather than requiring each plugin to register its own API routes during the app ready event, the route indexer now automatically discovers and loads routes from a `Routes` folder within each plugin. This simplifies plugin development—just place your route files in a `Routes` directory in your plugin, and they’ll be auto-registered without manual setup!
+- Added automatic route indexing for plugins: Rather than requiring each plugin to register its own API routes during the app ready event, the route indexer now automatically discovers and loads routes from a `Routes` folder within each plugin. This simplifies plugin development-just place your route files in a `Routes` directory in your plugin, and they’ll be auto-registered without manual setup!
 - Added full support for PostgreSQL databases, enabling seamless integration and management alongside MySQL and MariaDB.
 - Added support for users to upload their server and install logs to mclo.gs for easy sharing and diagnostics.
 - Added support for unique request IDs (`REQUEST_ID`) throughout backend and frontend responses for improved traceability of API calls, debugging, and support. All API responses now include a `request_id` field, and logs/diagnostics reference this value where possible.

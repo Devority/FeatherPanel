@@ -33,6 +33,9 @@ use Symfony\Component\HttpFoundation\Response;
 
 class WebSpaceDatabaseController
 {
+    /**
+     * GET …/databases - lists databases owned by this WebSpace.
+     */
     public function index(Request $request, string $uuidShort): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_READ);
@@ -55,6 +58,9 @@ class WebSpaceDatabaseController
         return ApiResponse::success(['data' => $databases], 'OK', 200);
     }
 
+    /**
+     * GET …/databases/hosts - database hosts available for this WebSpace.
+     */
     public function hosts(Request $request, string $uuidShort): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_READ);
@@ -73,6 +79,9 @@ class WebSpaceDatabaseController
         return ApiResponse::success(['hosts' => $sanitized], 'OK', 200);
     }
 
+    /**
+     * POST /api/user/webspaces/{uuidShort}/databases - provisions a new database on a shared host for this WebSpace.
+     */
     public function create(Request $request, string $uuidShort): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_CREATE);
@@ -111,11 +120,15 @@ class WebSpaceDatabaseController
             return ApiResponse::error('Database host is not available for this WebSpace node', 'DATABASE_HOST_NODE_MISMATCH', 400);
         }
 
-        if (!in_array($databaseHost['database_type'], ['mysql', 'mariadb', 'postgresql'], true)) {
+        if (!in_array($databaseHost['database_type'], ['mysql', 'mariadb', 'postgresql', 'mongodb', 'clickhouse'], true)) {
             return ApiResponse::error('Unsupported database type', 'UNSUPPORTED_DATABASE_TYPE', 400);
         }
 
         $databaseName = 'w' . $spaceId . '_' . $namePart;
+        $nameError = RemoteDatabaseProvisioner::validateDatabaseName($namePart, $databaseName);
+        if ($nameError !== null) {
+            return ApiResponse::error($nameError, 'VALIDATION_FAILED', 400);
+        }
         $username = 'u' . $spaceId . '_' . RemoteDatabaseProvisioner::generateRandomString(10);
         $password = RemoteDatabaseProvisioner::generateRandomString(16);
         $remote = (string) ($body['remote'] ?? '%');
@@ -175,6 +188,9 @@ class WebSpaceDatabaseController
         ], 'Database created', 201);
     }
 
+    /**
+     * DELETE …/databases/{id} - drops the database and user on the remote host.
+     */
     public function delete(Request $request, string $uuidShort, int $databaseId): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_DELETE);
@@ -219,6 +235,9 @@ class WebSpaceDatabaseController
         return ApiResponse::success([], 'Deleted', 200);
     }
 
+    /**
+     * POST …/databases/{id}/reset-password - rotates the DB user password.
+     */
     public function resetPassword(Request $request, string $uuidShort, int $databaseId): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_UPDATE);
@@ -245,6 +264,7 @@ class WebSpaceDatabaseController
                 $password,
                 (string) ($record['remote'] ?? '%'),
                 (int) ($record['max_connections'] ?? 0),
+                (string) $record['database'],
             );
         } catch (\Throwable $e) {
             return ApiResponse::error('Failed to reset password: ' . $e->getMessage(), 'RESET_FAILED', 500);
@@ -258,6 +278,9 @@ class WebSpaceDatabaseController
         return ApiResponse::success(['password' => $password], 'Password reset', 200);
     }
 
+    /**
+     * GET …/databases/{id}/dump - exports the database content for download.
+     */
     public function dump(Request $request, string $uuidShort, int $databaseId): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_READ);
@@ -304,6 +327,9 @@ class WebSpaceDatabaseController
         ], 'OK', 200);
     }
 
+    /**
+     * POST …/databases/{id}/dump - imports an uploaded dump into the database.
+     */
     public function restoreDump(Request $request, string $uuidShort, int $databaseId): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_UPDATE);
@@ -328,7 +354,15 @@ class WebSpaceDatabaseController
         }
 
         try {
-            RemoteDatabaseProvisioner::importDatabase($databaseHost, (string) $record['database'], $sql);
+            RemoteDatabaseProvisioner::importDatabase(
+                $databaseHost,
+                (string) $record['database'],
+                $sql,
+                (string) ($record['username'] ?? ''),
+                (string) ($record['password'] ?? ''),
+            );
+        } catch (\InvalidArgumentException $e) {
+            return ApiResponse::error('Restore failed: ' . $e->getMessage(), 'RESTORE_REJECTED', 400);
         } catch (\Throwable $e) {
             return ApiResponse::error('Restore failed: ' . $e->getMessage(), 'RESTORE_FAILED', 500);
         }
@@ -340,6 +374,9 @@ class WebSpaceDatabaseController
         return ApiResponse::success(['database' => $record['database']], 'OK', 200);
     }
 
+    /**
+     * GET …/databases/{id}/pma - checks whether phpMyAdmin is deployed for the host.
+     */
     public function checkPhpMyAdminInstalled(Request $request, string $uuidShort): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_READ);
@@ -347,13 +384,15 @@ class WebSpaceDatabaseController
             return $resolved;
         }
 
-        \App\Helpers\PhpMyAdmin::ensureInstalled();
-
+        // Cheap status check only — avoid ensureInstalled() file copies on every page load.
         return ApiResponse::success([
             'installed' => \App\Helpers\PhpMyAdmin::isInstalled(),
         ], 'OK', 200);
     }
 
+    /**
+     * POST …/databases/{id}/pma - issues a phpMyAdmin SSO token.
+     */
     public function generatePhpMyAdminToken(Request $request, string $uuidShort, int $databaseId): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_READ);
@@ -380,14 +419,19 @@ class WebSpaceDatabaseController
             return ApiResponse::error('Database host not found', 'DATABASE_HOST_NOT_FOUND', 404);
         }
 
-        $app = \App\App::getInstance(true);
-        $config = $app->getConfig();
-        $appUrl = $config->getSetting('APP_URL', 'https://featherpanel.mythical.systems');
-        if (!preg_match('/^https?:\/\//', $appUrl)) {
-            $appUrl = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https' : 'http')
-                . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost');
+        // MongoDB databases are managed through an external admin UI (e.g. mongo-express)
+        // configured via the MONGO_ADMIN_URL app setting, instead of phpMyAdmin.
+        $dbType = strtolower((string) ($record['database_type'] ?? $databaseHost['database_type'] ?? ''));
+        if ($dbType === 'mongodb') {
+            $mongoUrl = trim((string) \App\App::getInstance(true)->getConfig()->getSetting('MONGO_ADMIN_URL', ''));
+            if ($mongoUrl === '') {
+                return ApiResponse::error('No MongoDB admin UI configured (MONGO_ADMIN_URL)', 'MONGO_ADMIN_NOT_CONFIGURED', 404);
+            }
+
+            return ApiResponse::success(['url' => $mongoUrl], 'OK', 200);
         }
 
+        // Same-origin relative URL: never depend on APP_URL (placeholder demo host).
         try {
             $token = \App\Helpers\DatabaseSignonToken::mint([
                 'db' => $record['database'],
@@ -400,13 +444,16 @@ class WebSpaceDatabaseController
             return ApiResponse::error('Failed to prepare phpMyAdmin session', 'PHPMYADMIN_TOKEN_FAILED', 500);
         }
 
-        $pmaUrl = rtrim($appUrl, '/') . '/pma/token.php?' . http_build_query([
+        $pmaUrl = '/pma/token.php?' . http_build_query([
             'token' => $token,
         ]);
 
         return ApiResponse::success(['url' => $pmaUrl], 'OK', 200);
     }
 
+    /**
+     * GET …/databases/{id}/pgadmin - checks whether phpPgAdmin is deployed for the host.
+     */
     public function checkPhpPgAdminInstalled(Request $request, string $uuidShort): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_READ);
@@ -414,13 +461,14 @@ class WebSpaceDatabaseController
             return $resolved;
         }
 
-        \App\Helpers\PhpPgAdmin::ensureInstalled();
-
         return ApiResponse::success([
             'installed' => \App\Helpers\PhpPgAdmin::isInstalled(),
         ], 'OK', 200);
     }
 
+    /**
+     * POST …/databases/{id}/pgadmin - issues a phpPgAdmin SSO token.
+     */
     public function generatePhpPgAdminToken(Request $request, string $uuidShort, int $databaseId): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::DATABASE_READ);
@@ -456,14 +504,6 @@ class WebSpaceDatabaseController
             return ApiResponse::error('phpPgAdmin is only available for PostgreSQL databases', 'NOT_POSTGRES', 400);
         }
 
-        $app = \App\App::getInstance(true);
-        $config = $app->getConfig();
-        $appUrl = $config->getSetting('APP_URL', 'https://featherpanel.mythical.systems');
-        if (!preg_match('/^https?:\/\//', $appUrl)) {
-            $appUrl = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https' : 'http')
-                . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost');
-        }
-
         try {
             $token = \App\Helpers\DatabaseSignonToken::mint([
                 'db' => $record['database'],
@@ -476,7 +516,7 @@ class WebSpaceDatabaseController
             return ApiResponse::error('Failed to prepare phpPgAdmin session', 'PHPPGADMIN_TOKEN_FAILED', 500);
         }
 
-        $ppaUrl = rtrim($appUrl, '/') . '/ppa/token.php?' . http_build_query([
+        $ppaUrl = '/ppa/token.php?' . http_build_query([
             'token' => $token,
         ]);
 

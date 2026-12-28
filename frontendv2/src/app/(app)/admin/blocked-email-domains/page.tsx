@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { DataTable } from '@/components/featherui/DataTable';
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import axios from 'axios';
@@ -27,20 +29,8 @@ import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
-import {
-    Loader2,
-    Plus,
-    Trash2,
-    RefreshCw,
-    Upload,
-    MailX,
-    ShieldCheck,
-    Search,
-    ChevronLeft,
-    ChevronRight,
-    X,
-    AlertCircle,
-} from 'lucide-react';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { Loader2, Plus, Trash2, RefreshCw, Upload, MailX, ShieldCheck, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
@@ -49,6 +39,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface BlockedRow {
     id: number;
@@ -89,6 +80,7 @@ function formatAddedAt(iso: string | null): string {
 export default function BlockedEmailDomainsPage() {
     const { t } = useTranslation();
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [rows, setRows] = useState<BlockedRow[]>([]);
     const [page, setPage] = useState(1);
     const [totalPages, setTotalPages] = useState(1);
@@ -136,6 +128,7 @@ export default function BlockedEmailDomainsPage() {
             const effectivePage = opts?.page ?? page;
             const effectiveSearch = opts?.search ?? debouncedSearch;
             setLoading(true);
+            setLoadError(null);
             try {
                 const res = await axios.get<{ success: boolean; data?: ListResponse; message?: string }>(
                     '/api/admin/blocked-email-domains',
@@ -149,12 +142,12 @@ export default function BlockedEmailDomainsPage() {
                     setBlockingEnabled(res.data.data.blocking_enabled === 'true');
                     setPresetFile(res.data.data.preset_source_path || '');
                 } else {
-                    toast.error(
+                    setLoadError(
                         getApiErrorMessageFromPayload(res.data, t, 'admin.blocked_email_domains.messages.load_failed'),
                     );
                 }
             } catch (error) {
-                toast.error(getApiErrorMessage(error, t, 'admin.blocked_email_domains.messages.load_failed'));
+                setLoadError(getApiErrorMessage(error, t, 'admin.blocked_email_domains.messages.load_failed'));
             } finally {
                 setLoading(false);
             }
@@ -181,13 +174,13 @@ export default function BlockedEmailDomainsPage() {
 
     const sourceBadgeClass = (source: string) => {
         if (source === 'manual') {
-            return 'border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300';
+            return 'bg-sky-500/10 border-sky-500/25 text-sky-700 dark:text-sky-400';
         }
         if (source === 'preset') {
             return 'border-primary/25 bg-primary/10 text-primary dark:text-primary';
         }
         if (source === 'import') {
-            return 'border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-200';
+            return 'bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-400';
         }
         return 'border-border bg-muted text-muted-foreground';
     };
@@ -377,35 +370,14 @@ export default function BlockedEmailDomainsPage() {
     const bottomWidgets = getWidgets(WIDGET_PAGE, 'bottom-of-page');
 
     const paginationBar = (
-        <div className='border-border bg-card/50 flex items-center justify-between gap-4 rounded-xl border px-4 py-3 shadow-sm'>
-            <Button
-                variant='outline'
-                size='sm'
-                disabled={page <= 1 || loading}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className='gap-1.5'
-            >
-                <ChevronLeft className='h-4 w-4' />
-                {t('common.previous')}
-            </Button>
-            <span className='text-sm font-medium'>
-                {t('admin.blocked_email_domains.pagination', {
-                    total: String(total),
-                    page: String(page),
-                    pages: String(totalPages),
-                })}
-            </span>
-            <Button
-                variant='outline'
-                size='sm'
-                disabled={page >= totalPages || loading}
-                onClick={() => setPage((p) => p + 1)}
-                className='gap-1.5'
-            >
-                {t('common.next')}
-                <ChevronRight className='h-4 w-4' />
-            </Button>
-        </div>
+        <ListPagination
+            page={page}
+            totalPages={totalPages}
+            totalItems={total}
+            pageSize={limit}
+            disabled={loading}
+            onPageChange={setPage}
+        />
     );
 
     const isFilteredEmpty = !loading && rows.length === 0 && debouncedSearch.length > 0;
@@ -453,7 +425,7 @@ export default function BlockedEmailDomainsPage() {
                         {t('admin.blocked_email_domains.import_dialog_intro')}
                     </p>
                     <Tabs value={importTab} onValueChange={setImportTab} className='mt-4'>
-                        <TabsList className='grid h-auto w-full grid-cols-3 gap-1'>
+                        <TabsList className='grid w-full grid-cols-3 gap-1'>
                             <TabsTrigger value='preset'>
                                 {t('admin.blocked_email_domains.import_tab_preset')}
                             </TabsTrigger>
@@ -464,7 +436,7 @@ export default function BlockedEmailDomainsPage() {
                             <p className='text-muted-foreground text-sm'>
                                 {t('admin.blocked_email_domains.import_preset_body')}
                             </p>
-                            <p className='text-muted-foreground border-border/60 bg-muted/20 rounded-lg border px-3 py-2 font-mono text-xs'>
+                            <p className='fp-surface-inset text-muted-foreground rounded-lg border px-3 py-2 font-mono text-xs'>
                                 {presetFile || '-'}
                             </p>
                         </TabsContent>
@@ -500,7 +472,7 @@ export default function BlockedEmailDomainsPage() {
                         </TabsContent>
                     </Tabs>
                 </DialogContent>
-                <DialogFooter className='mt-6 flex-wrap gap-2 sm:justify-end'>
+                <DialogFooter className='flex-wrap gap-2 sm:justify-end'>
                     <Button variant='outline' type='button' disabled={importBusy} onClick={() => setImportOpen(false)}>
                         {t('admin.blocked_email_domains.import_cancel')}
                     </Button>
@@ -565,13 +537,13 @@ export default function BlockedEmailDomainsPage() {
                             id='new-domain-input'
                             placeholder={t('admin.blocked_email_domains.add_placeholder')}
                             value={newDomain}
-                            className='h-11'
+
                             onChange={(e) => setNewDomain(e.target.value)}
                             onKeyDown={(e) => e.key === 'Enter' && handleAdd()}
                         />
                     </div>
                     <Button
-                        className='h-11 shrink-0 sm:min-w-[120px]'
+                        className='shrink-0 sm:min-w-[120px]'
                         disabled={adding || !newDomain.trim()}
                         onClick={handleAdd}
                     >
@@ -587,12 +559,13 @@ export default function BlockedEmailDomainsPage() {
                 </div>
             </PageCard>
 
-            <div className='border-border bg-card/50 flex flex-col gap-4 rounded-2xl border p-4 shadow-sm backdrop-blur-md sm:flex-row sm:items-center'>
-                <div className='group relative flex-1'>
+            <div className='flex flex-col gap-3 sm:flex-row sm:items-center'>
+                <div className='group relative w-full min-w-0 flex-1'>
                     <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
                     <Input
                         placeholder={t('admin.blocked_email_domains.search_placeholder')}
-                        className='h-11 w-full pl-10'
+                        aria-label={t('admin.blocked_email_domains.search_placeholder')}
+                        className='w-full pl-9'
                         value={searchInput}
                         onChange={(e) => setSearchInput(e.target.value)}
                         onKeyDown={(e) => {
@@ -632,6 +605,8 @@ export default function BlockedEmailDomainsPage() {
 
             {loading ? (
                 <TableSkeleton count={6} />
+            ) : loadError && rows.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void load()} />
             ) : isFilteredEmpty ? (
                 <EmptyState
                     icon={Search}
@@ -651,7 +626,7 @@ export default function BlockedEmailDomainsPage() {
                 />
             ) : isTrulyEmpty ? (
                 <EmptyState
-                    icon={AlertCircle}
+                    icon={MailX}
                     title={t('admin.blocked_email_domains.empty')}
                     description={t('admin.blocked_email_domains.empty_hint')}
                     action={
@@ -662,75 +637,60 @@ export default function BlockedEmailDomainsPage() {
                     }
                 />
             ) : (
-                <div className='border-border/80 bg-card/40 overflow-hidden rounded-2xl border shadow-sm backdrop-blur-sm'>
-                    <div className='overflow-x-auto'>
-                        <table className='w-full min-w-[640px] text-sm'>
-                            <thead>
-                                <tr className='bg-muted/30 border-border/60 border-b'>
-                                    <th
-                                        scope='col'
-                                        className='text-muted-foreground px-4 py-3 text-left align-middle text-[10px] font-bold tracking-wider uppercase'
-                                    >
-                                        {t('admin.blocked_email_domains.col_domain')}
-                                    </th>
-                                    <th
-                                        scope='col'
-                                        className='text-muted-foreground w-[140px] px-4 py-3 text-left align-middle text-[10px] font-bold tracking-wider uppercase'
-                                    >
-                                        {t('admin.blocked_email_domains.col_source')}
-                                    </th>
-                                    <th
-                                        scope='col'
-                                        className='text-muted-foreground w-[180px] px-4 py-3 text-left align-middle text-[10px] font-bold tracking-wider uppercase'
-                                    >
-                                        {t('admin.blocked_email_domains.col_added')}
-                                    </th>
-                                    <th
-                                        scope='col'
-                                        className='text-muted-foreground w-24 px-4 py-3 text-right align-middle text-[10px] font-bold tracking-wider uppercase'
-                                    >
-                                        {t('common.actions')}
-                                    </th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {rows.map((r) => (
-                                    <tr
-                                        key={r.id}
-                                        className='border-border/40 hover:bg-muted/15 border-b transition-colors last:border-0'
-                                    >
-                                        <td className='px-4 py-3 align-middle'>
-                                            <span className='font-mono text-[13px] tracking-tight'>{r.domain}</span>
-                                        </td>
-                                        <td className='text-muted-foreground px-4 py-3 align-middle'>
-                                            <Badge
-                                                variant='outline'
-                                                className={cn('font-medium', sourceBadgeClass(r.source))}
-                                            >
-                                                {sourceLabel(r.source)}
-                                            </Badge>
-                                        </td>
-                                        <td className='text-muted-foreground px-4 py-3 align-middle text-xs'>
-                                            {formatAddedAt(r.created_at)}
-                                        </td>
-                                        <td className='px-4 py-3 text-right align-middle'>
-                                            <Button
-                                                variant='ghost'
-                                                size='sm'
-                                                className='text-destructive hover:bg-destructive/10 hover:text-destructive'
-                                                type='button'
-                                                title={t('common.delete')}
-                                                onClick={() => handleDelete(r.id, r.domain)}
-                                            >
-                                                <Trash2 className='h-4 w-4' />
-                                            </Button>
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
+                <DataTable
+                    rows={rows}
+                    rowKey={(r) => r.id}
+                    columns={[
+                        {
+                            key: 'domain',
+                            header: t('admin.blocked_email_domains.col_domain'),
+                            cell: (r) => <span className='font-mono text-[13px] tracking-tight'>{r.domain}</span>,
+                        },
+                        {
+                            key: 'source',
+                            header: t('admin.blocked_email_domains.col_source'),
+                            className: 'w-[140px]',
+                            cell: (r) => (
+                                <Badge variant='outline' className={cn('font-medium', sourceBadgeClass(r.source))}>
+                                    {sourceLabel(r.source)}
+                                </Badge>
+                            ),
+                        },
+                        {
+                            key: 'added',
+                            header: t('admin.blocked_email_domains.col_added'),
+                            className: 'text-muted-foreground w-[180px] text-xs',
+                            cell: (r) => formatAddedAt(r.created_at),
+                        },
+                    ]}
+                    actionsHeader={t('common.actions')}
+                    actions={(r) => (
+                        <Button
+                            variant='ghost'
+                            size='sm'
+                            className='hover:bg-destructive/10 hover:text-destructive h-9 w-9 p-0 lg:h-8 lg:w-8'
+                            type='button'
+                            title={t('common.delete')}
+                            aria-label={t('common.delete')}
+                            onClick={() => handleDelete(r.id, r.domain)}
+                        >
+                            <Trash2 className='h-4 w-4' />
+                        </Button>
+                    )}
+                    mobileCard={(r) => (
+                        <div className='flex min-w-0 items-start justify-between gap-3'>
+                            <div className='min-w-0 space-y-1'>
+                                <div className='font-mono text-[13px] tracking-tight [overflow-wrap:anywhere]'>
+                                    {r.domain}
+                                </div>
+                                <div className='text-muted-foreground text-xs'>{formatAddedAt(r.created_at)}</div>
+                            </div>
+                            <Badge variant='outline' className={cn('shrink-0 font-medium', sourceBadgeClass(r.source))}>
+                                {sourceLabel(r.source)}
+                            </Badge>
+                        </div>
+                    )}
+                />
             )}
 
             {bottomWidgets.length > 0 ? (
@@ -738,6 +698,7 @@ export default function BlockedEmailDomainsPage() {
                     <WidgetRenderer widgets={bottomWidgets} />
                 </div>
             ) : null}
+            <AdminPageTips page='blocked-email-domains' />
         </div>
     );
 }

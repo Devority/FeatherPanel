@@ -22,7 +22,23 @@ namespace App\Chat;
  */
 class MailQueue
 {
+    /** Marks a body that carries a live one-time code; such bodies are never shown back in the panel. */
+    public const ONE_TIME_CODE_MARKER = '<!-- fp:one-time-code -->';
     private static string $table = 'featherpanel_mail_queue';
+
+    /**
+     * Hide the body of a mail that carries a one-time code, so a signed-in
+     * session (or an admin viewing the account) cannot read the code back
+     * from the panel instead of the inbox.
+     */
+    public static function redactOneTimeCode(array $mail): array
+    {
+        if (isset($mail['body']) && is_string($mail['body']) && str_contains($mail['body'], self::ONE_TIME_CODE_MARKER)) {
+            $mail['body'] = '<p>This message contained a one-time code. It is only shown in your mailbox.</p>';
+        }
+
+        return $mail;
+    }
 
     /**
      * @return int|bool New queue row id on success, true when SMTP is disabled (nothing queued), false on validation or DB failure
@@ -32,7 +48,7 @@ class MailQueue
         $app = \App\App::getInstance(false, true);
         $config = new \App\Config\ConfigFactory($app->getDatabase()->getPdo());
         if ($config->getSetting(\App\Config\ConfigInterface::SMTP_ENABLED, 'false') !== 'true') {
-            $app->getLogger()->warning('SMTP disabled skipping enqueue/send');
+            $app->getLogger()->warning('Mail disabled skipping enqueue/send');
 
             return true;
         }
@@ -43,15 +59,25 @@ class MailQueue
                 return false;
             }
         }
+        $filtered = self::filterOutgoingMail($data);
+        if ($filtered === false) {
+            return true;
+        }
+        $data = $filtered;
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
         $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-        $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+        $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
         $stmt = $pdo->prepare($sql);
         if ($stmt->execute($data)) {
             $id = (int) $pdo->lastInsertId();
 
             \App\Helpers\IAsyncRunnerService::notifyMailPending($id);
+            self::emitMailSent($id, $data);
 
             return $id;
         }
@@ -120,11 +146,12 @@ class MailQueue
         }
         unset($data['id']);
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
         $fields = array_keys($data);
         if (empty($fields)) {
             return false;
         }
-        $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+        $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
         $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
         $stmt = $pdo->prepare($sql);
         $data['id'] = $id;
@@ -201,5 +228,48 @@ class MailQueue
         \App\Helpers\IAsyncRunnerService::notifyMailPending($id);
 
         return true;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     *
+     * @return array<string, mixed>|false
+     */
+    private static function filterOutgoingMail(array $data): array | false
+    {
+        try {
+            $filtered = \App\Plugins\PluginEvents::getInstance()->filterCancellable('onMailSending', $data);
+        } catch (\Throwable $e) {
+            return $data;
+        }
+        if ($filtered === false || (is_array($filtered) && !empty($filtered['cancel']))) {
+            return false;
+        }
+        if (!is_array($filtered)) {
+            return $data;
+        }
+        foreach (['user_uuid', 'subject', 'body'] as $field) {
+            if (!isset($filtered[$field]) || trim((string) $filtered[$field]) === '') {
+                return $data;
+            }
+        }
+
+        return $filtered;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    private static function emitMailSent(int $id, array $data): void
+    {
+        try {
+            \App\Plugins\PluginEvents::getInstance()->emit('onMailSent', [[
+                'id' => $id,
+                'user_uuid' => $data['user_uuid'] ?? '',
+                'subject' => $data['subject'] ?? '',
+                'body' => $data['body'] ?? '',
+            ]]);
+        } catch (\Throwable $e) {
+        }
     }
 }

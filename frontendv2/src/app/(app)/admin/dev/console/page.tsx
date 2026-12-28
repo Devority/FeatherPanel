@@ -15,6 +15,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { APP_MONO_FONT_STACK } from '@/lib/mono-font';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
@@ -200,7 +201,7 @@ export default function ConsolePage() {
                 if (result.return_code !== 0 && !result.stderr) {
                     toast.warning(
                         t('admin.dev.console.messages.command_failed', {
-                            code: result.return_code.toString() || 'Unknown',
+                            code: result.return_code.toString() || t('common.unknown'),
                         }),
                     );
                 }
@@ -370,11 +371,14 @@ export default function ConsolePage() {
                                         <span className='text-muted-foreground'>OS:</span> {systemInfo.os}
                                     </div>
                                     <div>
-                                        <span className='text-muted-foreground'>Server:</span>{' '}
+                                        <span className='text-muted-foreground'>
+                                            {t('ui.admin.dev.console.server')}
+                                        </span>{' '}
                                         {systemInfo.server_software}
                                     </div>
                                     <div>
-                                        <span className='text-muted-foreground'>User:</span> {systemInfo.user}
+                                        <span className='text-muted-foreground'>{t('ui.admin.dev.console.user')}</span>{' '}
+                                        {systemInfo.user}
                                     </div>
                                 </div>
                             </div>
@@ -385,7 +389,10 @@ export default function ConsolePage() {
                                         <span className='text-muted-foreground'>PHP:</span> {systemInfo.php_version}
                                     </div>
                                     <div>
-                                        <span className='text-muted-foreground'>Uptime:</span> {systemInfo.uptime}
+                                        <span className='text-muted-foreground'>
+                                            {t('ui.admin.dev.console.uptime')}
+                                        </span>{' '}
+                                        {systemInfo.uptime}
                                     </div>
                                 </div>
                             </div>
@@ -393,15 +400,15 @@ export default function ConsolePage() {
                                 <h3 className='mb-2 font-semibold'>{t('admin.dev.console.disk_usage')}</h3>
                                 <div className='space-y-1 text-sm'>
                                     <div>
-                                        <span className='text-muted-foreground'>Used:</span>{' '}
+                                        <span className='text-muted-foreground'>{t('ui.admin.dev.console.used')}</span>{' '}
                                         {formatBytes(systemInfo.disk_usage.used)}
                                     </div>
                                     <div>
-                                        <span className='text-muted-foreground'>Free:</span>{' '}
+                                        <span className='text-muted-foreground'>{t('ui.admin.dev.console.free')}</span>{' '}
                                         {formatBytes(systemInfo.disk_usage.free)}
                                     </div>
                                     <div>
-                                        <span className='text-muted-foreground'>Usage:</span>{' '}
+                                        <span className='text-muted-foreground'>{t('ui.admin.dev.console.usage')}</span>{' '}
                                         {systemInfo.disk_usage.percentage}%
                                     </div>
                                 </div>
@@ -416,40 +423,40 @@ export default function ConsolePage() {
 
                         <div
                             ref={terminalRef}
-                            className='border-border/50 h-96 overflow-auto rounded-xl border bg-black p-4 font-mono text-sm text-green-400'
+                            className='border-border/50 h-96 overflow-auto rounded-lg border bg-black p-4 font-mono text-sm text-emerald-400'
                             style={{ fontFamily: APP_MONO_FONT_STACK }}
                         >
                             {terminalLines.map((line) => (
                                 <div key={line.id} className='mb-1'>
                                     {line.type === 'command' && (
-                                        <span className='font-medium text-green-400'>{line.content}</span>
+                                        <span className='font-medium text-emerald-400'>{line.content}</span>
                                     )}
                                     {line.type === 'error' && <span className='text-red-400'>{line.content}</span>}
                                     {line.type === 'info' && (
-                                        <span className='text-blue-400'>
+                                        <span className='text-sky-400'>
                                             [{line.timestamp}] {line.content}
                                         </span>
                                     )}
-                                    {line.type === 'output' && <span className='text-gray-300'>{line.content}</span>}
+                                    {line.type === 'output' && <span className='text-zinc-300'>{line.content}</span>}
                                 </div>
                             ))}
 
                             {isLoading && (
-                                <div className='flex items-center gap-2 text-yellow-400'>
+                                <div className='flex items-center gap-2 text-amber-400'>
                                     <div className='animate-pulse'>●</div>
                                     <span>{t('admin.dev.console.executing')}</span>
                                 </div>
                             )}
                         </div>
 
-                        <div className='border-border/50 bg-muted/30 rounded-xl border p-4'>
+                        <div className='fp-surface-inset rounded-lg border p-4'>
                             <div className='flex items-center gap-2'>
-                                <span className='shrink-0 font-mono text-sm text-green-400'>{getPrompt()}</span>
+                                <span className='shrink-0 font-mono text-sm text-emerald-400'>{getPrompt()}</span>
                                 <Input
                                     ref={inputRef}
                                     value={commandInput}
                                     onChange={(e) => setCommandInput(e.target.value)}
-                                    className='flex-1 border-none bg-transparent font-mono text-sm text-green-400 focus:border-none focus:ring-0'
+                                    className='flex-1 border-none bg-transparent font-mono text-sm text-emerald-400 focus:border-none focus:ring-0'
                                     placeholder={t('admin.dev.console.enter_command')}
                                     disabled={isLoading}
                                     autoComplete='off'
@@ -481,6 +488,8 @@ export default function ConsolePage() {
                     </div>
                 </PageCard>
             </div>
+            <AdminPageTips page='dev-console' />
+
             <WidgetRenderer widgets={getWidgets('admin-dev-console', 'bottom-of-page')} />
         </>
     );

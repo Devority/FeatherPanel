@@ -54,13 +54,13 @@ interface CommandBlockProps {
 
 function CommandBlock({ command, copyLabel, onCopy, preClassName }: CommandBlockProps) {
     return (
-        <div className='overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950'>
-            <div className='flex justify-end border-b border-zinc-800 bg-zinc-900 px-3 py-2'>
+        <div className='overflow-hidden rounded-lg border border-[var(--fp-surface-border)] bg-zinc-950'>
+            <div className='flex justify-end border-b border-[var(--fp-surface-border)] bg-zinc-900 px-3 py-2'>
                 <Button
                     type='button'
                     variant='plain'
                     size='sm'
-                    className='border border-zinc-600 bg-zinc-800 text-zinc-100 hover:border-zinc-500 hover:bg-zinc-700 hover:text-white'
+                    className='border border-[var(--fp-surface-border)] bg-zinc-800 text-zinc-100 hover:border-[var(--fp-surface-border)] hover:bg-zinc-700 hover:text-white'
                     onClick={onCopy}
                 >
                     <Copy className='mr-2 h-4 w-4 shrink-0' />
@@ -69,7 +69,7 @@ function CommandBlock({ command, copyLabel, onCopy, preClassName }: CommandBlock
             </div>
             <pre
                 className={
-                    preClassName ?? 'overflow-x-auto p-4 font-mono text-xs break-all whitespace-pre-wrap text-zinc-300'
+                    preClassName ?? 'p-4 font-mono text-xs break-words break-all whitespace-pre-wrap text-zinc-300'
                 }
             >
                 {command}
@@ -141,7 +141,7 @@ export function FeatherQuilldTab({ nodeId, handleResetToken, resetting, configRe
                         </p>
                     ) : null}
                     {setupLoading ? (
-                        <div className='text-muted-foreground rounded-xl border border-white/5 bg-zinc-950/50 p-4 text-sm'>
+                        <div className='text-muted-foreground rounded-lg border border-[var(--fp-surface-border)] bg-zinc-950/50 p-4 text-sm'>
                             {t('common.loading')}...
                         </div>
                     ) : setupData ? (
@@ -194,7 +194,7 @@ export function FeatherQuilldTab({ nodeId, handleResetToken, resetting, configRe
                                         command={joinYaml}
                                         copyLabel={t('admin.webNodes.quilld.copy_join_config')}
                                         onCopy={() => copyToClipboard(joinYaml, t)}
-                                        preClassName='scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent overflow-x-auto p-6 font-mono text-xs whitespace-pre text-zinc-300 max-h-[24rem]'
+                                        preClassName='scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent whitespace-pre-wrap break-words p-6 font-mono text-xs text-zinc-300 max-h-[24rem]'
                                     />
                                 </div>
                             )}
@@ -214,7 +214,7 @@ export function FeatherQuilldTab({ nodeId, handleResetToken, resetting, configRe
                 <div className='space-y-6'>
                     <p className='text-muted-foreground text-sm'>{t('admin.webNodes.quilld.runtime_config_help')}</p>
                     {configLoading ? (
-                        <div className='text-muted-foreground rounded-xl border border-white/5 bg-zinc-950/50 p-4 text-sm'>
+                        <div className='text-muted-foreground rounded-lg border border-[var(--fp-surface-border)] bg-zinc-950/50 p-4 text-sm'>
                             {t('common.loading')}...
                         </div>
                     ) : runtimeYaml ? (
@@ -222,27 +222,23 @@ export function FeatherQuilldTab({ nodeId, handleResetToken, resetting, configRe
                             command={runtimeYaml}
                             copyLabel={t('admin.webNodes.quilld.copy_runtime_config')}
                             onCopy={() => copyToClipboard(runtimeYaml, t)}
-                            preClassName='scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent overflow-x-auto p-6 font-mono text-xs whitespace-pre text-zinc-300 max-h-[32rem]'
+                            preClassName='scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent whitespace-pre-wrap break-words p-6 font-mono text-xs text-zinc-300 max-h-[32rem]'
                         />
                     ) : (
                         <p className='text-muted-foreground text-sm'>{t('admin.webNodes.quilld.config_unavailable')}</p>
                     )}
 
-                    <div className='space-y-4 border-t border-white/5 pt-6'>
+                    <div className='space-y-4 border-t border-[var(--fp-surface-border)] pt-6'>
                         <div className='flex items-center justify-between'>
                             <div>
-                                <h4 className='text-sm font-bold text-white'>{t('admin.webNodes.daemon.reset_key')}</h4>
+                                <h4 className='text-foreground text-sm font-semibold'>
+                                    {t('admin.webNodes.daemon.reset_key')}
+                                </h4>
                                 <p className='text-muted-foreground mt-1 text-xs'>
                                     {t('admin.webNodes.quilld.reset_key_help')}
                                 </p>
                             </div>
-                            <Button
-                                type='button'
-                                variant='destructive'
-                                onClick={handleResetToken}
-                                loading={resetting}
-                                className='h-11 px-6'
-                            >
+                            <Button type='button' variant='destructive' onClick={handleResetToken} loading={resetting}>
                                 <RefreshCw className='mr-2 h-4 w-4' />
                                 {t('admin.webNodes.daemon.reset_key')}
                             </Button>

@@ -18,20 +18,59 @@
 namespace App\Chat;
 
 use App\App;
+use App\Realtime\Events;
+use App\Runtime\RequestContext;
 
 class Activity
 {
     private static string $table = 'featherpanel_activity';
 
+    /**
+     * Append or replace the impersonation tag on an activity context string.
+     */
+    public static function withImpersonationContext(string $context, string $adminName, string $userName): string
+    {
+        $tag = 'admin ' . $adminName . ' as user ' . $userName;
+        if ($context === '' || !str_contains($context, ' as user ')) {
+            return $context === '' ? $tag : ($context . ' (' . $tag . ')');
+        }
+
+        return $context;
+    }
+
     public static function createActivity(array $data): int | false
     {
+        // While an admin is impersonating, attribute the row to the admin (actor)
+        // and keep user_uuid as the effective (impersonated) user. Callers may set
+        // actor_uuid themselves (start/stop/request logs); we only fill it in when missing.
+        if (RequestContext::isImpersonating()) {
+            if (empty($data['actor_uuid'])) {
+                $data['actor_uuid'] = RequestContext::impersonatorUuid();
+            }
+            $adminName = RequestContext::impersonatorUsername() ?? RequestContext::impersonatorUuid();
+            $userName = RequestContext::effectiveUsername() ?? RequestContext::effectiveUserUuid();
+            $context = isset($data['context']) ? (string) $data['context'] : '';
+            $data['context'] = self::withImpersonationContext($context, (string) $adminName, (string) $userName);
+        }
+
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
         $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-        $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+        $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
         $stmt = $pdo->prepare($sql);
         if ($stmt->execute($data)) {
-            return (int) $pdo->lastInsertId();
+            $id = (int) $pdo->lastInsertId();
+            try {
+                Events::activityChanged((string) ($data['user_uuid'] ?? ''));
+            } catch (\Throwable) {
+                // Realtime is best-effort.
+            }
+
+            return $id;
         }
 
         return false;
@@ -145,8 +184,12 @@ class Activity
     public static function updateActivity(int $id, array $data): bool
     {
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
-        $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+        $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
         $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
         $stmt = $pdo->prepare($sql);
         $data['id'] = $id;

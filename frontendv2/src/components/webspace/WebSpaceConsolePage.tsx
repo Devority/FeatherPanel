@@ -15,7 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { useCallback, useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { useParams } from 'next/navigation';
 import axios from 'axios';
 import { AlertTriangle, Loader2 } from 'lucide-react';
@@ -31,10 +32,8 @@ import {
     parseWebSpaceUtilization,
     type WebSpaceUtilization,
 } from '@/components/webspace/WebSpaceInfoCards';
-import { WebSpaceTerminalPanel } from '@/components/webspace/WebSpaceTerminalPanel';
 import { WebSpaceHealthBanners } from '@/components/webspace/WebSpaceSetupChecklist';
-import ServerPerformance from '@/components/server/ServerPerformance';
-import { Card, CardContent } from '@/components/ui/card';
+import ServerPerformance from '@/components/server/ServerPerformanceLazy';
 import type { QuilldStats } from '@/hooks/useQuilldWebSocket';
 import type { WebSpaceAccessUrls } from '@/lib/webspace-urls';
 import { displayWebSpaceStatus } from '@/lib/webspace-utils';
@@ -59,6 +58,11 @@ interface WebSpaceDetails {
     web_node_fqdn?: string | null;
     access?: WebSpaceAccessUrls;
 }
+
+// The terminal pulls in xterm; load it only when the console is shown.
+const WebSpaceTerminalPanel = lazy(() =>
+    import('@/components/webspace/WebSpaceTerminalPanel').then((m) => ({ default: m.WebSpaceTerminalPanel })),
+);
 
 export default function WebSpaceConsolePage() {
     const params = useParams();
@@ -88,7 +92,9 @@ export default function WebSpaceConsolePage() {
     const [cpuData, setCpuData] = useState<Array<{ timestamp: number; value: number }>>([]);
     const [memoryData, setMemoryData] = useState<Array<{ timestamp: number; value: number }>>([]);
     const [diskData, setDiskData] = useState<Array<{ timestamp: number; value: number }>>([]);
-    const [networkData, setNetworkData] = useState<Array<{ timestamp: number; value: number }>>([]);
+    const [networkData, setNetworkData] = useState<Array<{ timestamp: number; value: number; rx: number; tx: number }>>(
+        [],
+    );
     const [networkRxTotal, setNetworkRxTotal] = useState(0);
     const [networkTxTotal, setNetworkTxTotal] = useState(0);
     const [currentNetworkRx, setCurrentNetworkRx] = useState(0);
@@ -218,8 +224,21 @@ export default function WebSpaceConsolePage() {
                     setCurrentNetworkRx(smoothNetworkRef.current.rx);
                     setCurrentNetworkTx(smoothNetworkRef.current.tx);
 
-                    const totalRate = smoothNetworkRef.current.rx + smoothNetworkRef.current.tx;
-                    setNetworkData((prev) => [...prev, { timestamp, value: totalRate }].slice(-maxDataPoints));
+                    // Snapshot once so value, rx and tx of a point always match, even if another
+                    // stats tick updates the ref before React runs the updater.
+                    const { rx, tx } = smoothNetworkRef.current;
+                    const totalRate = rx + tx;
+                    setNetworkData((prev) =>
+                        [
+                            ...prev,
+                            {
+                                timestamp,
+                                value: totalRate,
+                                rx,
+                                tx,
+                            },
+                        ].slice(-maxDataPoints),
+                    );
                 }
             }
 
@@ -242,7 +261,7 @@ export default function WebSpaceConsolePage() {
                 setCpuData([{ timestamp, value: 0 }]);
                 setMemoryData([{ timestamp, value: 0 }]);
                 setDiskData([{ timestamp, value: 0 }]);
-                setNetworkData([{ timestamp, value: 0 }]);
+                setNetworkData([{ timestamp, value: 0, rx: 0, tx: 0 }]);
             }, 0);
             return () => clearTimeout(timer);
         }
@@ -288,13 +307,12 @@ export default function WebSpaceConsolePage() {
 
     if (!space) {
         return (
-            <div className='flex min-h-[50vh] items-center justify-center'>
-                <div className='text-center'>
-                    <AlertTriangle className='text-destructive mx-auto mb-4 h-12 w-12' />
-                    <h2 className='mb-2 text-2xl font-bold'>{t('webSpaces.console.not_found.title')}</h2>
-                    <p className='text-muted-foreground'>{t('webSpaces.console.not_found.message')}</p>
-                </div>
-            </div>
+            <ErrorState
+                className='min-h-[50vh]'
+                title={t('webSpaces.console.not_found.title')}
+                message={t('webSpaces.console.not_found.message')}
+                onRetry={() => void load()}
+            />
         );
     }
 
@@ -343,7 +361,7 @@ export default function WebSpaceConsolePage() {
             <WebSpaceHealthBanners util={mergedUtil} space={space} />
 
             {(transfer?.phase === 'running' || space.status === 'transferring') && (
-                <div className='border-border/50 bg-card/50 rounded-xl border px-4 py-3 text-sm backdrop-blur-xl'>
+                <div className='fp-surface rounded-lg border px-4 py-3 text-sm'>
                     <p className='font-medium'>{t('webSpaces.overview.transferInProgress')}</p>
                     <p className='text-muted-foreground mt-1'>
                         {transfer?.message || t('webSpaces.overview.transferInProgressHelp')}
@@ -352,75 +370,95 @@ export default function WebSpaceConsolePage() {
             )}
 
             {transfer?.phase === 'failed' && (
-                <div className='border-destructive/40 bg-destructive/5 rounded-xl border px-4 py-3 text-sm'>
-                    <p className='font-medium'>{t('webSpaces.overview.transferFailed')}</p>
+                <div role='alert' className='border-destructive/40 rounded-lg border px-4 py-3 text-sm'>
+                    <p className='text-destructive font-medium'>{t('webSpaces.overview.transferFailed')}</p>
                     <p className='text-muted-foreground mt-1'>
                         {transfer.message || t('webSpaces.overview.transferFailedHelp')}
                     </p>
                 </div>
             )}
 
-            <div className='grid grid-cols-1 items-start gap-4 xl:grid-cols-12 xl:gap-5 2xl:gap-6'>
-                <div className='flex min-h-[calc(100dvh-12rem)] min-w-0 flex-col gap-4 xl:col-span-9'>
+            <WebSpaceInfoCards
+                status={space.status}
+                state={displayStatus}
+                webplateName={space.webplate_name}
+                nodeName={space.web_node_name}
+                domains={domains}
+                ssl={space.ssl}
+                backendPort={space.backend_port}
+                nodeFqdn={space.web_node_fqdn}
+                access={space.access}
+                util={mergedUtil}
+            />
+
+            <div>
+                <div className='flex min-w-0 flex-col gap-4'>
                     {!canConsole && (
-                        <Card className='border-2 border-yellow-500/20 bg-yellow-500/10'>
-                            <CardContent className='p-4'>
-                                <div className='flex items-center gap-4'>
-                                    <div className='flex h-12 w-12 items-center justify-center rounded-lg border-yellow-500/20 bg-yellow-500/10'>
-                                        <AlertTriangle className='h-6 w-6 text-yellow-500' />
-                                    </div>
-                                    <div className='flex-1'>
-                                        <p className='font-semibold text-yellow-500'>
-                                            {t('webSpaces.console.wsRequired')}
-                                        </p>
-                                    </div>
-                                </div>
-                            </CardContent>
-                        </Card>
+                        <div
+                            role='status'
+                            className='fp-surface-inset flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-sm'
+                        >
+                            <AlertTriangle
+                                className='h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400'
+                                aria-hidden
+                            />
+                            <p className='font-medium'>{t('webSpaces.console.wsRequired')}</p>
+                        </div>
                     )}
 
                     {canConsole ? (
-                        <div className='flex min-h-0 flex-1 flex-col'>
-                            <WebSpaceTerminalPanel
-                                jwtEndpoint={`/api/user/webspaces/${uuidShort}/jwt`}
-                                enabled={!!uuidShort}
-                                runtimeState={liveState ?? space.state ?? 'stopped'}
-                                installMode='auto'
-                                canSendCommands={canSendConsole}
-                                onStats={handleStatsUpdate}
-                                onConnectionChange={(status) => {
-                                    if (status === 'connected') setConnectionStatus('connected');
-                                    else if (status === 'connecting') setConnectionStatus('connecting');
-                                    else if (status === 'error') setConnectionStatus('error');
-                                    else setConnectionStatus('disconnected');
-                                }}
-                                onInstallCompleted={() => void load()}
-                                onStatus={(status) => {
-                                    if (
-                                        [
-                                            'running',
-                                            'stopped',
-                                            'starting',
-                                            'stopping',
-                                            'offline',
-                                            'installing',
-                                            'reinstalling',
-                                            'installed',
-                                        ].includes(status)
-                                    ) {
+                        <div className='flex h-[min(70dvh,40rem)] min-h-[22rem] flex-col xl:h-[max(34rem,calc(100dvh-24rem))]'>
+                            <Suspense
+                                fallback={
+                                    <div
+                                        className='fp-surface h-80 w-full animate-pulse rounded-lg border'
+                                        aria-hidden
+                                    />
+                                }
+                            >
+                                <WebSpaceTerminalPanel
+                                    jwtEndpoint={`/api/user/webspaces/${uuidShort}/jwt`}
+                                    enabled={!!uuidShort}
+                                    runtimeState={liveState ?? space.state ?? 'stopped'}
+                                    installMode='auto'
+                                    canSendCommands={canSendConsole}
+                                    onStats={handleStatsUpdate}
+                                    onConnectionChange={(status) => {
+                                        if (status === 'connected') setConnectionStatus('connected');
+                                        else if (status === 'connecting') setConnectionStatus('connecting');
+                                        else if (status === 'error') setConnectionStatus('error');
+                                        else setConnectionStatus('disconnected');
+                                    }}
+                                    onInstallCompleted={() => void load()}
+                                    onStatus={(status) => {
                                         if (
-                                            ['running', 'stopped', 'starting', 'stopping', 'offline'].includes(status)
+                                            [
+                                                'running',
+                                                'stopped',
+                                                'starting',
+                                                'stopping',
+                                                'offline',
+                                                'installing',
+                                                'reinstalling',
+                                                'installed',
+                                            ].includes(status)
                                         ) {
-                                            setLiveState(status);
+                                            if (
+                                                ['running', 'stopped', 'starting', 'stopping', 'offline'].includes(
+                                                    status,
+                                                )
+                                            ) {
+                                                setLiveState(status);
+                                            }
+                                            if (['installing', 'reinstalling', 'installed'].includes(status)) {
+                                                setSpace((prev) => (prev ? { ...prev, status } : prev));
+                                            }
+                                            if (status === 'installed') void load();
                                         }
-                                        if (['installing', 'reinstalling', 'installed'].includes(status)) {
-                                            setSpace((prev) => (prev ? { ...prev, status } : prev));
-                                        }
-                                        if (status === 'installed') void load();
-                                    }
-                                }}
-                                showPopoutButton={false}
-                            />
+                                    }}
+                                    showPopoutButton={false}
+                                />
+                            </Suspense>
                         </div>
                     ) : null}
 
@@ -441,22 +479,6 @@ export default function WebSpaceConsolePage() {
                     )}
 
                     <WidgetRenderer widgets={getWidgets('webspace-console', 'after-terminal')} />
-                </div>
-
-                <div className='min-w-0 space-y-4 xl:col-span-3'>
-                    <WebSpaceInfoCards
-                        status={space.status}
-                        state={displayStatus}
-                        webplateName={space.webplate_name}
-                        nodeName={space.web_node_name}
-                        domains={domains}
-                        ssl={space.ssl}
-                        backendPort={space.backend_port}
-                        nodeFqdn={space.web_node_fqdn}
-                        access={space.access}
-                        util={mergedUtil}
-                        className='xl:grid-cols-1'
-                    />
                 </div>
             </div>
 

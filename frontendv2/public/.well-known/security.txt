@@ -1,0 +1,5 @@
+# FeatherPanel - security contact (RFC 9116)
+# Report vulnerabilities via GitHub Security Advisories on the upstream repository.
+Contact: https://github.com/MythicalLTD/FeatherPanel/security/advisories/new
+Expires: 2026-12-31T23:59:59.000Z
+Preferred-Languages: en

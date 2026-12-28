@@ -28,6 +28,7 @@ use App\Helpers\AppUrlHelper;
 use App\Services\Wings\Wings;
 use App\Helpers\WingsUrlHelper;
 use App\CloudFlare\CloudFlareRealIP;
+use App\Services\NodeVisibilityService;
 use App\Plugins\Events\Events\ServerEvent;
 
 /**
@@ -36,15 +37,88 @@ use App\Plugins\Events\Events\ServerEvent;
 class ServerTransferInitiator
 {
     /**
+     * Pure option check before DB/node lookups.
+     *
+     * @param array<string, mixed> $options
+     *
+     * @return array{success: false, error: string, code: string, http_status: int}|null
+     */
+    public static function validateDestinationNodeOption(array $options): ?array
+    {
+        if (!isset($options['destination_node_id']) || !is_numeric($options['destination_node_id'])) {
+            return ['success' => false, 'error' => 'Invalid or missing destination_node_id', 'code' => 'INVALID_DESTINATION_NODE', 'http_status' => 400];
+        }
+
+        return null;
+    }
+
+    /**
+     * Pure same-node / status gates (active-transfer DB check stays in initiate()).
+     *
+     * @param array<string, mixed> $server
+     *
+     * @return array{success: false, error: string, code: string, http_status: int}|null
+     */
+    public static function validateServerTransferState(array $server, int $destinationNodeId): ?array
+    {
+        if ((int) ($server['node_id'] ?? 0) === $destinationNodeId) {
+            return ['success' => false, 'error' => 'Cannot transfer server to the same node', 'code' => 'SAME_SOURCE_DESTINATION', 'http_status' => 400];
+        }
+
+        $status = (string) ($server['status'] ?? '');
+        if ($status === 'transferring') {
+            return ['success' => false, 'error' => 'Server is already being transferred', 'code' => 'ALREADY_TRANSFERRING', 'http_status' => 400];
+        }
+        if ($status === 'installing' || $status === 'restoring') {
+            return ['success' => false, 'error' => 'Server cannot be transferred while installing or restoring', 'code' => 'SERVER_NOT_TRANSFERABLE', 'http_status' => 400];
+        }
+
+        return null;
+    }
+
+    /**
+     * Opt-out: restore power after transfer unless restore_power_state === false.
+     *
+     * @param array<string, mixed> $options
+     */
+    public static function shouldRestorePowerState(array $options): bool
+    {
+        return !array_key_exists('restore_power_state', $options) || $options['restore_power_state'] !== false;
+    }
+
+    /**
+     * Keep only well-formed backup UUIDs that belong to the server.
+     *
+     * @param list<mixed> $requested
+     * @param array<string, true> $ownedLowerUuidSet
+     *
+     * @return list<string>
+     */
+    public static function filterOwnedBackupUuids(array $requested, array $ownedLowerUuidSet): array
+    {
+        $backupUuids = [];
+        foreach ($requested as $backupUuid) {
+            if (is_string($backupUuid) && preg_match('/^[a-f0-9\-]{36}$/i', $backupUuid)) {
+                $normalized = strtolower($backupUuid);
+                if (isset($ownedLowerUuidSet[$normalized])) {
+                    $backupUuids[] = $normalized;
+                }
+            }
+        }
+
+        return array_values(array_unique($backupUuids));
+    }
+
+    /**
      * @param array<string, mixed> $options
      *                                      - destination_node_id (required)
      *                                      - destination_allocation_id (optional)
      *                                      - destination_additional_allocations (optional int[])
      *                                      - auto_allocate (bool, default true when primary allocation omitted)
      *                                      - auto_open_ports (bool, create missing allocations from Wings IPs)
-     *                                      - backups (optional string[] backup UUIDs to transfer — Calagopus)
+     *                                      - backups (optional string[] backup UUIDs to transfer - Calagopus)
      *                                      - include_all_backups (bool, include all successful server backups when no explicit backups are supplied)
-     *                                      - delete_backups (bool, delete transferred backups on source — Calagopus)
+     *                                      - delete_backups (bool, delete transferred backups on source - Calagopus)
      *
      * @return array{success: bool, error?: string, code?: string, http_status?: int, transfer_id?: int|false, new_allocation?: int|null, new_additional_allocations?: int[]}
      */
@@ -55,22 +129,26 @@ class ServerTransferInitiator
             return ['success' => false, 'error' => 'Server not found', 'code' => 'SERVER_NOT_FOUND', 'http_status' => 404];
         }
 
-        if (!isset($options['destination_node_id']) || !is_numeric($options['destination_node_id'])) {
-            return ['success' => false, 'error' => 'Invalid or missing destination_node_id', 'code' => 'INVALID_DESTINATION_NODE', 'http_status' => 400];
+        $destinationOptionError = self::validateDestinationNodeOption($options);
+        if ($destinationOptionError !== null) {
+            return $destinationOptionError;
         }
 
         $destinationNodeId = (int) $options['destination_node_id'];
-
-        if ((int) $server['node_id'] === $destinationNodeId) {
-            return ['success' => false, 'error' => 'Cannot transfer server to the same node', 'code' => 'SAME_SOURCE_DESTINATION', 'http_status' => 400];
+        if (!NodeVisibilityService::canViewNode($actingUser, 'wings', (int) ($server['node_id'] ?? 0))) {
+            return ['success' => false, 'error' => 'Server not found', 'code' => 'SERVER_NOT_FOUND', 'http_status' => 404];
+        }
+        if (!NodeVisibilityService::canViewNode($actingUser, 'wings', $destinationNodeId)) {
+            return ['success' => false, 'error' => 'Destination node not found', 'code' => 'DESTINATION_NODE_NOT_FOUND', 'http_status' => 404];
         }
 
-        if ($server['status'] === 'transferring' || ServerTransfer::hasActiveTransfer($serverId)) {
+        $stateError = self::validateServerTransferState($server, $destinationNodeId);
+        if ($stateError !== null) {
+            return $stateError;
+        }
+
+        if (ServerTransfer::hasActiveTransfer($serverId)) {
             return ['success' => false, 'error' => 'Server is already being transferred', 'code' => 'ALREADY_TRANSFERRING', 'http_status' => 400];
-        }
-
-        if ($server['status'] === 'installing' || $server['status'] === 'restoring') {
-            return ['success' => false, 'error' => 'Server cannot be transferred while installing or restoring', 'code' => 'SERVER_NOT_TRANSFERABLE', 'http_status' => 400];
         }
 
         $destinationNode = Node::getNodeById($destinationNodeId);
@@ -84,6 +162,9 @@ class ServerTransferInitiator
         }
 
         $originalNodeId = (int) $server['node_id'];
+        // Opt-out: restore the power state after the transfer unless explicitly disabled.
+        $restorePowerState = self::shouldRestorePowerState($options);
+        $powerStateBefore = TransferPowerRestorer::captureState($server, $sourceNode);
         $originalAllocationId = $server['allocation_id'];
 
         $currentAllocations = Allocation::getByServerId($serverId);
@@ -216,16 +297,8 @@ class ServerTransferInitiator
 
             $backupUuids = [];
             if (isset($options['backups']) && is_array($options['backups'])) {
-                foreach ($options['backups'] as $backupUuid) {
-                    if (is_string($backupUuid) && preg_match('/^[a-f0-9\-]{36}$/i', $backupUuid)) {
-                        $normalized = strtolower($backupUuid);
-                        // Only forward backups that actually belong to this server.
-                        if (isset($serverBackupUuids[$normalized])) {
-                            $backupUuids[] = $normalized;
-                        }
-                    }
-                }
-                $backupUuids = array_values(array_unique($backupUuids));
+                // Only forward backups that actually belong to this server.
+                $backupUuids = self::filterOwnedBackupUuids($options['backups'], $serverBackupUuids);
             }
 
             if ($backupUuids === [] && !empty($options['include_all_backups'])) {
@@ -262,6 +335,8 @@ class ServerTransferInitiator
                 'status' => 'in_progress',
                 'progress' => 0.0,
                 'started_at' => date('Y-m-d H:i:s'),
+                'power_state_before' => $powerStateBefore,
+                'restore_power_state' => $restorePowerState ? 1 : 0,
                 'metadata' => [
                     'backups' => $backupUuids,
                     'delete_backups' => $deleteBackups,
@@ -336,10 +411,24 @@ class ServerTransferInitiator
         bool $moveAll,
         array $actingUser,
         int $maxPerRequest = 100,
+        bool $restorePowerState = true,
     ): array {
         $initiated = [];
         $failed = [];
         $skipped = [];
+
+        if (!NodeVisibilityService::canViewNode($actingUser, 'wings', $destinationNodeId)) {
+            return [
+                'initiated' => [],
+                'failed' => [[
+                    'server_id' => 0,
+                    'name' => '',
+                    'error' => 'Destination node not found',
+                    'code' => 'DESTINATION_NODE_NOT_FOUND',
+                ]],
+                'skipped' => [],
+            ];
+        }
 
         if ($sourceNodeId === $destinationNodeId) {
             return [
@@ -430,6 +519,7 @@ class ServerTransferInitiator
                 'destination_allocation_id' => $primaryId,
                 'destination_additional_allocations' => $additionalIds,
                 'auto_allocate' => false,
+                'restore_power_state' => $restorePowerState,
             ], $actingUser);
 
             if ($result['success']) {

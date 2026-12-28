@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import axios from 'axios';
@@ -22,11 +24,11 @@ import { useTranslation } from '@/contexts/TranslationContext';
 import { getApiErrorMessage } from '@/lib/api-errors';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
-import { Input } from '@/components/featherui/Input';
 import { PageCard } from '@/components/featherui/PageCard';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
-import { EmptyState } from '@/components/featherui/EmptyState';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Select } from '@/components/ui/select-native';
 import {
     Dialog,
@@ -37,11 +39,11 @@ import {
     DialogTitle,
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
+import { Input } from '@/components/featherui/Input';
 import { toast } from 'sonner';
 import {
     Sparkles,
     Plus,
-    Search,
     Pencil,
     Trash2,
     ChevronLeft,
@@ -55,15 +57,19 @@ import {
     Download,
     Upload,
     CloudDownload,
+    RefreshCw,
     BookOpen,
     Box,
     Wrench,
     GitBranch,
     FolderTree,
+    Link2,
 } from 'lucide-react';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { usePersistedListFilters } from '@/hooks/usePersistedListFilters';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import type { SpellVersionStatus } from '@/components/admin/spell-versions/types';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface Spell {
     id: number;
@@ -110,7 +116,7 @@ export default function SpellsPage() {
     const urlRealmId = searchParams?.get('realm_id') ?? '';
     const fileInputRef = useRef<HTMLInputElement>(null);
 
-    const { filters, patchFilters, hydrated } = usePersistedListFilters(
+    const { filters, patchFilters, hydrated, resetFilters, isFiltered } = usePersistedListFilters(
         SPELLS_LIST_FILTERS_KEY,
         SPELLS_LIST_FILTERS_DEFAULTS,
     );
@@ -124,7 +130,55 @@ export default function SpellsPage() {
     }, [urlRealmId, filters.realmId, patchFilters]);
 
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [spells, setSpells] = useState<Spell[]>([]);
+    const [versionStatuses, setVersionStatuses] = useState<Record<string, SpellVersionStatus>>({});
+    const [checkingUpdates, setCheckingUpdates] = useState(false);
+
+    const loadVersionStatuses = useCallback(async () => {
+        try {
+            const { data } = await axios.get('/api/admin/spell-versions/status');
+            setVersionStatuses(data.data.statuses || {});
+        } catch {
+            // Badges are optional: the list works without them.
+        }
+    }, []);
+
+    useEffect(() => {
+        void loadVersionStatuses();
+    }, [loadVersionStatuses]);
+
+    const checkAllSpellUpdates = async () => {
+        setCheckingUpdates(true);
+        try {
+            // The server checks the spells in batches, oldest check first, and reports how many
+            // are left. Keep going until every spell was checked, with a cap so a stuck counter
+            // cannot loop forever.
+            let updates = 0;
+            let remaining = 0;
+            for (let round = 0; round < 20; round++) {
+                const { data } = await axios.post('/api/admin/spell-versions/check');
+                const statuses = (data.data.statuses || {}) as Record<string, SpellVersionStatus>;
+                setVersionStatuses((prev) => ({ ...prev, ...statuses }));
+                updates += Object.values(statuses).filter((status) => status.update_available).length;
+                remaining = Number(data.data.remaining ?? 0);
+                if (remaining <= 0) break;
+            }
+            if (remaining > 0) {
+                toast.info(t('admin.spells.versions.check_all_partial', { remaining: String(remaining) }));
+            } else {
+                toast.success(
+                    updates > 0
+                        ? t('admin.spells.versions.check_all_updates', { count: String(updates) })
+                        : t('admin.spells.versions.check_all_none'),
+                );
+            }
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'admin.spells.versions.check_failed'));
+        } finally {
+            setCheckingUpdates(false);
+        }
+    };
     const [realms, setRealms] = useState<Realm[]>([]);
     const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
     const [currentRealm, setCurrentRealm] = useState<Realm | null>(null);
@@ -141,6 +195,9 @@ export default function SpellsPage() {
     const [importRealmId, setImportRealmId] = useState('');
     const [importing, setImporting] = useState(false);
     const pendingImportFile = useRef<File | null>(null);
+    const [urlImportOpen, setUrlImportOpen] = useState(false);
+    const [urlImportRealmId, setUrlImportRealmId] = useState('');
+    const [urlImportUrl, setUrlImportUrl] = useState('');
     const [isReorderMode, setIsReorderMode] = useState(false);
     const [reorderLoading, setReorderLoading] = useState(false);
     const [hasOrderChanges, setHasOrderChanges] = useState(false);
@@ -190,6 +247,7 @@ export default function SpellsPage() {
                     },
                 });
 
+                setLoadError(null);
                 setSpells(data.data.spells || []);
                 const apiPagination = data.data.pagination;
                 setPagination({
@@ -200,7 +258,7 @@ export default function SpellsPage() {
                 });
             } catch (error) {
                 console.error('Error fetching spells:', error);
-                toast.error(getApiErrorMessage(error, t, 'admin.spells.messages.fetch_failed'));
+                setLoadError(getApiErrorMessage(error, t, 'admin.spells.messages.fetch_failed'));
             } finally {
                 setLoading(false);
             }
@@ -266,11 +324,12 @@ export default function SpellsPage() {
             formData.append('file', file);
             formData.append('realm_id', realmId);
 
-            await axios.post('/api/admin/spells/import', formData, {
+            const { data } = await axios.post('/api/admin/spells/import', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' },
             });
 
             toast.success(t('admin.spells.messages.imported'));
+            showImportWarnings(data?.data?.warnings);
             setRefreshKey((prev) => prev + 1);
             setImportDialogOpen(false);
             setImportRealmId('');
@@ -281,6 +340,50 @@ export default function SpellsPage() {
             pendingImportFile.current = null;
         } catch (error) {
             console.error('Error importing spell:', error);
+            toast.error(getApiErrorMessage(error, t, 'admin.spells.messages.import_failed'));
+        } finally {
+            setImporting(false);
+        }
+    };
+
+    const showImportWarnings = (warnings: unknown) => {
+        if (!Array.isArray(warnings) || warnings.length === 0) return;
+        toast.warning(t('admin.spells.messages.import_warnings'), {
+            description: warnings.filter((w) => typeof w === 'string').join('\n'),
+            duration: 12000,
+        });
+    };
+
+    const openUrlImport = () => {
+        setUrlImportRealmId(realmIdParam || '');
+        setUrlImportUrl('');
+        setUrlImportOpen(true);
+    };
+
+    const handleUrlImportSubmit = async () => {
+        if (!urlImportRealmId) {
+            toast.error(t('admin.spells.messages.select_realm'));
+            return;
+        }
+        const url = urlImportUrl.trim();
+        if (!/^https?:\/\/\S+$/i.test(url)) {
+            toast.error(t('admin.spells.messages.invalid_import_url'));
+            return;
+        }
+
+        setImporting(true);
+        try {
+            const { data } = await axios.post('/api/admin/spells/import/url', {
+                realm_id: Number(urlImportRealmId),
+                url,
+            });
+            toast.success(t('admin.spells.messages.imported'));
+            showImportWarnings(data?.data?.warnings);
+            setRefreshKey((prev) => prev + 1);
+            setUrlImportOpen(false);
+            setUrlImportUrl('');
+        } catch (error) {
+            console.error('Error importing spell from URL:', error);
             toast.error(getApiErrorMessage(error, t, 'admin.spells.messages.import_failed'));
         } finally {
             setImporting(false);
@@ -432,6 +535,12 @@ export default function SpellsPage() {
                             </>
                         )}
                         {!isReorderMode && (
+                            <Button variant='outline' onClick={checkAllSpellUpdates} loading={checkingUpdates}>
+                                <RefreshCw className='mr-2 h-4 w-4' />
+                                {t('admin.spells.versions.check_all')}
+                            </Button>
+                        )}
+                        {!isReorderMode && (
                             <Button variant='outline' onClick={() => router.push('/admin/feathercloud/spells')}>
                                 <CloudDownload className='mr-2 h-4 w-4' />
                                 {t('admin.spells.browse_marketplace')}
@@ -444,16 +553,11 @@ export default function SpellsPage() {
             <WidgetRenderer widgets={getWidgets('admin-spells', 'after-header')} />
 
             {!isReorderMode && (
-                <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                    <div className='group relative w-full flex-1'>
-                        <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                        <Input
-                            placeholder={t('admin.spells.search_placeholder')}
-                            value={searchQuery}
-                            onChange={(e) => patchFilters({ searchQuery: e.target.value })}
-                            className='h-11 w-full pl-10'
-                        />
-                    </div>
+                <AdminListToolbar
+                    searchPlaceholder={t('admin.spells.search_placeholder')}
+                    searchValue={searchQuery}
+                    onSearchChange={(value) => patchFilters({ searchQuery: value })}
+                >
                     <div className='flex gap-2'>
                         <Button onClick={() => router.push('/admin/spells/create')}>
                             <Plus className='mr-2 h-4 w-4' />
@@ -463,60 +567,49 @@ export default function SpellsPage() {
                             <Upload className='mr-2 h-4 w-4' />
                             {t('admin.spells.import')}
                         </Button>
+                        <Button variant='outline' onClick={openUrlImport}>
+                            <Link2 className='mr-2 h-4 w-4' />
+                            {t('admin.spells.import_url')}
+                        </Button>
                         <input
                             ref={fileInputRef}
                             type='file'
-                            accept='application/json'
+                            accept='.json,.yaml,.yml,application/json,application/yaml,application/x-yaml,text/yaml'
                             className='hidden'
                             onChange={handleImport}
                         />
                     </div>
-                </div>
+                </AdminListToolbar>
             )}
 
             {pagination.totalPages > 1 && !loading && !isReorderMode && (
-                <div className='border-border bg-card/50 mb-4 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.hasPrev}
-                        onClick={() => patchFilters({ page: page - 1 })}
-                        className='gap-1.5'
-                    >
-                        <ChevronLeft className='h-4 w-4' />
-                        {t('common.previous')}
-                    </Button>
-                    <span className='text-sm font-medium'>
-                        {page} / {pagination.totalPages}
-                    </span>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.hasNext}
-                        onClick={() => patchFilters({ page: page + 1 })}
-                        className='gap-1.5'
-                    >
-                        {t('common.next')}
-                        <ChevronRight className='h-4 w-4' />
-                    </Button>
-                </div>
+                <ListPagination
+                    page={page}
+                    totalPages={pagination.totalPages}
+                    onPageChange={(nextPage) => patchFilters({ page: nextPage })}
+                    className='mb-4'
+                />
             )}
 
             {loading ? (
                 <TableSkeleton count={5} />
+            ) : loadError && spells.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => setRefreshKey((k) => k + 1)} />
             ) : spells.length === 0 ? (
-                <EmptyState
+                <ListEmptyState
                     icon={Sparkles}
-                    title={t('admin.spells.no_results')}
-                    description={t('admin.spells.search_placeholder')}
+                    title={t('emptyStates.spells.title')}
+                    description={t('emptyStates.spells.description')}
                     action={
                         <Button onClick={() => router.push('/admin/spells/create')}>{t('admin.spells.create')}</Button>
                     }
+                    filtered={isFiltered}
+                    onClearFilters={resetFilters}
                 />
             ) : isReorderMode ? (
                 <div className='space-y-6'>
                     {hasOrderChanges && (
-                        <div className='flex items-center gap-2 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm text-amber-600'>
+                        <div className='text-foreground fp-surface-inset flex items-center gap-2 rounded-lg border p-4 text-sm [&_svg]:text-amber-500'>
                             <AlertCircle className='h-4 w-4' />
                             {t('admin.spells.order.unsaved_changes')}
                         </div>
@@ -533,6 +626,7 @@ export default function SpellsPage() {
                                     </div>
                                     <div className='flex flex-col gap-0.5'>
                                         <Button
+                                            aria-label={t('common.moveUp')}
                                             variant='ghost'
                                             size='icon'
                                             className='h-6 w-6'
@@ -542,6 +636,7 @@ export default function SpellsPage() {
                                             <ArrowUp className='h-3 w-3' />
                                         </Button>
                                         <Button
+                                            aria-label={t('common.moveDown')}
                                             variant='ghost'
                                             size='icon'
                                             className='h-6 w-6'
@@ -552,7 +647,7 @@ export default function SpellsPage() {
                                         </Button>
                                     </div>
                                     <div className='min-w-0 flex-1'>
-                                        <p className='truncate font-bold'>{spell.name}</p>
+                                        <p className='truncate font-semibold'>{spell.name}</p>
                                         {spell.author ? (
                                             <p className='text-muted-foreground truncate text-xs'>{spell.author}</p>
                                         ) : null}
@@ -563,45 +658,69 @@ export default function SpellsPage() {
                     </PageCard>
                 </div>
             ) : (
-                <div className='grid grid-cols-1 gap-4'>
+                <ResourceTable>
                     <WidgetRenderer widgets={getWidgets('admin-spells', 'before-list')} />
                     {spells.map((spell) => (
                         <ResourceCard
                             key={spell.id}
                             title={spell.name}
-                            subtitle={spell.realm_name || 'No realm'}
+                            subtitle={spell.realm_name || t('ui.admin.spells.noRealm')}
                             icon={Sparkles}
-                            badges={
-                                spell.author
+                            badges={[
+                                ...(spell.author
                                     ? [
                                           {
                                               label: spell.author,
-                                              className: 'bg-blue-500/10 text-blue-600 border-blue-500/20',
+                                              className:
+                                                  'bg-sky-500/10 border-sky-500/25 text-sky-700 dark:text-sky-400',
                                           },
                                       ]
-                                    : []
-                            }
+                                    : []),
+                                ...(versionStatuses[String(spell.id)]?.pinned
+                                    ? [
+                                          {
+                                              label: t('admin.spells.versions.pinned'),
+                                              className: 'bg-muted text-muted-foreground border-border',
+                                          },
+                                      ]
+                                    : versionStatuses[String(spell.id)]?.update_available
+                                      ? [
+                                            {
+                                                label: t('admin.spells.versions.update_available'),
+                                                className:
+                                                    'bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-400',
+                                            },
+                                        ]
+                                      : []),
+                            ]}
                             description={
                                 <div className='text-muted-foreground mt-1 line-clamp-2 text-sm'>
-                                    {spell.description || 'No description'}
+                                    {spell.description || t('ui.admin.spells.noDescription')}
                                 </div>
                             }
                             actions={
                                 <div className='flex items-center gap-2'>
                                     <Button
+                                        aria-label={t('common.edit')}
                                         size='sm'
                                         variant='ghost'
                                         onClick={() => router.push(`/admin/spells/${spell.id}/edit`)}
                                     >
                                         <Pencil className='h-4 w-4' />
                                     </Button>
-                                    <Button size='sm' variant='ghost' onClick={() => handleExport(spell)}>
+                                    <Button
+                                        aria-label={t('common.download')}
+                                        size='sm'
+                                        variant='ghost'
+                                        onClick={() => handleExport(spell)}
+                                    >
                                         <Download className='h-4 w-4' />
                                     </Button>
                                     <Button
+                                        aria-label={t('common.delete')}
                                         size='sm'
                                         variant='ghost'
-                                        className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                        className='hover:text-destructive hover:bg-destructive/10'
                                         onClick={() => handleDelete(spell)}
                                     >
                                         <Trash2 className='h-4 w-4' />
@@ -610,12 +729,13 @@ export default function SpellsPage() {
                             }
                         />
                     ))}
-                </div>
+                </ResourceTable>
             )}
 
             {pagination.totalPages > 1 && !isReorderMode && (
                 <div className='mt-8 flex items-center justify-center gap-2'>
                     <Button
+                        aria-label={t('common.previousPage')}
                         variant='outline'
                         size='icon'
                         disabled={!pagination.hasPrev}
@@ -627,6 +747,7 @@ export default function SpellsPage() {
                         {page} / {pagination.totalPages}
                     </span>
                     <Button
+                        aria-label={t('common.nextPage')}
                         variant='outline'
                         size='icon'
                         disabled={!pagination.hasNext}
@@ -638,36 +759,36 @@ export default function SpellsPage() {
             )}
 
             {!isReorderMode && (
-                <PageCard title={t('admin.spells.help.cross_compatible.title')} icon={Sparkles} variant='default'>
+                <TipCard title={t('admin.spells.help.cross_compatible.title')} icon={Sparkles} variant='default'>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.spells.help.cross_compatible.description')}
                     </p>
-                </PageCard>
+                </TipCard>
             )}
 
             {!isReorderMode && (
-                <div className='grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4'>
-                    <PageCard title={t('admin.spells.help.what_are_spells.title')} icon={BookOpen}>
+                <TipGrid>
+                    <TipCard title={t('admin.spells.help.what_are_spells.title')} icon={BookOpen}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.spells.help.what_are_spells.description')}
                         </p>
-                    </PageCard>
-                    <PageCard title={t('admin.spells.help.how_to_use.title')} icon={Box}>
+                    </TipCard>
+                    <TipCard title={t('admin.spells.help.how_to_use.title')} icon={Box}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.spells.help.how_to_use.description')}
                         </p>
-                    </PageCard>
-                    <PageCard title={t('admin.spells.help.under_the_hood.title')} icon={Wrench}>
+                    </TipCard>
+                    <TipCard title={t('admin.spells.help.under_the_hood.title')} icon={Wrench}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.spells.help.under_the_hood.description')}
                         </p>
-                    </PageCard>
-                    <PageCard title={t('admin.spells.help.sources.title')} icon={GitBranch}>
+                    </TipCard>
+                    <TipCard title={t('admin.spells.help.sources.title')} icon={GitBranch}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.spells.help.sources.description')}
                         </p>
-                    </PageCard>
-                </div>
+                    </TipCard>
+                </TipGrid>
             )}
 
             <Dialog
@@ -684,11 +805,15 @@ export default function SpellsPage() {
                 <DialogContent>
                     <DialogHeader>
                         <DialogTitle>{t('admin.spells.import')}</DialogTitle>
-                        <DialogDescription>{t('admin.spells.import_dialog_description')}</DialogDescription>
+                        <DialogDescription>
+                            {t('admin.spells.import_dialog_description')} {t('admin.spells.import_formats')}
+                        </DialogDescription>
                     </DialogHeader>
                     <div className='space-y-4 py-4'>
                         <div className='space-y-2'>
-                            <Label>{t('admin.spells.form.realm')} *</Label>
+                            <Label>
+                                {t('admin.spells.form.realm')} <span className='font-semibold text-red-500'>*</span>
+                            </Label>
                             <Select value={importRealmId} onChange={(e) => setImportRealmId(e.target.value)}>
                                 <option value=''>{t('admin.spells.form.realm_placeholder')}</option>
                                 {realms.map((realm) => (
@@ -701,9 +826,74 @@ export default function SpellsPage() {
                     </div>
                     <DialogFooter>
                         <Button variant='outline' onClick={() => setImportDialogOpen(false)} disabled={importing}>
-                            Cancel
+                            {t('common.cancel')}
                         </Button>
                         <Button onClick={handleImportDialogSubmit} loading={importing}>
+                            {t('admin.spells.import')}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+            <Dialog
+                open={urlImportOpen}
+                onOpenChange={(open) => {
+                    if (importing) return;
+                    setUrlImportOpen(open);
+                }}
+            >
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>{t('admin.spells.import_url')}</DialogTitle>
+                        <DialogDescription>{t('admin.spells.import_url_description')}</DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className='space-y-4 py-4'
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleUrlImportSubmit();
+                        }}
+                    >
+                        <div className='space-y-2'>
+                            <Label htmlFor='spell-import-url'>
+                                {t('admin.spells.import_url_label')}{' '}
+                                <span className='font-semibold text-red-500'>*</span>
+                            </Label>
+                            <Input
+                                id='spell-import-url'
+                                type='url'
+                                inputMode='url'
+                                autoComplete='off'
+                                placeholder={t('admin.spells.import_url_placeholder')}
+                                value={urlImportUrl}
+                                onChange={(e) => setUrlImportUrl(e.target.value)}
+                                disabled={importing}
+                            />
+                            <p className='text-muted-foreground text-xs'>{t('admin.spells.import_url_help')}</p>
+                        </div>
+                        <div className='space-y-2'>
+                            <Label>
+                                {t('admin.spells.form.realm')} <span className='font-semibold text-red-500'>*</span>
+                            </Label>
+                            <Select
+                                value={urlImportRealmId}
+                                onChange={(e) => setUrlImportRealmId(e.target.value)}
+                                disabled={importing}
+                            >
+                                <option value=''>{t('admin.spells.form.realm_placeholder')}</option>
+                                {realms.map((realm) => (
+                                    <option key={realm.id} value={realm.id}>
+                                        {realm.name}
+                                    </option>
+                                ))}
+                            </Select>
+                        </div>
+                        <p className='text-muted-foreground text-xs'>{t('admin.spells.import_formats')}</p>
+                    </form>
+                    <DialogFooter>
+                        <Button variant='outline' onClick={() => setUrlImportOpen(false)} disabled={importing}>
+                            {t('common.cancel')}
+                        </Button>
+                        <Button onClick={handleUrlImportSubmit} loading={importing}>
                             {t('admin.spells.import')}
                         </Button>
                     </DialogFooter>

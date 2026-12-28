@@ -159,7 +159,7 @@ class VdsChatbotController
         }
 
         try {
-            $conversations = ChatConversation::getConversationsByUser($currentUser['uuid'], 50);
+            $conversations = ChatConversation::getConversationsByUser($currentUser['uuid'], 50, 'vds');
 
             return ApiResponse::success(['conversations' => $conversations], 'Conversations retrieved successfully');
         } catch (\Exception $e) {
@@ -214,8 +214,8 @@ class VdsChatbotController
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
-            // Verify conversation belongs to user
-            if ($conversation['user_uuid'] !== $currentUser['uuid']) {
+            // Verify conversation belongs to user and VDS scope
+            if ($conversation['user_uuid'] !== $currentUser['uuid'] || !ChatConversation::matchesScope($conversation, 'vds')) {
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
@@ -267,8 +267,8 @@ class VdsChatbotController
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
-            // Verify conversation belongs to user
-            if ($conversation['user_uuid'] !== $currentUser['uuid']) {
+            // Verify conversation belongs to user and VDS scope
+            if ($conversation['user_uuid'] !== $currentUser['uuid'] || !ChatConversation::matchesScope($conversation, 'vds')) {
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
@@ -335,13 +335,16 @@ class VdsChatbotController
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
-            // Verify conversation belongs to user
-            if ($conversation['user_uuid'] !== $currentUser['uuid']) {
+            // Verify conversation belongs to user and VDS scope
+            if ($conversation['user_uuid'] !== $currentUser['uuid'] || !ChatConversation::matchesScope($conversation, 'vds')) {
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
             $data   = json_decode($request->getContent(), true);
             $memory = $data['memory'] ?? '';
+            if (!is_string($memory)) {
+                return ApiResponse::error('Memory must be a string', 'INVALID_DATA_TYPE', 400);
+            }
 
             $updated = ChatConversation::updateConversation($id, [
                 'memory' => $memory,
@@ -381,28 +384,41 @@ class VdsChatbotController
         }
 
         $data = json_decode($request->getContent(), true) ?: [];
-        if (!isset($data['message']) || empty(trim($data['message']))) {
+        if (!isset($data['message']) || !is_scalar($data['message']) || empty(trim((string) $data['message']))) {
             throw new \InvalidArgumentException('Message is required');
         }
 
-        $message = trim($data['message']);
+        $message = trim((string) $data['message']);
         $history = $data['history'] ?? [];
         $pageContext = $data['pageContext'] ?? [];
+        if (!is_array($history) || !is_array($pageContext)) {
+            throw new \InvalidArgumentException('history and pageContext must be arrays');
+        }
         $conversationId = $data['conversation_id'] ?? null;
 
         $conversation = null;
         if ($conversationId) {
             $conversation = ChatConversation::getConversationById((int) $conversationId);
-            if ($conversation && $conversation['user_uuid'] !== $currentUser['uuid']) {
+            if (
+                $conversation
+                && (
+                    $conversation['user_uuid'] !== $currentUser['uuid']
+                    || !ChatConversation::matchesScope($conversation, 'vds')
+                )
+            ) {
                 throw new \RuntimeException('Conversation not found');
             }
         }
 
         if (!$conversation) {
-            $conversationId = ChatConversation::createConversation([
+            $createData = [
                 'user_uuid' => $currentUser['uuid'],
                 'title' => substr($message, 0, 255),
-            ]);
+            ];
+            if (ChatConversation::hasColumn('scope')) {
+                $createData['scope'] = 'vds';
+            }
+            $conversationId = ChatConversation::createConversation($createData);
             if (!$conversationId) {
                 throw new \RuntimeException('Failed to create conversation');
             }

@@ -24,7 +24,11 @@ use App\Chat\MailQueue;
 use App\Chat\MailTemplate;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
+use App\Mail\MailTemplateHtml;
+use App\Mail\MailTemplateCatalog;
+use App\Mail\MailTemplateSupport;
 use App\CloudFlare\CloudFlareRealIP;
+use App\Helpers\Validation\RequestValidator;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use App\Plugins\Events\Events\MailTemplatesEvent;
@@ -95,6 +99,9 @@ use App\Plugins\Events\Events\MailTemplatesEvent;
 )]
 class MailTemplatesController
 {
+    /** Largest stored body: the column is TEXT (65535 bytes). */
+    private const MAX_BODY_BYTES = 65535;
+
     #[OA\Get(
         path: '/api/admin/mail-templates',
         summary: 'Get all mail templates',
@@ -154,6 +161,7 @@ class MailTemplatesController
         $page = (int) $request->query->get('page', 1);
         $limit = (int) $request->query->get('limit', 10);
         $search = $request->query->get('search', '');
+        $category = trim((string) $request->query->get('category', ''));
         $includeDeleted = $request->query->get('include_deleted', 'false') === 'true';
 
         if ($page < 1) {
@@ -168,15 +176,22 @@ class MailTemplatesController
 
         $templates = MailTemplate::getAll($includeDeleted);
 
-        // Apply search filter
+        $templates = array_map(static fn (array $template): array => MailTemplateCatalog::enrich($template), $templates);
+
         if (!empty($search)) {
             $templates = array_filter($templates, function ($template) use ($search) {
-                return stripos($template['name'], $search) !== false
-                    || stripos($template['subject'], $search) !== false;
+                return stripos((string) $template['name'], $search) !== false
+                    || stripos((string) $template['subject'], $search) !== false
+                    || stripos((string) ($template['label'] ?? ''), $search) !== false
+                    || stripos((string) ($template['category'] ?? ''), $search) !== false;
             });
+        }
+        if ($category !== '') {
+            $templates = array_filter($templates, static fn (array $template): bool => ($template['category'] ?? '') === $category);
         }
 
         // Apply pagination
+        $templates = array_values($templates);
         $total = count($templates);
         $totalPages = ceil($total / $limit);
         $offset = ($page - 1) * $limit;
@@ -187,6 +202,7 @@ class MailTemplatesController
 
         return ApiResponse::success([
             'templates' => $templates,
+            'categories' => self::categoryList(),
             'pagination' => [
                 'current_page' => $page,
                 'per_page' => $limit,
@@ -241,7 +257,7 @@ class MailTemplatesController
             return ApiResponse::error('Mail template not found', 'TEMPLATE_NOT_FOUND', 404);
         }
 
-        return ApiResponse::success(['template' => $template], 'Mail template fetched successfully', 200);
+        return ApiResponse::success(['template' => MailTemplateCatalog::enrich($template)], 'Mail template fetched successfully', 200);
     }
 
     #[OA\Post(
@@ -272,44 +288,19 @@ class MailTemplatesController
     )]
     public function create(Request $request): Response
     {
-        $data = json_decode($request->getContent(), true);
-
-        if (empty($data)) {
-            return ApiResponse::error('No data provided', 'NO_DATA_PROVIDED', 400);
+        $data = self::validatedBody($request, [
+            'name' => 'required|string|max:255|single_line',
+            'subject' => 'required|string|max:255|single_line',
+            'body' => 'required|string|max:' . self::MAX_BODY_BYTES . '|no_control_chars',
+            'locked' => 'sometimes|string|in:true,false',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
         }
 
-        // Required fields validation
-        $requiredFields = ['name', 'subject', 'body'];
-        $missingFields = [];
-        foreach ($requiredFields as $field) {
-            if (!isset($data[$field]) || trim($data[$field]) === '') {
-                $missingFields[] = $field;
-            }
-        }
-
-        if (!empty($missingFields)) {
-            return ApiResponse::error('Missing required fields: ' . implode(', ', $missingFields), 'MISSING_REQUIRED_FIELDS', 400);
-        }
-
-        // Validate data types and length
-        $validationRules = [
-            'name' => ['string', 1, 255],
-            'subject' => ['string', 1, 255],
-            'body' => ['string', 1, 65535],
-        ];
-
-        foreach ($validationRules as $field => [$type, $minLength, $maxLength]) {
-            if (!is_string($data[$field])) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . ' must be a string', 'INVALID_DATA_TYPE', 400);
-            }
-
-            $length = strlen($data[$field]);
-            if ($length < $minLength) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be at least $minLength characters long", 'INVALID_DATA_LENGTH', 400);
-            }
-            if ($length > $maxLength) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be less than $maxLength characters long", 'INVALID_DATA_LENGTH', 400);
-            }
+        $data['body'] = MailTemplateHtml::sanitizeStoredBody($data['body']);
+        if ($data['body'] === '') {
+            return ApiResponse::error('Body must be at least 1 characters long', 'INVALID_DATA_LENGTH', 400);
         }
 
         // Check if template name already exists
@@ -395,36 +386,21 @@ class MailTemplatesController
             return ApiResponse::error('Mail template not found', 'TEMPLATE_NOT_FOUND', 404);
         }
 
-        $data = json_decode($request->getContent(), true);
-        if (empty($data)) {
-            return ApiResponse::error('No data provided', 'NO_DATA_PROVIDED', 400);
+        $data = self::validatedBody($request, [
+            'name' => 'sometimes|required|string|max:255|single_line',
+            'subject' => 'sometimes|required|string|max:255|single_line',
+            'body' => 'sometimes|required|string|max:' . self::MAX_BODY_BYTES . '|no_control_chars',
+            'locked' => 'sometimes|string|in:true,false',
+            'deleted' => 'sometimes|string|in:true,false',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
         }
 
-        // Remove fields that shouldn't be updated
-        unset($data['id'], $data['created_at']);
-
-        // Validate data types and length for provided fields
-        $validationRules = [
-            'name' => ['string', 1, 255],
-            'subject' => ['string', 1, 255],
-            'body' => ['string', 1, 65535],
-        ];
-
-        foreach ($data as $field => $value) {
-            if (isset($validationRules[$field])) {
-                [$type, $minLength, $maxLength] = $validationRules[$field];
-
-                if (!is_string($value)) {
-                    return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . ' must be a string', 'INVALID_DATA_TYPE', 400);
-                }
-
-                $length = strlen($value);
-                if ($length < $minLength) {
-                    return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be at least $minLength characters long", 'INVALID_DATA_LENGTH', 400);
-                }
-                if ($length > $maxLength) {
-                    return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be less than $maxLength characters long", 'INVALID_DATA_LENGTH', 400);
-                }
+        if (isset($data['body'])) {
+            $data['body'] = MailTemplateHtml::sanitizeStoredBody($data['body']);
+            if ($data['body'] === '') {
+                return ApiResponse::error('Body must be at least 1 characters long', 'INVALID_DATA_LENGTH', 400);
             }
         }
 
@@ -434,6 +410,10 @@ class MailTemplatesController
             if ($existingTemplate && $existingTemplate['id'] != $id) {
                 return ApiResponse::error('Template name already exists', 'TEMPLATE_NAME_EXISTS', 409);
             }
+        }
+
+        if ($data === []) {
+            return ApiResponse::error('No data to update', 'NO_DATA', 400);
         }
 
         // Add updated timestamp
@@ -669,43 +649,12 @@ class MailTemplatesController
     )]
     public function sendMassEmail(Request $request): Response
     {
-        $data = json_decode($request->getContent(), true);
-
-        if (empty($data)) {
-            return ApiResponse::error('No data provided', 'NO_DATA_PROVIDED', 400);
-        }
-
-        // Required fields validation
-        $requiredFields = ['subject', 'body'];
-        $missingFields = [];
-        foreach ($requiredFields as $field) {
-            if (!isset($data[$field]) || trim($data[$field]) === '') {
-                $missingFields[] = $field;
-            }
-        }
-
-        if (!empty($missingFields)) {
-            return ApiResponse::error('Missing required fields: ' . implode(', ', $missingFields), 'MISSING_REQUIRED_FIELDS', 400);
-        }
-
-        // Validate data types and length
-        $validationRules = [
-            'subject' => ['string', 1, 255],
-            'body' => ['string', 1, 65535],
-        ];
-
-        foreach ($validationRules as $field => [$type, $minLength, $maxLength]) {
-            if (!is_string($data[$field])) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . ' must be a string', 'INVALID_DATA_TYPE', 400);
-            }
-
-            $length = strlen($data[$field]);
-            if ($length < $minLength) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be at least $minLength characters long", 'INVALID_DATA_LENGTH', 400);
-            }
-            if ($length > $maxLength) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be less than $maxLength characters long", 'INVALID_DATA_LENGTH', 400);
-            }
+        $data = self::validatedBody($request, [
+            'subject' => 'required|string|max:255|single_line',
+            'body' => 'required|string|max:' . self::MAX_BODY_BYTES . '|no_control_chars',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
         }
 
         // Get all active users with valid emails
@@ -724,10 +673,11 @@ class MailTemplatesController
         // Queue emails for each valid user
         foreach ($validUsers as $user) {
             // Create mail queue entry
+            $personalized = MailTemplateSupport::personalize($data['subject'], $data['body'], $user);
             $queueData = [
                 'user_uuid' => $user['uuid'],
-                'subject' => $data['subject'],
-                'body' => $data['body'],
+                'subject' => $personalized['subject'],
+                'body' => $personalized['body'],
                 'status' => 'pending',
                 'locked' => 'false',
                 'created_at' => date('Y-m-d H:i:s'),
@@ -810,48 +760,20 @@ class MailTemplatesController
     )]
     public function sendTestEmail(Request $request): Response
     {
-        $data = json_decode($request->getContent(), true);
-
-        if (empty($data)) {
-            return ApiResponse::error('No data provided', 'NO_DATA_PROVIDED', 400);
-        }
-
-        // Required fields validation
-        $requiredFields = ['email', 'subject', 'body'];
-        $missingFields = [];
-        foreach ($requiredFields as $field) {
-            if (!isset($data[$field]) || trim($data[$field]) === '') {
-                $missingFields[] = $field;
-            }
-        }
-
-        if (!empty($missingFields)) {
-            return ApiResponse::error('Missing required fields: ' . implode(', ', $missingFields), 'MISSING_REQUIRED_FIELDS', 400);
+        $data = self::validatedBody($request, [
+            'email' => 'required|string|max:255',
+            'subject' => 'required|string|max:255|single_line',
+            'body' => 'required|string|max:' . self::MAX_BODY_BYTES . '|no_control_chars',
+            'name' => 'nullable|string|max:255|single_line',
+            'values' => 'nullable|array|max:200',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
         }
 
         // Validate email format
         if (!filter_var($data['email'], FILTER_VALIDATE_EMAIL)) {
             return ApiResponse::error('Invalid email address format', 'INVALID_EMAIL_FORMAT', 400);
-        }
-
-        // Validate data types and length
-        $validationRules = [
-            'subject' => ['string', 1, 255],
-            'body' => ['string', 1, 65535],
-        ];
-
-        foreach ($validationRules as $field => [$type, $minLength, $maxLength]) {
-            if (!is_string($data[$field])) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . ' must be a string', 'INVALID_DATA_TYPE', 400);
-            }
-
-            $length = strlen($data[$field]);
-            if ($length < $minLength) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be at least $minLength characters long", 'INVALID_DATA_LENGTH', 400);
-            }
-            if ($length > $maxLength) {
-                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be less than $maxLength characters long", 'INVALID_DATA_LENGTH', 400);
-            }
         }
 
         $recipientEmail = trim($data['email']);
@@ -865,12 +787,16 @@ class MailTemplatesController
         }
 
         $actorUuid = $request->attributes->get('user')['uuid'] ?? null;
+        $templateName = isset($data['name']) && is_string($data['name']) ? $data['name'] : '';
+        $overrides = is_array($data['values'] ?? null) ? $data['values'] : [];
+        $sample = $templateName !== '' ? MailTemplateCatalog::sampleValues($templateName, $overrides) : $overrides;
+        $personalized = MailTemplateSupport::personalize($data['subject'], $data['body'], $recipientUser, $sample);
 
         // Create mail queue entry
         $queueData = [
             'user_uuid' => $recipientUser['uuid'],
-            'subject' => '[TEST] ' . $data['subject'],
-            'body' => $data['body'],
+            'subject' => '[TEST] ' . $personalized['subject'],
+            'body' => $personalized['body'],
             'status' => 'pending',
             'locked' => 'false',
             'created_at' => date('Y-m-d H:i:s'),
@@ -909,5 +835,253 @@ class MailTemplatesController
         return ApiResponse::success([
             'queue_id' => $queueId,
         ], 'Test email queued successfully. It will be sent shortly.', 200);
+    }
+
+    public function meta(Request $request): Response
+    {
+        $templates = [];
+        foreach (MailTemplateCatalog::all() as $template) {
+            $templates[] = [
+                'name' => $template['name'],
+                'label' => $template['label'],
+                'category' => $template['category'],
+                'description' => $template['description'],
+                'subject' => $template['subject'],
+                'placeholders' => $template['placeholders'],
+                'raw_html_keys' => $template['raw_html_keys'],
+                'has_default' => true,
+            ];
+        }
+
+        return ApiResponse::success([
+            'templates' => $templates,
+            'globals' => MailTemplateCatalog::globalPlaceholders(),
+            'categories' => self::categoryList(),
+            'block_types' => [
+                ['type' => 'header', 'label' => 'Header'],
+                ['type' => 'heading', 'label' => 'Heading'],
+                ['type' => 'text', 'label' => 'Text'],
+                ['type' => 'button', 'label' => 'Button'],
+                ['type' => 'info', 'label' => 'Info box'],
+                ['type' => 'code', 'label' => 'Code / OTP'],
+                ['type' => 'alert', 'label' => 'Alert'],
+                ['type' => 'divider', 'label' => 'Divider'],
+                ['type' => 'spacer', 'label' => 'Spacer'],
+                ['type' => 'footer', 'label' => 'Footer'],
+                ['type' => 'component', 'label' => 'Reusable component'],
+            ],
+        ], 'Mail template catalog fetched successfully', 200);
+    }
+
+    public function preview(Request $request): Response
+    {
+        $body = RequestValidator::decodeJson($request);
+        if ($body instanceof Response) {
+            return $body;
+        }
+        // Not trimmed: builder blocks and sample values are rendered exactly as typed.
+        $data = RequestValidator::data($body, [
+            'id' => 'nullable|integer|min:1|max:2147483647',
+            'name' => 'nullable|string|max:255',
+            'subject' => 'nullable|string|max:255',
+            'body' => 'nullable|string|max:' . self::MAX_BODY_BYTES,
+            'blocks' => 'nullable|array|max:500',
+            'options' => 'nullable|array',
+            'options.title' => 'nullable|string|max:255',
+            'options.preheader' => 'nullable|string|max:1000',
+            'values' => 'nullable|array|max:200',
+        ], trim: false);
+        if ($data instanceof Response) {
+            return $data;
+        }
+
+        $name = isset($data['name']) && is_string($data['name']) ? $data['name'] : '';
+        $subject = isset($data['subject']) && is_string($data['subject']) ? $data['subject'] : '';
+        $body = isset($data['body']) && is_string($data['body']) ? $data['body'] : '';
+        $blocks = is_array($data['blocks'] ?? null) ? $data['blocks'] : null;
+        $options = is_array($data['options'] ?? null) ? $data['options'] : [];
+        $overrides = is_array($data['values'] ?? null) ? $data['values'] : [];
+
+        if (isset($data['id'])) {
+            $row = MailTemplate::getById((int) $data['id']);
+            if (!$row) {
+                return ApiResponse::error('Mail template not found', 'TEMPLATE_NOT_FOUND', 404);
+            }
+            if ($name === '') {
+                $name = (string) $row['name'];
+            }
+            if ($subject === '') {
+                $subject = (string) $row['subject'];
+            }
+            if ($body === '' && $blocks === null) {
+                $body = (string) $row['body'];
+            }
+        }
+
+        if ($blocks !== null) {
+            $title = isset($options['title']) && is_string($options['title']) ? $options['title'] : ($subject !== '' ? $subject : '{app_name}');
+            $preheader = isset($options['preheader']) && is_string($options['preheader']) ? $options['preheader'] : '';
+            $body = MailTemplateHtml::compile($blocks, ['title' => $title, 'preheader' => $preheader]);
+        }
+
+        if ($subject === '' && $body === '') {
+            return ApiResponse::error('A subject or body is required', 'MISSING_REQUIRED_FIELDS', 400);
+        }
+
+        $values = $name !== ''
+            ? MailTemplateCatalog::sampleValues($name, $overrides)
+            : array_merge(MailTemplateSupport::globalValues($overrides), $overrides);
+        $values = MailTemplateSupport::values($values, $overrides);
+        $rawKeys = $name !== '' ? MailTemplateCatalog::rawHtmlKeys($name) : ['app_logo_html', 'reply_preview', 'server_name_clause'];
+        $known = $name !== '' ? MailTemplateCatalog::placeholderKeysFor($name) : array_keys($values);
+        $preview = MailTemplateSupport::preview($subject, $body, $values, $rawKeys, $known, true);
+        $spec = MailTemplateHtml::parseSpec($body);
+
+        return ApiResponse::success([
+            'subject' => $preview['subject'],
+            'html' => $preview['html'],
+            'text' => $preview['text'],
+            'source_html' => $body,
+            'source_subject' => $subject,
+            'builder_supported' => $spec !== null && MailTemplateHtml::matchesSpec($body),
+            'blocks' => $spec['blocks'] ?? null,
+            'options' => $spec['options'] ?? null,
+            'placeholders' => $preview['placeholders'],
+            'unknown' => $preview['unknown'],
+            'missing' => $preview['missing'],
+            'missing_components' => $preview['missing_components'],
+            'component_cycles' => $preview['component_cycles'],
+            'values' => $values,
+        ], 'Mail template preview rendered successfully', 200);
+    }
+
+    public function reset(Request $request, int $id): Response
+    {
+        $template = MailTemplate::getById($id);
+        if (!$template) {
+            return ApiResponse::error('Mail template not found', 'TEMPLATE_NOT_FOUND', 404);
+        }
+
+        $name = (string) ($template['name'] ?? '');
+        $subject = MailTemplateCatalog::defaultSubject($name);
+        $body = MailTemplateCatalog::defaultBody($name);
+        if ($subject === null || $body === null) {
+            return ApiResponse::error('This template has no default to restore', 'NO_DEFAULT_TEMPLATE', 400);
+        }
+
+        $updated = MailTemplate::update($id, [
+            'subject' => $subject,
+            'body' => $body,
+            'updated_at' => date('Y-m-d H:i:s'),
+        ]);
+        if (!$updated) {
+            return ApiResponse::error('Failed to reset mail template', 'FAILED_TO_RESET_TEMPLATE', 500);
+        }
+
+        Activity::createActivity([
+            'user_uuid' => $request->attributes->get('user')['uuid'] ?? null,
+            'name' => 'mail_templates:reset',
+            'context' => 'Reset mail template to default: ' . $name,
+            'ip_address' => CloudFlareRealIP::getRealIP(),
+        ]);
+
+        $fresh = MailTemplate::getById($id);
+
+        return ApiResponse::success([
+            'template' => MailTemplateCatalog::enrich($fresh ?? $template),
+        ], 'Mail template reset to default', 200);
+    }
+
+    public function duplicate(Request $request, int $id): Response
+    {
+        $template = MailTemplate::getById($id);
+        if (!$template) {
+            return ApiResponse::error('Mail template not found', 'TEMPLATE_NOT_FOUND', 404);
+        }
+
+        $base = (string) $template['name'];
+        $candidate = null;
+        for ($suffix = 0; $suffix < 100; ++$suffix) {
+            $ending = $suffix === 0 ? '_copy' : '_copy_' . ($suffix + 1);
+            $name = mb_strcut($base, 0, 255 - strlen($ending), 'UTF-8') . $ending;
+            if (!MailTemplate::getByName($name)) {
+                $candidate = $name;
+                break;
+            }
+        }
+        if ($candidate === null) {
+            return ApiResponse::error('Template name already exists', 'TEMPLATE_NAME_EXISTS', 409);
+        }
+
+        $newId = MailTemplate::create([
+            'name' => $candidate,
+            'subject' => (string) $template['subject'],
+            'body' => (string) $template['body'],
+            'deleted' => 'false',
+            'locked' => 'false',
+            'created_at' => date('Y-m-d H:i:s'),
+            'updated_at' => date('Y-m-d H:i:s'),
+        ]);
+        if (!is_int($newId) || $newId <= 0) {
+            return ApiResponse::error('Failed to duplicate mail template', 'FAILED_TO_DUPLICATE_TEMPLATE', 500);
+        }
+
+        Activity::createActivity([
+            'user_uuid' => $request->attributes->get('user')['uuid'] ?? null,
+            'name' => 'mail_templates:duplicate',
+            'context' => 'Duplicated mail template ' . $base . ' as ' . $candidate,
+            'ip_address' => CloudFlareRealIP::getRealIP(),
+        ]);
+
+        $created = MailTemplate::getById($newId);
+
+        return ApiResponse::success([
+            'template' => MailTemplateCatalog::enrich($created ?? ['id' => $newId, 'name' => $candidate, 'subject' => $template['subject'], 'body' => $template['body']]),
+        ], 'Mail template duplicated successfully', 201);
+    }
+
+    /**
+     * @return list<array{id: string, label: string}>
+     */
+    private static function categoryList(): array
+    {
+        return [
+            ['id' => 'auth', 'label' => 'Sign-in'],
+            ['id' => 'account', 'label' => 'Account'],
+            ['id' => 'server', 'label' => 'Servers'],
+            ['id' => 'vds', 'label' => 'VDS'],
+            ['id' => 'ticket', 'label' => 'Tickets'],
+            ['id' => 'security', 'label' => 'Access'],
+            ['id' => 'custom', 'label' => 'Custom'],
+        ];
+    }
+
+    /**
+     * Decode and validate a JSON body, keeping the NO_DATA_PROVIDED code for an empty body and
+     * checking the body's size in bytes (the column limit) on top of its length in characters.
+     *
+     * @param array<string, mixed> $rules
+     *
+     * @return array<string, mixed>|Response
+     */
+    private static function validatedBody(Request $request, array $rules): array | Response
+    {
+        $body = RequestValidator::decodeJson($request, true);
+        if ($body instanceof Response) {
+            return $body;
+        }
+        if ($body === []) {
+            return ApiResponse::error('No data provided', 'NO_DATA_PROVIDED', 400);
+        }
+
+        $data = RequestValidator::data($body, $rules);
+        if ($data instanceof Response) {
+            return $data;
+        }
+        if (isset($data['body']) && strlen($data['body']) > self::MAX_BODY_BYTES) {
+            return ApiResponse::error('Body must be less than ' . self::MAX_BODY_BYTES . ' bytes long', 'INVALID_DATA_LENGTH', 422);
+        }
+
+        return $data;
     }
 }

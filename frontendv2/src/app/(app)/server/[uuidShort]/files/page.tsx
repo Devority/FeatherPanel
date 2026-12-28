@@ -20,10 +20,17 @@ import { useRouter } from 'next/navigation';
 import { useFileManager } from '@/hooks/useFileManager';
 import { useServerPermissions } from '@/hooks/useServerPermissions';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
-import { PageHeader } from '@/components/featherui/PageHeader';
-import { FileActionToolbar } from './components/FileActionToolbar';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
+import { ServerPageTips } from '@/components/server/ServerPageTips';
+import { FileSelectionBar, FileToolbarActions } from './components/FileActionToolbar';
 import { FileBreadcrumbs } from './components/FileBreadcrumbs';
 import { FileList } from './components/FileList';
+import { FileViewOptions, nextSort } from './components/FileListControls';
+import { FileTransferDialog } from './components/FileTransferDialog';
+import { FileTransfersPanel } from './components/FileTransfersPanel';
+import { FileInfoSheet } from './components/FileInfoSheet';
+import { FileQuickAccess, FileQuickAccessPanel } from './components/FileQuickAccess';
+import { useFilesViewPrefs, useFilesQuickAccess, sortAndFilterFiles } from '@/lib/files-view-prefs';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import {
     CreateFolderDialog,
@@ -61,7 +68,7 @@ import {
     trashStatsFromList,
     type TrashFolderStats,
 } from '@/lib/feather-trash';
-import { Download, X, Upload, CheckCircle2, AlertCircle, Info } from 'lucide-react';
+import { Download, X, Upload, CheckCircle2, AlertCircle, Info, Pause, Play } from 'lucide-react';
 import React, { use } from 'react';
 import { Button } from '@/components/featherui/Button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -147,13 +154,41 @@ type UploadQueueItem = {
     id: string;
     file: File;
     progress: number;
-    status: 'pending' | 'uploading' | 'done' | 'error';
+    status: 'pending' | 'uploading' | 'paused' | 'done' | 'error';
     error?: string;
+    /** Bytes per second while uploading. */
+    speed?: number;
+    /** Seconds remaining while uploading. */
+    eta?: number | null;
+    /** Continued from parts the node already had. */
+    resumed?: boolean;
     targetDirectory: string;
     batchId?: string;
 };
 
 let uploadIdCounter = 0;
+
+const formatUploadSpeed = (bytesPerSecond: number): string => {
+    if (!bytesPerSecond || bytesPerSecond < 1) return '0 B/s';
+    const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+    let v = bytesPerSecond;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+        v /= 1024;
+        i += 1;
+    }
+    return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+};
+
+const formatUploadEta = (seconds: number): string => {
+    const s = Math.max(0, Math.round(seconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${sec}s`;
+    return `${sec}s`;
+};
 
 const generateUploadId = (): string => {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -236,6 +271,9 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
     const [moveCopyOpen, setMoveCopyOpen] = useState(false);
     const [permissionsOpen, setPermissionsOpen] = useState(false);
     const [compressOpen, setCompressOpen] = useState(false);
+    const [transferOpen, setTransferOpen] = useState(false);
+    const [infoFile, setInfoFile] = useState<FileObject | null>(null);
+    const [transferKey, setTransferKey] = useState(0);
     const [fileHashOpen, setFileHashOpen] = useState(false);
     const [archiveBrowseOpen, setArchiveBrowseOpen] = useState(false);
     const [calagopusOpen, setCalagopusOpen] = useState(false);
@@ -243,6 +281,8 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
     const [moveCopyAction, setMoveCopyAction] = useState<'move' | 'copy'>('move');
     const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
     const uploadProcessingRef = useRef(false);
+    /** Abort controllers of running uploads, keyed by queue id. Reason 'pause' keeps the node's staged parts. */
+    const uploadAbortRef = useRef<Map<string, AbortController>>(new Map());
     const createdDirectoriesRef = useRef<Set<string>>(new Set());
 
     const [actionFile, setActionFile] = useState<FileObject | null>(null);
@@ -304,7 +344,12 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
         void refreshTrashStats();
     }, [refreshTrashStats]);
 
-    const baseFiles = searchResults ?? files;
+    const { prefs: viewPrefs, update: updateViewPrefs } = useFilesViewPrefs();
+    const quickAccess = useFilesQuickAccess(uuidShort);
+    const baseFiles = useMemo(
+        () => sortAndFilterFiles(searchResults ?? files, viewPrefs),
+        [searchResults, files, viewPrefs],
+    );
     const visibleFiles = useMemo(() => {
         if (!trashEnabled || searchResults !== null) return baseFiles;
         return [createTrashFolderEntry(trashStats ?? undefined), ...baseFiles];
@@ -673,6 +718,12 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
         }
 
         switch (action) {
+            case 'info':
+                setInfoFile(file);
+                return;
+            case 'duplicate':
+                void handleDuplicate(file);
+                return;
             case 'edit':
                 {
                     const editPath = `/server/${uuidShort}/files/edit?file=${encodeURIComponent(
@@ -755,6 +806,39 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
             setActionFile(null);
         } catch (error) {
             toast.error(getApiErrorMessage(error, t, 'files.messages.failed_download_directory'), { id: toastId });
+        }
+    };
+
+    const handleDownloadSelected = async () => {
+        const entries = visibleFiles.filter((f) => selectedFiles.includes(f.name) && !isTrashShortcut(f));
+        const folders = entries.filter((f) => !f.isFile);
+        if (folders.length > 0 && !directoryDownloadEnabled) {
+            toast.info(t('files.messages.download_selected_files_only'));
+        }
+        for (const entry of entries) {
+            if (entry.isFile) {
+                await handleDownload(entry.name);
+            } else if (directoryDownloadEnabled) {
+                await handleDownloadDirectory(entry.name);
+            }
+            await new Promise((r) => setTimeout(r, 300));
+        }
+    };
+
+    const handleDuplicate = async (file: FileObject) => {
+        const names = new Set(visibleFiles.map((f) => f.name));
+        const dot = file.isFile ? file.name.lastIndexOf('.') : -1;
+        const base = dot > 0 ? file.name.slice(0, dot) : file.name;
+        const ext = dot > 0 ? file.name.slice(dot) : '';
+        let candidate = `${base} copy${ext}`;
+        for (let n = 2; names.has(candidate); n++) candidate = `${base} copy ${n}${ext}`;
+        const toastId = toast.loading(t('files.messages.duplicating'));
+        try {
+            await filesApi.copyFile(uuidShort, currentDirectory || '/', file.name, candidate);
+            toast.success(t('files.messages.duplicated', { name: candidate }), { id: toastId });
+            refresh();
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'files.messages.duplicate_failed'), { id: toastId });
         }
     };
 
@@ -1061,19 +1145,53 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                 // one-time Wings signed URL (tokens are single-use per request).
                 await ensureDirectoryExists(next.targetDirectory);
 
-                await filesApi.uploadFile(uuidShort, next.targetDirectory, next.file, (percent) => {
-                    setUploadQueue((p) => p.map((u) => (u.id === next.id ? { ...u, progress: percent } : u)));
-                });
+                const controller = new AbortController();
+                uploadAbortRef.current.set(next.id, controller);
+                await filesApi.uploadFile(
+                    uuidShort,
+                    next.targetDirectory,
+                    next.file,
+                    (percent) => {
+                        setUploadQueue((p) => p.map((u) => (u.id === next.id ? { ...u, progress: percent } : u)));
+                    },
+                    {
+                        signal: controller.signal,
+                        onStats: (st) => {
+                            setUploadQueue((p) =>
+                                p.map((u) =>
+                                    u.id === next.id
+                                        ? { ...u, speed: st.speed, eta: st.eta, resumed: st.resumed || u.resumed }
+                                        : u,
+                                ),
+                            );
+                        },
+                    },
+                );
                 setUploadQueue((prev) =>
                     prev.map((u) => (u.id === next.id ? { ...u, status: 'done' as const, progress: 100 } : u)),
                 );
                 refresh();
             } catch (error) {
+                const reason = uploadAbortRef.current.get(next.id)?.signal.reason;
+                if (reason === 'pause') {
+                    setUploadQueue((prev) =>
+                        prev.map((u) =>
+                            u.id === next.id ? { ...u, status: 'paused' as const, speed: 0, eta: null } : u,
+                        ),
+                    );
+                    return;
+                }
+                if (reason === 'cancel') {
+                    void filesApi.discardUpload(uuidShort, next.targetDirectory, next.file);
+                    setUploadQueue((prev) => prev.filter((u) => u.id !== next.id));
+                    return;
+                }
                 const message = getApiErrorMessage(error, t, 'files.messages.upload_failed');
                 setUploadQueue((prev) =>
                     prev.map((u) => (u.id === next.id ? { ...u, status: 'error' as const, error: message } : u)),
                 );
             } finally {
+                uploadAbortRef.current.delete(next.id);
                 uploadProcessingRef.current = false;
                 // Continue after releasing the lock. Calling processUploadQueue from inside the
                 // success/error setState updater used to no-op because the lock was still held,
@@ -1188,9 +1306,40 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
         [processUploadQueue, currentDirectory],
     );
 
-    const removeUploadFromQueue = React.useCallback((id: string) => {
-        setUploadQueue((prev) => prev.filter((u) => u.id !== id));
+    const removeUploadFromQueue = React.useCallback(
+        (id: string) => {
+            const running = uploadAbortRef.current.get(id);
+            setUploadQueue((prev) => {
+                const item = prev.find((u) => u.id === id);
+                if (item && !running && (item.status === 'paused' || item.status === 'error')) {
+                    // Drop the parts the node kept for resuming.
+                    void filesApi.discardUpload(uuidShort, item.targetDirectory, item.file);
+                }
+                return prev.filter((u) => u.id !== id);
+            });
+            if (running) running.abort('cancel');
+        },
+        [uuidShort],
+    );
+
+    const pauseUpload = React.useCallback((id: string) => {
+        uploadAbortRef.current.get(id)?.abort('pause');
     }, []);
+
+    const resumeUpload = React.useCallback(
+        (id: string) => {
+            setUploadQueue((prev) => {
+                const next = prev.map((u) =>
+                    u.id === id && (u.status === 'paused' || u.status === 'error')
+                        ? { ...u, status: 'pending' as const, error: undefined }
+                        : u,
+                );
+                setTimeout(() => processUploadQueue(next, setUploadQueue), 0);
+                return next;
+            });
+        },
+        [processUploadQueue],
+    );
 
     const removeUploadBatch = React.useCallback((batchId: string) => {
         setUploadQueue((prev) => prev.filter((u) => u.batchId !== batchId));
@@ -1272,39 +1421,75 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
     }, [currentDirectory, addToUploadQueueFromDrop]);
 
     return (
-        <div className='relative flex min-h-screen flex-col gap-6 pb-20'>
+        <div className='relative flex flex-col gap-6 pb-12'>
             <WidgetRenderer widgets={getWidgets('server-files', 'top-of-page')} />
-            <PageHeader
-                title={t('files.title')}
-                description={t('files.manage_description', { directory: currentDirectory || '/' })}
-            />
+            <ServerPageHeader title={t('files.title')} />
             <WidgetRenderer widgets={getWidgets('server-files', 'after-header')} />
 
             <div className='flex flex-col gap-4'>
-                <div className='flex flex-col gap-4 rounded-xl border border-black/5 bg-white/80 p-4 backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between dark:border-white/10 dark:bg-white/5'>
-                    <FileBreadcrumbs
-                        currentDirectory={currentDirectory || '/'}
-                        onNavigate={navigate}
-                        searchQuery={searchQuery}
-                        onSearchChange={setSearchQuery}
-                        onDropFilesToPath={canUpdate || canArchive ? handleDropOnPath : undefined}
-                        onToggleFilters={fileSearchEnabled ? () => setSearchFiltersOpen(true) : undefined}
-                        activeFiltersCount={activeAdvancedFiltersCount}
-                    />
+                <div className='sticky top-0 z-20'>
+                    <div className='fp-surface rounded-lg border p-1.5'>
+                        <FileBreadcrumbs
+                            currentDirectory={currentDirectory || '/'}
+                            onNavigate={navigate}
+                            searchQuery={searchQuery}
+                            onSearchChange={setSearchQuery}
+                            onDropFilesToPath={canUpdate || canArchive ? handleDropOnPath : undefined}
+                            onToggleFilters={fileSearchEnabled ? () => setSearchFiltersOpen(true) : undefined}
+                            activeFiltersCount={activeAdvancedFiltersCount}
+                            pinned={quickAccess.pins.includes(currentDirectory || '/')}
+                            onTogglePin={() => quickAccess.togglePin(currentDirectory || '/')}
+                            listFolders={async (path) => {
+                                const res = await filesApi.getFiles(uuidShort, path);
+                                return res.contents
+                                    .filter((f) => !f.isFile)
+                                    .map((f) => f.name)
+                                    .sort((a, b) => a.localeCompare(b));
+                            }}
+                            trailing={
+                                error ? undefined : (
+                                    <FileToolbarActions
+                                        loading={
+                                            loading ||
+                                            uploadQueue.some((u) => u.status === 'uploading' || u.status === 'pending')
+                                        }
+                                        onRefresh={refresh}
+                                        onCreateFile={() => setCreateFileOpen(true)}
+                                        onCreateFolder={() => setCreateFolderOpen(true)}
+                                        onUploadFiles={handleUploadFiles}
+                                        onUploadFolders={handleUploadFolders}
+                                        onPullFile={() => setPullFileOpen(true)}
+                                        onWipeAll={() => setWipeAllOpen(true)}
+                                        onIgnoredContent={() => setIgnoredOpen(true)}
+                                        onOpenInIDE={() => {
+                                            const idePath = `/server/${uuidShort}/files/ide?directory=${encodeURIComponent(
+                                                currentDirectory || '/',
+                                            )}`;
+                                            window.open(idePath, '_blank', 'noopener');
+                                        }}
+                                        onOpenInCalagopus={() => setCalagopusOpen(true)}
+                                        canCreate={canCreate}
+                                        canDelete={canDelete}
+                                        currentDirectory={currentDirectory || '/'}
+                                    />
+                                )
+                            }
+                        />
+                    </div>
                 </div>
                 <WidgetRenderer widgets={getWidgets('server-files', 'after-search-bar')} />
 
                 {error ? (
-                    <div className='border-destructive/30 bg-destructive/10 rounded-2xl border p-6'>
-                        <div className='mb-2 flex items-center gap-2'>
-                            <AlertCircle className='text-destructive h-5 w-5' />
+                    <div className='fp-surface rounded-lg border p-5'>
+                        <div className='mb-1.5 flex items-center gap-2'>
+                            <AlertCircle className='text-muted-foreground h-4 w-4' />
                             <h3 className='text-base font-semibold'>
                                 {t('files.messages.wings_connection_unavailable')}
                             </h3>
                         </div>
                         <p className='text-muted-foreground mb-4 text-sm'>{error}</p>
                         <div className='flex items-center gap-2'>
-                            <Button variant='default' onClick={refresh}>
+                            <Button variant='outline' size='sm' onClick={refresh}>
                                 {t('files.toolbar.refresh')}
                             </Button>
                             <span className='text-muted-foreground text-xs'>{t('files.messages.contact_support')}</span>
@@ -1312,55 +1497,22 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                     </div>
                 ) : (
                     <>
-                        <FileActionToolbar
-                            loading={
-                                loading || uploadQueue.some((u) => u.status === 'uploading' || u.status === 'pending')
-                            }
-                            selectedCount={selectedFiles.length}
-                            onRefresh={refresh}
-                            onCreateFile={() => setCreateFileOpen(true)}
-                            onCreateFolder={() => setCreateFolderOpen(true)}
-                            onUploadFiles={handleUploadFiles}
-                            onUploadFolders={handleUploadFolders}
-                            onDeleteSelected={() => {
-                                setActionFile(null);
-                                setDeleteOpen(true);
-                            }}
-                            onArchiveSelected={() => handleCompress(selectedFiles)}
-                            onClearSelection={() => setSelectedFiles([])}
-                            onPullFile={() => setPullFileOpen(true)}
-                            onWipeAll={() => setWipeAllOpen(true)}
-                            onIgnoredContent={() => setIgnoredOpen(true)}
-                            onMoveSelected={() => {
-                                setActionFile(null);
-                                setMoveCopyAction('move');
-                                setMoveCopyOpen(true);
-                            }}
-                            onCopySelected={() => {
-                                setActionFile(null);
-                                setMoveCopyAction('copy');
-                                setMoveCopyOpen(true);
-                            }}
-                            onPermissionsSelected={() => {
-                                setActionFile(null);
-                                setPermissionsOpen(true);
-                            }}
-                            onOpenInIDE={() => {
-                                const idePath = `/server/${uuidShort}/files/ide?directory=${encodeURIComponent(
-                                    currentDirectory || '/',
-                                )}`;
-                                window.open(idePath, '_blank', 'noopener');
-                            }}
-                            onOpenInCalagopus={() => setCalagopusOpen(true)}
-                            canCreate={canCreate}
-                            canDelete={canDelete}
-                            currentDirectory={currentDirectory || '/'}
-                        />
+                        {(quickAccess.pins.length > 0 || quickAccess.recent.length > 0) && (
+                            <div className='lg:hidden'>
+                                <FileQuickAccess
+                                    currentDirectory={currentDirectory || '/'}
+                                    pins={quickAccess.pins}
+                                    recent={quickAccess.recent}
+                                    onClearRecent={quickAccess.clearRecent}
+                                    onNavigate={(path) => navigateAndCloseArchive(path)}
+                                />
+                            </div>
+                        )}
 
                         {uploadQueue.length > 0 && (
-                            <div className='animate-in slide-in-from-top-4 mb-6 grid grid-cols-1 gap-4 duration-500 md:grid-cols-2 lg:grid-cols-3'>
+                            <div className='mb-6 grid grid-cols-1 gap-4 duration-500 md:grid-cols-2 lg:grid-cols-3'>
                                 <div className='flex items-center justify-between md:col-span-2 lg:col-span-3'>
-                                    <span className='text-primary/80 text-xs font-bold tracking-widest uppercase'>
+                                    <span className='text-primary/80 text-xs font-semibold'>
                                         {uploadQueue.length === 1
                                             ? t('files.toolbar.upload')
                                             : t('files.messages.uploading_files_progress', {
@@ -1398,15 +1550,14 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                         return (
                                             <div
                                                 key={batchKey}
-                                                className='group border-primary/20 bg-primary/5 hover:border-primary/40 relative overflow-hidden rounded-2xl border p-4 text-left backdrop-blur-xl transition-all'
+                                                className='group border-primary/20 bg-primary/5 hover:border-primary/40 relative overflow-hidden rounded-lg border p-4 text-left transition-all'
                                             >
-                                                <div className='from-primary/10 absolute inset-0 bg-linear-to-br via-transparent to-transparent opacity-0 transition-opacity group-hover:opacity-100' />
                                                 <div className='relative flex flex-col gap-3 text-left'>
                                                     <div className='flex items-center justify-between'>
                                                         <div className='flex min-w-0 items-center gap-2'>
                                                             <div className='bg-primary/20 text-primary flex h-8 w-8 shrink-0 items-center justify-center rounded-lg'>
                                                                 {allDone && (
-                                                                    <CheckCircle2 className='h-4 w-4 text-green-500' />
+                                                                    <CheckCircle2 className='h-4 w-4 text-emerald-500' />
                                                                 )}
                                                                 {hasError && !allDone && (
                                                                     <AlertCircle className='text-destructive h-4 w-4' />
@@ -1438,7 +1589,7 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                                     </div>
                                                     {!allDone && !hasError && (
                                                         <div className='space-y-1.5'>
-                                                            <div className='flex justify-between text-[10px] font-bold tracking-tighter text-white/40 uppercase'>
+                                                            <div className='text-muted-foreground flex justify-between text-xs font-medium'>
                                                                 <span>
                                                                     {t('files.messages.uploading_folder_progress', {
                                                                         current: String(currentLabel),
@@ -1447,9 +1598,9 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                                                 </span>
                                                                 <span className='text-primary'>{batchProgress}%</span>
                                                             </div>
-                                                            <div className='h-1.5 w-full overflow-hidden rounded-full border border-white/5 bg-white/5'>
+                                                            <div className='border-border/50 bg-muted/40 h-1.5 w-full overflow-hidden rounded-full border'>
                                                                 <div
-                                                                    className='from-primary to-primary-foreground h-full bg-linear-to-r transition-all duration-300'
+                                                                    className='bg-primary h-full transition-all duration-300'
                                                                     style={{ width: `${batchProgress}%` }}
                                                                 />
                                                             </div>
@@ -1476,9 +1627,8 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                     return (
                                         <div
                                             key={item.id}
-                                            className='group border-primary/20 bg-primary/5 hover:border-primary/40 relative overflow-hidden rounded-2xl border p-4 text-left backdrop-blur-xl transition-all'
+                                            className='group border-primary/20 bg-primary/5 hover:border-primary/40 relative overflow-hidden rounded-lg border p-4 text-left transition-all'
                                         >
-                                            <div className='from-primary/10 absolute inset-0 bg-linear-to-br via-transparent to-transparent opacity-0 transition-opacity group-hover:opacity-100' />
                                             <div className='relative flex flex-col gap-3 text-left'>
                                                 <div className='flex items-center justify-between'>
                                                     <div className='flex min-w-0 items-center gap-2'>
@@ -1487,13 +1637,16 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                                                 <Upload className='h-4 w-4 animate-pulse' />
                                                             )}
                                                             {item.status === 'done' && (
-                                                                <CheckCircle2 className='h-4 w-4 text-green-500' />
+                                                                <CheckCircle2 className='h-4 w-4 text-emerald-500' />
                                                             )}
                                                             {item.status === 'error' && (
                                                                 <AlertCircle className='text-destructive h-4 w-4' />
                                                             )}
                                                             {item.status === 'pending' && (
                                                                 <Upload className='text-muted-foreground h-4 w-4' />
+                                                            )}
+                                                            {item.status === 'paused' && (
+                                                                <Pause className='text-muted-foreground h-4 w-4' />
                                                             )}
                                                         </div>
                                                         <span
@@ -1503,35 +1656,94 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                                             {item.file.name}
                                                         </span>
                                                     </div>
-                                                    <Button
-                                                        variant='ghost'
-                                                        size='icon'
-                                                        onClick={() => removeUploadFromQueue(item.id)}
-                                                        className='text-muted-foreground h-7 w-7 shrink-0 hover:text-red-500'
-                                                    >
-                                                        <X className='h-4 w-4' />
-                                                    </Button>
+                                                    <div className='flex shrink-0 items-center gap-1'>
+                                                        {item.status === 'uploading' && (
+                                                            <Button
+                                                                variant='ghost'
+                                                                size='icon'
+                                                                onClick={() => pauseUpload(item.id)}
+                                                                title={t('files.upload.pause')}
+                                                                aria-label={t('files.upload.pause')}
+                                                                className='text-muted-foreground hover:text-foreground h-7 w-7'
+                                                            >
+                                                                <Pause className='h-4 w-4' />
+                                                            </Button>
+                                                        )}
+                                                        {(item.status === 'paused' || item.status === 'error') && (
+                                                            <Button
+                                                                variant='ghost'
+                                                                size='icon'
+                                                                onClick={() => resumeUpload(item.id)}
+                                                                title={
+                                                                    item.status === 'paused'
+                                                                        ? t('files.upload.resume')
+                                                                        : t('files.upload.retry')
+                                                                }
+                                                                aria-label={
+                                                                    item.status === 'paused'
+                                                                        ? t('files.upload.resume')
+                                                                        : t('files.upload.retry')
+                                                                }
+                                                                className='text-muted-foreground hover:text-foreground h-7 w-7'
+                                                            >
+                                                                <Play className='h-4 w-4' />
+                                                            </Button>
+                                                        )}
+                                                        <Button
+                                                            variant='ghost'
+                                                            size='icon'
+                                                            onClick={() => removeUploadFromQueue(item.id)}
+                                                            title={t('files.upload.cancel')}
+                                                            aria-label={t('files.upload.cancel')}
+                                                            className='text-muted-foreground h-7 w-7 hover:text-red-500'
+                                                        >
+                                                            <X className='h-4 w-4' />
+                                                        </Button>
+                                                    </div>
                                                 </div>
-                                                {(item.status === 'uploading' || item.status === 'pending') && (
+                                                {(item.status === 'uploading' ||
+                                                    item.status === 'pending' ||
+                                                    item.status === 'paused') && (
                                                     <div className='space-y-1.5'>
-                                                        <div className='flex justify-between text-[10px] font-bold tracking-tighter text-white/40 uppercase'>
+                                                        <div className='text-muted-foreground flex justify-between text-xs font-medium'>
                                                             <span>
                                                                 {item.status === 'uploading'
-                                                                    ? t('files.messages.uploading', { file: '' })
-                                                                    : t('files.toolbar.upload')}
+                                                                    ? t('files.messages.uploading', {
+                                                                          file: item.file.name,
+                                                                      })
+                                                                    : item.status === 'paused'
+                                                                      ? t('files.upload.paused')
+                                                                      : t('files.toolbar.upload')}
                                                             </span>
                                                             <span className='text-primary'>{item.progress}%</span>
                                                         </div>
-                                                        <div className='h-1.5 w-full overflow-hidden rounded-full border border-white/5 bg-white/5'>
+                                                        <div className='border-border/50 bg-muted/40 h-1.5 w-full overflow-hidden rounded-full border'>
                                                             <div
-                                                                className='from-primary to-primary-foreground h-full bg-linear-to-r transition-all duration-300'
+                                                                className='bg-primary h-full transition-all duration-300'
                                                                 style={{ width: `${item.progress}%` }}
                                                             />
                                                         </div>
+                                                        {item.status === 'uploading' && (item.speed ?? 0) > 0 && (
+                                                            <div className='text-muted-foreground flex justify-between text-xs tabular-nums'>
+                                                                <span>
+                                                                    {formatUploadSpeed(item.speed ?? 0)}
+                                                                    {item.resumed
+                                                                        ? ` · ${t('files.upload.resumed')}`
+                                                                        : ''}
+                                                                </span>
+                                                                {item.eta != null && (
+                                                                    <span>
+                                                                        {t('files.upload.eta', {
+                                                                            time: formatUploadEta(item.eta),
+                                                                        })}
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        )}
                                                     </div>
                                                 )}
                                                 {item.status === 'done' && (
-                                                    <p className='text-xs text-green-600 dark:text-green-400'>
+                                                    <p className='text-xs text-emerald-600 dark:text-emerald-400'>
                                                         {t('files.messages.upload_complete')}
                                                     </p>
                                                 )}
@@ -1548,20 +1760,19 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                         )}
 
                         {activePulls.length > 0 && (
-                            <div className='animate-in slide-in-from-top-4 mb-6 grid grid-cols-1 gap-4 duration-500 md:grid-cols-2 lg:grid-cols-3'>
+                            <div className='mb-6 grid grid-cols-1 gap-4 duration-500 md:grid-cols-2 lg:grid-cols-3'>
                                 {activePulls.map((pull) => (
                                     <div
                                         key={pull.Identifier}
-                                        className='group border-primary/20 bg-primary/5 hover:border-primary/40 relative overflow-hidden rounded-2xl border p-4 text-left backdrop-blur-xl transition-all'
+                                        className='group border-primary/20 bg-primary/5 hover:border-primary/40 relative overflow-hidden rounded-lg border p-4 text-left transition-all'
                                     >
-                                        <div className='from-primary/10 absolute inset-0 bg-linear-to-br via-transparent to-transparent opacity-0 transition-opacity group-hover:opacity-100' />
                                         <div className='relative flex flex-col gap-3 text-left'>
                                             <div className='flex items-center justify-between'>
                                                 <div className='flex items-center gap-2'>
                                                     <div className='bg-primary/20 text-primary flex h-8 w-8 items-center justify-center rounded-lg'>
-                                                        <Download className='h-4 w-4 animate-bounce' />
+                                                        <Download className='h-4 w-4' />
                                                     </div>
-                                                    <span className='text-primary/80 text-xs font-bold tracking-widest uppercase'>
+                                                    <span className='text-primary/80 text-xs font-semibold'>
                                                         {t('files.messages.active_pull')}
                                                     </span>
                                                 </div>
@@ -1578,7 +1789,7 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                                 </Button>
                                             </div>
                                             <div className='space-y-1.5'>
-                                                <div className='flex justify-between text-[10px] font-bold tracking-tighter text-white/40 uppercase'>
+                                                <div className='text-muted-foreground flex justify-between text-xs font-medium'>
                                                     <span>
                                                         {t('files.messages.task_id', {
                                                             id: pull.Identifier.slice(0, 8),
@@ -1587,9 +1798,9 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                                     </span>
                                                     <span className='text-primary'>{pull.Progress}%</span>
                                                 </div>
-                                                <div className='h-1.5 w-full overflow-hidden rounded-full border border-white/5 bg-white/5'>
+                                                <div className='border-border/50 bg-muted/40 h-1.5 w-full overflow-hidden rounded-full border'>
                                                     <div
-                                                        className='from-primary to-primary-foreground h-full bg-linear-to-r transition-all duration-500'
+                                                        className='bg-primary h-full transition-all duration-500'
                                                         style={{ width: `${pull.Progress}%` }}
                                                     />
                                                 </div>
@@ -1603,7 +1814,7 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                         <WidgetRenderer widgets={getWidgets('server-files', 'before-files-list')} />
 
                         {listLimited && searchResults === null ? (
-                            <div className='flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100'>
+                            <div className='text-foreground fp-surface-inset flex items-start gap-3 rounded-lg border px-4 py-3 text-sm'>
                                 <Info className='mt-0.5 h-4 w-4 shrink-0 text-amber-400' />
                                 <p>
                                     {t('files.list.truncated', {
@@ -1637,36 +1848,114 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                             }}
                         />
 
-                        <FileList
-                            files={visibleFiles}
-                            loading={loading || searchLoading}
-                            selectedFiles={selectedFiles}
-                            onSelect={handleSelectToggle}
-                            onSelectAll={handleSelectAllToggle}
-                            onModifierClick={handleModifierClick}
-                            anchorName={anchorName}
-                            isSearching={Boolean(searchQuery.trim()) || searchResults !== null}
-                            onNavigate={(name) => {
-                                if (name === FEATHER_TRASH_DIR) {
-                                    router.push(`/server/${uuidShort}/files/trash`);
-                                    return;
-                                }
-                                navigateAndCloseArchive(resolveDirectoryTarget(currentDirectory || '/', name));
+                        <FileTransfersPanel serverUuid={uuidShort} refreshKey={transferKey} onCompleted={refresh} />
+
+                        <div className='flex items-start gap-4'>
+                            <div className='min-w-0 flex-1'>
+                                <FileList
+                                    view={viewPrefs.view}
+                                    sortKey={viewPrefs.sortKey}
+                                    sortDir={viewPrefs.sortDir}
+                                    onSort={(key) => updateViewPrefs(nextSort(viewPrefs, key))}
+                                    headerEnd={
+                                        <FileViewOptions
+                                            prefs={viewPrefs}
+                                            onChange={updateViewPrefs}
+                                            showQuickPanelToggle
+                                        />
+                                    }
+                                    emptyActions={
+                                        canCreate ? (
+                                            <>
+                                                <Button onClick={() => fileInputRef.current?.click()} className='gap-2'>
+                                                    <Upload className='h-4 w-4' />
+                                                    {t('files.list.empty_upload')}
+                                                </Button>
+                                                <Button variant='outline' onClick={() => setCreateFileOpen(true)}>
+                                                    {t('files.toolbar.new_file')}
+                                                </Button>
+                                                <Button variant='outline' onClick={() => setCreateFolderOpen(true)}>
+                                                    {t('files.toolbar.new_folder')}
+                                                </Button>
+                                            </>
+                                        ) : undefined
+                                    }
+                                    files={visibleFiles}
+                                    loading={loading || searchLoading}
+                                    selectedFiles={selectedFiles}
+                                    onSelect={handleSelectToggle}
+                                    onSelectAll={handleSelectAllToggle}
+                                    onModifierClick={handleModifierClick}
+                                    anchorName={anchorName}
+                                    isSearching={Boolean(searchQuery.trim()) || searchResults !== null}
+                                    onNavigate={(name) => {
+                                        if (name === FEATHER_TRASH_DIR) {
+                                            router.push(`/server/${uuidShort}/files/trash`);
+                                            return;
+                                        }
+                                        navigateAndCloseArchive(resolveDirectoryTarget(currentDirectory || '/', name));
+                                    }}
+                                    onAction={(action, file) => {
+                                        if (file.isFile && (action === 'edit' || action === 'preview')) {
+                                            quickAccess.addRecent(joinPath(currentDirectory || '/', file.name));
+                                        }
+                                        handleAction(action, file);
+                                    }}
+                                    onRowDragStart={canUpdate ? handleRowDragStart : undefined}
+                                    onRowDragEnd={canUpdate ? handleRowDragEnd : undefined}
+                                    onDropFiles={canUpdate || canArchive ? handleDropOnFolder : undefined}
+                                    draggingFileNames={draggingFileNames}
+                                    canEdit={canUpdate}
+                                    canDelete={canDelete}
+                                    canDownload={canRead}
+                                    acceptArchiveExtract={canArchive && archiveBrowseEnabled}
+                                    canShare={shareEnabled}
+                                    canBrowseArchiveFeature={archiveBrowseEnabled}
+                                    canDownloadDirectory={directoryDownloadEnabled}
+                                    serverUuid={uuidShort}
+                                    currentDirectory={currentDirectory || '/'}
+                                />
+                            </div>
+                            {viewPrefs.sidePanel && (quickAccess.pins.length > 0 || quickAccess.recent.length > 0) && (
+                                <div className='hidden lg:block'>
+                                    <FileQuickAccessPanel
+                                        currentDirectory={currentDirectory || '/'}
+                                        pins={quickAccess.pins}
+                                        recent={quickAccess.recent}
+                                        onTogglePin={quickAccess.togglePin}
+                                        onClearRecent={quickAccess.clearRecent}
+                                        onNavigate={(path) => navigateAndCloseArchive(path)}
+                                        onCollapse={() => updateViewPrefs({ sidePanel: false })}
+                                    />
+                                </div>
+                            )}
+                        </div>
+
+                        <FileSelectionBar
+                            selectedCount={selectedFiles.length}
+                            onClearSelection={() => setSelectedFiles([])}
+                            onDeleteSelected={() => {
+                                setActionFile(null);
+                                setDeleteOpen(true);
                             }}
-                            onAction={handleAction}
-                            onRowDragStart={canUpdate ? handleRowDragStart : undefined}
-                            onRowDragEnd={canUpdate ? handleRowDragEnd : undefined}
-                            onDropFiles={canUpdate || canArchive ? handleDropOnFolder : undefined}
-                            draggingFileNames={draggingFileNames}
-                            canEdit={canUpdate}
+                            onArchiveSelected={() => handleCompress(selectedFiles)}
+                            onDownloadSelected={canRead ? handleDownloadSelected : undefined}
+                            onTransferSelected={canRead && canArchive ? () => setTransferOpen(true) : undefined}
+                            onMoveSelected={() => {
+                                setActionFile(null);
+                                setMoveCopyAction('move');
+                                setMoveCopyOpen(true);
+                            }}
+                            onCopySelected={() => {
+                                setActionFile(null);
+                                setMoveCopyAction('copy');
+                                setMoveCopyOpen(true);
+                            }}
+                            onPermissionsSelected={() => {
+                                setActionFile(null);
+                                setPermissionsOpen(true);
+                            }}
                             canDelete={canDelete}
-                            canDownload={canRead}
-                            acceptArchiveExtract={canArchive && archiveBrowseEnabled}
-                            canShare={shareEnabled}
-                            canBrowseArchiveFeature={archiveBrowseEnabled}
-                            canDownloadDirectory={directoryDownloadEnabled}
-                            serverUuid={uuidShort}
-                            currentDirectory={currentDirectory || '/'}
                         />
 
                         <WidgetRenderer widgets={getWidgets('server-files', 'after-files-list')} />
@@ -1678,13 +1967,17 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
             <input type='file' ref={folderInputRef} className='hidden' onChange={handleFileChange} />
 
             {isDragging && (
-                <div className='bg-primary/20 border-primary animate-in fade-in zoom-in pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-4 border-dashed backdrop-blur-md duration-300'>
-                    <div className='bg-background/80 border-primary/20 flex scale-110 flex-col items-center gap-6 rounded-3xl border p-12'>
-                        <div className='bg-primary text-primary-foreground flex h-24 w-24 animate-bounce items-center justify-center rounded-3xl'>
-                            <Upload className='h-12 w-12' />
+                <div className='bg-background/80 animate-in fade-in pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-3 duration-150 sm:p-6'>
+                    <div
+                        aria-hidden
+                        className='border-primary/60 absolute inset-3 rounded-lg border-2 border-dashed sm:inset-6'
+                    />
+                    <div className='bg-popover relative flex max-w-md flex-col items-center gap-3 rounded-lg border p-6 sm:p-8'>
+                        <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-md'>
+                            <Upload className='h-4 w-4' />
                         </div>
                         <div className='text-center'>
-                            <h2 className='mb-2 text-3xl font-bold'>{t('files.messages.drop_to_upload')}</h2>
+                            <h2 className='mb-2 text-lg font-semibold'>{t('files.messages.drop_to_upload')}</h2>
                             <p className='text-muted-foreground'>
                                 {t('files.messages.drop_description')}{' '}
                                 <span className='text-primary font-mono'>{currentDirectory || '/'}</span>
@@ -1791,6 +2084,28 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                     setSelectedFiles([]);
                 }}
             />
+            <FileInfoSheet
+                file={infoFile}
+                directory={currentDirectory || '/'}
+                open={infoFile !== null}
+                onOpenChange={(open) => !open && setInfoFile(null)}
+                onChecksum={(file) => {
+                    setInfoFile(null);
+                    handleAction('hash', file);
+                }}
+            />
+            <FileTransferDialog
+                open={transferOpen}
+                onOpenChange={setTransferOpen}
+                serverUuid={uuidShort}
+                directory={currentDirectory || '/'}
+                files={selectedFiles}
+                canMove={canDelete}
+                onStarted={() => {
+                    setTransferKey((k) => k + 1);
+                    setSelectedFiles([]);
+                }}
+            />
             <CompressDialog
                 open={compressOpen}
                 onOpenChange={setCompressOpen}
@@ -1818,9 +2133,9 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                     </DialogHeader>
                     <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
                         <div className='space-y-1'>
-                            <label className='text-sm font-semibold'>{t('files.search.advanced.include_label')}</label>
+                            <label className='text-sm font-medium'>{t('files.search.advanced.include_label')}</label>
                             <input
-                                className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
+                                className='fp-surface-inset w-full rounded-md border border-[var(--fp-surface-border)] px-3 py-2 text-sm'
                                 placeholder={t('files.search.advanced.include_placeholder')}
                                 value={includePattern}
                                 onChange={(e) => setIncludePattern(e.target.value)}
@@ -1828,9 +2143,9 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                             <p className='text-muted-foreground text-xs'>{t('files.search.advanced.include_help')}</p>
                         </div>
                         <div className='space-y-1'>
-                            <label className='text-sm font-semibold'>{t('files.search.advanced.exclude_label')}</label>
+                            <label className='text-sm font-medium'>{t('files.search.advanced.exclude_label')}</label>
                             <input
-                                className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
+                                className='fp-surface-inset w-full rounded-md border border-[var(--fp-surface-border)] px-3 py-2 text-sm'
                                 placeholder={t('files.search.advanced.exclude_placeholder')}
                                 value={excludePattern}
                                 onChange={(e) => setExcludePattern(e.target.value)}
@@ -1838,11 +2153,11 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                             <p className='text-muted-foreground text-xs'>{t('files.search.advanced.exclude_help')}</p>
                         </div>
                         <div className='space-y-1 md:col-span-2'>
-                            <label className='text-sm font-semibold'>
+                            <label className='text-sm font-medium'>
                                 {t('files.search.advanced.search_text_label')}
                             </label>
                             <input
-                                className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
+                                className='fp-surface-inset w-full rounded-md border border-[var(--fp-surface-border)] px-3 py-2 text-sm'
                                 placeholder={t('files.search.advanced.search_text_placeholder')}
                                 value={contentQuery}
                                 onChange={(e) => setContentQuery(e.target.value)}
@@ -1852,11 +2167,11 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                             </p>
                         </div>
                         <div className='space-y-1'>
-                            <label className='text-sm font-semibold'>
+                            <label className='text-sm font-medium'>
                                 {t('files.search.advanced.max_file_size_label')}
                             </label>
                             <input
-                                className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
+                                className='fp-surface-inset w-full rounded-md border border-[var(--fp-surface-border)] px-3 py-2 text-sm'
                                 type='number'
                                 min={0}
                                 placeholder={t('files.search.advanced.max_file_size')}
@@ -1868,12 +2183,10 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                             </p>
                         </div>
                         <div className='space-y-1'>
-                            <label className='text-sm font-semibold'>
-                                {t('files.search.advanced.file_size_label')}
-                            </label>
+                            <label className='text-sm font-medium'>{t('files.search.advanced.file_size_label')}</label>
                             <div className='grid grid-cols-2 gap-2'>
                                 <input
-                                    className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
+                                    className='fp-surface-inset w-full rounded-md border border-[var(--fp-surface-border)] px-3 py-2 text-sm'
                                     type='number'
                                     min={0}
                                     placeholder={t('files.search.advanced.minimum_placeholder')}
@@ -1881,7 +2194,7 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                                     onChange={(e) => setMinSizeBytes(Number(e.target.value || 0))}
                                 />
                                 <input
-                                    className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
+                                    className='fp-surface-inset w-full rounded-md border border-[var(--fp-surface-border)] px-3 py-2 text-sm'
                                     type='number'
                                     min={0}
                                     placeholder={t('files.search.advanced.maximum_placeholder')}
@@ -1933,6 +2246,7 @@ export default function ServerFilesPage({ params }: { params: Promise<{ uuidShor
                 </DialogContent>
             </Dialog>
             <WidgetRenderer widgets={getWidgets('server-files', 'bottom-of-page')} />
+            <ServerPageTips page='files' />
         </div>
     );
 }

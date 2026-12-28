@@ -31,6 +31,9 @@ final class BackupAdapterResolver
 
     public const ADAPTER_S3 = 's3';
 
+    /** FeatherWings streaming upload to a session URL (Google Drive, Dropbox, OneDrive, panel relay). */
+    public const ADAPTER_RESUMABLE = 'resumable';
+
     /** Calagopus kebab-case name for PBS. */
     public const ADAPTER_PROXMOX_BACKUP_SERVER = 'proxmox-backup-server';
 
@@ -162,7 +165,7 @@ final class BackupAdapterResolver
                     }
                 }
             } catch (\Throwable $e) {
-                // Fall through — do not advertise every Calagopus driver as available.
+                // Fall through - do not advertise every Calagopus driver as available.
             }
 
             // Calagopus has no FeatherWings-style /api/system/backups; default to local wings only.
@@ -196,6 +199,9 @@ final class BackupAdapterResolver
         }
         if ($v === self::ADAPTER_S3) {
             return self::ADAPTER_S3;
+        }
+        if ($v === self::ADAPTER_RESUMABLE) {
+            return self::ADAPTER_RESUMABLE;
         }
         if (
             in_array($v, [

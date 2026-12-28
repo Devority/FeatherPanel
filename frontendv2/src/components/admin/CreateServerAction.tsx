@@ -41,7 +41,7 @@ export function CreateServerAction({ compact = false }: { compact?: boolean }) {
             id: 'vds',
             href: '/admin/vm-instances/create',
             icon: Monitor,
-            permission: Permissions.ADMIN_NODES_CREATE,
+            permission: Permissions.ADMIN_VM_INSTANCES_CREATE,
             title: t('admin.dashboard.create_server.vds_title'),
             description: t('admin.dashboard.create_server.vds_description'),
         },
@@ -72,13 +72,11 @@ export function CreateServerAction({ compact = false }: { compact?: boolean }) {
             <Dialog
                 open={open}
                 onOpenChange={setOpen}
-                className='bg-card/80 border-border/50 max-w-2xl backdrop-blur-xl'
+                className='fp-surface max-w-2xl border'
                 enableSaveShortcut={false}
             >
                 <DialogHeader>
-                    <DialogTitle className='text-2xl font-bold tracking-tight'>
-                        {t('admin.dashboard.create_server.title')}
-                    </DialogTitle>
+                    <DialogTitle>{t('admin.dashboard.create_server.title')}</DialogTitle>
                     <DialogDescription>{t('admin.dashboard.create_server.description')}</DialogDescription>
                 </DialogHeader>
                 <div className='[&_a:focus-visible]:outline-foreground space-y-3 [&_a:focus-visible]:outline-2 [&_a:focus-visible]:-outline-offset-2'>
@@ -87,7 +85,7 @@ export function CreateServerAction({ compact = false }: { compact?: boolean }) {
                             key={option.id}
                             icon={option.icon}
                             className='[&>div:last-child]:flex-row [&>div:last-child]:items-center [&>div:last-child]:gap-4 [&>div:last-child]:p-4'
-                            iconWrapperClassName='h-12 w-12 rounded-xl'
+                            iconWrapperClassName='h-12 w-12 rounded-lg'
                             iconClassName='h-6 w-6'
                             titleClassName='text-lg'
                             title={option.title}

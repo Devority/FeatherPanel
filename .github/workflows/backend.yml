@@ -5,16 +5,28 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: Backend Lint
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
+    # Same-repo PRs are linted (and auto-fixed) by the push run of their branch;
+    # fork PRs cannot be pushed to, so they only get the check.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: backend
     steps:
       - name: Code Checkout
-        uses: useblacksmith/checkout@v1
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
@@ -31,11 +43,33 @@ jobs:
             ${{ runner.os }}-composer-
       - name: Install dependencies
         run: composer install --no-interaction --no-progress --no-suggest --prefer-dist
-      - name: Lint
+      - name: Auto-fix code style
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        run: composer lint:fix
+      - name: Commit auto-fixes
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        run: |
+          if git diff --quiet; then
+            echo "Nothing to auto-fix"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -u
+          git commit -m "style: apply php-cs-fixer and phpcbf fixes"
+          for attempt in 1 2 3; do
+            git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
+            sleep 5
+          done
+          echo "Could not push the auto-fix commit"
+          exit 1
+      - name: Lint (what cannot be auto-fixed)
         run: composer lint
+      - name: PHPStan
+        run: storage/packages/bin/phpstan analyse --memory-limit=2G --no-progress --error-format=table
   tests:
     name: Backend Tests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: backend
@@ -47,9 +81,15 @@ jobs:
           MYSQL_DATABASE: testing
         ports:
           - 3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+          --health-start-period=10s
     steps:
       - name: Code Checkout
-        uses: useblacksmith/checkout@v1
+        uses: actions/checkout@v4
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
@@ -84,22 +124,26 @@ jobs:
           REDIS_HOST=127.0.0.1
           REDIS_PASSWORD=testredis
           EOF
-      - name: Verify database connection
+      - name: Wait for database
         run: |
           php -r "
           \$env = parse_ini_file('storage/config/.env');
-          try {
-            \$pdo = new PDO(
-              'mysql:host=' . \$env['DATABASE_HOST'] . ';port=' . \$env['DATABASE_PORT'] . ';dbname=' . \$env['DATABASE_DATABASE'],
-              \$env['DATABASE_USER'],
-              \$env['DATABASE_PASSWORD']
-            );
-            \$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-            echo 'Database connection successful!' . PHP_EOL;
-          } catch (Exception \$e) {
-            echo 'Database connection failed: ' . \$e->getMessage() . PHP_EOL;
-            exit(1);
+          \$dsn = 'mysql:host=' . \$env['DATABASE_HOST'] . ';port=' . \$env['DATABASE_PORT'] . ';dbname=' . \$env['DATABASE_DATABASE'];
+          \$lastError = '';
+          for (\$attempt = 1; \$attempt <= 30; ++\$attempt) {
+            try {
+              \$pdo = new PDO(\$dsn, \$env['DATABASE_USER'], \$env['DATABASE_PASSWORD'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 5]);
+              \$pdo->query('SELECT 1');
+              echo 'Database connection successful after ' . \$attempt . ' attempt(s).' . PHP_EOL;
+              exit(0);
+            } catch (Exception \$e) {
+              \$lastError = \$e->getMessage();
+              echo 'Database not ready (attempt ' . \$attempt . '/30): ' . \$lastError . PHP_EOL;
+              sleep(2);
+            }
           }
+          echo 'Database connection failed: ' . \$lastError . PHP_EOL;
+          exit(1);
           "
       - name: Run migrations
         run: |

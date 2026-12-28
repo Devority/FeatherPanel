@@ -19,6 +19,7 @@ namespace App\Controllers\Wings;
 
 use App\Chat\Node;
 use App\Helpers\ApiResponse;
+use App\Helpers\FeatureFlags;
 use App\Services\Wings\Wings;
 use OpenApi\Attributes as OA;
 use App\Helpers\WingsUrlHelper;
@@ -126,6 +127,11 @@ class WingsAdminController
     )]
     public function utilization(Request $request, int $id): Response
     {
+        $disabled = FeatureFlags::check(FeatureFlags::NODE_VIEWER);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
         $admin = $request->attributes->get('user');
         $node = Node::getNodeById($id);
         if (!$node) {
@@ -193,6 +199,11 @@ class WingsAdminController
     )]
     public function getDockerDiskUsage(Request $request, int $id): Response
     {
+        $disabled = FeatureFlags::check(FeatureFlags::NODE_VIEWER);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
         $admin = $request->attributes->get('user');
         $node = Node::getNodeById($id);
         if (!$node) {
@@ -359,7 +370,7 @@ class WingsAdminController
 
         $ips = $wings->getSystem()->getSystemIPs();
 
-        // Calagopus has no /api/system/ips — fall back to node public IPs for allocation UX.
+        // Calagopus has no /api/system/ips - fall back to node public IPs for allocation UX.
         if (empty($ips['ip_addresses'])) {
             $fallback = [];
             foreach (['public_ip_v4', 'public_ip_v6'] as $key) {

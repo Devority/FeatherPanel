@@ -90,8 +90,14 @@ class Subuser
             return false;
         }
 
-        // Validate server_id exists
-        if (!Server::getServerById($data['server_id'])) {
+        // Validate server_id exists (system servers never get subusers)
+        $targetServer = Server::getServerById((int) $data['server_id']);
+        if (Server::isSystem($targetServer)) {
+            App::getInstance(true)->getLogger()->error('Refused to add a subuser to system server_id: ' . $data['server_id']);
+
+            return false;
+        }
+        if (!$targetServer) {
             $sanitizedData = self::sanitizeDataForLogging($data);
             App::getInstance(true)->getLogger()->error('Invalid server_id: ' . $data['server_id'] . ' for subuser with data: ' . json_encode($sanitizedData));
 
@@ -310,6 +316,12 @@ class Subuser
             $sql .= ' WHERE ' . implode(' AND ', $where);
         }
 
+        // Security: only known columns may reach the ORDER BY clause.
+        if (!in_array($sortBy, ['id', 'user_id', 'server_id', 'created_at'], true)) {
+            $sortBy = 'id';
+        }
+        $sortOrder = strtoupper($sortOrder) === 'DESC' ? 'DESC' : 'ASC';
+
         $sql .= " ORDER BY $sortBy $sortOrder";
         $offset = max(0, ($page - 1) * $limit);
         $sql .= ' LIMIT :limit OFFSET :offset';
@@ -388,7 +400,7 @@ class Subuser
 
                 return false;
             }
-            $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+            $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
             $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
             $stmt = $pdo->prepare($sql);
             $data['id'] = $id;
@@ -581,11 +593,7 @@ class Subuser
      */
     public static function getColumns(): array
     {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('SHOW COLUMNS FROM ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        return Database::getTableColumnDefinitions(self::$table);
     }
 
     /**
@@ -605,7 +613,7 @@ class Subuser
             return false;
         }
 
-        $validPermissions = SubuserPermissions::PERMISSIONS;
+        $validPermissions = SubuserPermissions::getAllPermissionValues();
 
         foreach ($permissions as $permission) {
             if (!is_string($permission) || trim($permission) === '') {
@@ -624,7 +632,7 @@ class Subuser
      */
     public static function getValidPermissions(): array
     {
-        return SubuserPermissions::PERMISSIONS;
+        return SubuserPermissions::getAllPermissionValues();
     }
 
     public static function deleteAllSubusersByUserId(int $userId): bool

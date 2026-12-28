@@ -15,7 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
-import { useState, useEffect, use } from 'react';
+import MailHtmlFrame from '@/components/common/MailHtmlFrame';
+import { useState, useEffect, useRef, use } from 'react';
 import { useRouter } from 'next/navigation';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
@@ -23,22 +24,21 @@ import axios from 'axios';
 import {
     User,
     Users,
-    Shield,
     Mail,
     Server as ServerIcon,
     Activity,
-    Key,
     Ban,
-    Unlock,
     Trash2,
     ArrowLeft,
+    Eye,
     Edit,
     RefreshCw,
     RotateCcw,
-    Copy,
     ExternalLink,
     AlertTriangle,
     CheckCircle2,
+    MonitorSmartphone,
+    Globe,
 } from 'lucide-react';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
@@ -48,9 +48,12 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/featherui/Textarea';
 import { Select } from '@/components/ui/select-native';
 import { Badge } from '@/components/ui/badge';
-import { Avatar, AvatarImage } from '@/components/ui/avatar';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { toast } from 'sonner';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useSession } from '@/contexts/SessionContext';
+import Permissions from '@/lib/permissions';
+import { Tabs, TabsContent, TabsTrigger } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import {
     AlertDialog,
@@ -72,60 +75,23 @@ import {
     AbuseIPDBReportValue,
     isAbuseIPDBReportValid,
 } from '@/components/admin/AbuseIPDBBanReportFields';
-import { ModerationStatusCard } from '@/components/admin/ModerationStatusCard';
-import { copyToClipboard } from '@/lib/utils';
+import { UserDiskQuotaCard } from '@/components/admin/inactive-cleanup/UserDiskQuotaCard';
+import { AdminUserSessionsPanel } from '@/components/admin/AdminUserSessionsPanel';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { useSettings } from '@/contexts/SettingsContext';
 import { useDateFormatOptions } from '@/contexts/PreferencesContext';
 import { formatDateTimeInTz, formatRelativeTime } from '@/lib/dateUtils';
 import { RoleBadge } from '@/components/RoleBadge';
-
-interface UserRole {
-    name: string;
-    display_name: string;
-    custom_badge?: string | null;
-    badge_icon?: string | null;
-    color: string;
-}
-
-interface ApiUser {
-    id?: number;
-    uuid: string;
-    avatar: string;
-    username: string;
-    first_name?: string;
-    last_name?: string;
-    email?: string;
-    external_id?: number | null;
-    first_ip?: string;
-    last_ip?: string;
-    banned?: string;
-    ban_reason?: string | null;
-    banned_at?: string | null;
-    banned_by?: { uuid?: string | null; username?: string | null } | null;
-    two_fa_enabled?: string;
-    two_fa_blocked?: string;
-    deleted?: boolean | string;
-    locked?: boolean | string;
-    first_seen?: string;
-    last_seen?: string;
-    created_at?: string;
-    updated_at?: string;
-    role_id?: number;
-    role?: UserRole;
-    webspace_limit?: number;
-    discord_oauth2_id?: string | null;
-    discord_oauth2_linked?: string;
-    discord_oauth2_username?: string | null;
-    discord_oauth2_name?: string | null;
-    oidc_provider?: string | null;
-    oidc_subject?: string | null;
-    ldap_provider_uuid?: string | null;
-    ldap_dn?: string | null;
-    activities?: { name: string; context: string; ip_address: string; created_at: string }[];
-    mails?: { id: number; subject: string; status: string; created_at: string; body?: string }[];
-}
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
+import { Sensitive } from '@/components/common/Sensitive';
+import { NodeVisibilityEditor } from '@/components/admin/NodeVisibilityEditor';
+import { UserIdentityCard } from '@/components/admin/users/UserIdentityCard';
+import { UserOverviewTiles, type UserTabTarget } from '@/components/admin/users/UserOverviewTiles';
+import { UserAccountDetails } from '@/components/admin/users/UserAccountDetails';
+import { UserLinkedAccounts } from '@/components/admin/users/UserLinkedAccounts';
+import type { ApiUser, UserRole } from '@/components/admin/users/types';
 
 interface EditForm {
     username: string;
@@ -133,7 +99,7 @@ interface EditForm {
     last_name: string;
     email: string;
     role_id: string;
-    external_id?: number | null;
+    external_id?: string | null;
     password?: string;
     webspace_limit?: string;
 }
@@ -157,6 +123,15 @@ interface VmInstance {
     pve_node?: string | null;
     node_name?: string | null;
     suspended?: number;
+    created_at?: string;
+}
+
+interface WebSpaceRow {
+    uuid: string;
+    name: string;
+    status?: string;
+    domains?: string[];
+    web_node_name?: string | null;
     created_at?: string;
 }
 
@@ -184,6 +159,26 @@ interface AvailableRole {
     color: string;
 }
 
+function FieldLabel({ htmlFor, label, hint }: { htmlFor: string; label: string; hint?: string }) {
+    return (
+        <div className='flex min-h-5 items-baseline justify-between gap-2'>
+            <Label htmlFor={htmlFor} className='text-xs'>
+                {label}
+            </Label>
+            {hint ? <span className='text-muted-foreground text-xs'>{hint}</span> : null}
+        </div>
+    );
+}
+
+function CountBadge({ value }: { value: number }) {
+    if (value <= 0) return null;
+    return (
+        <Badge variant='secondary' className='ml-1 h-5 min-w-5 px-1.5'>
+            {value}
+        </Badge>
+    );
+}
+
 export default function UserEditPage({ params }: { params: Promise<{ uuid: string }> }) {
     const { t } = useTranslation();
     const router = useRouter();
@@ -193,10 +188,17 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
 
     const [loading, setLoading] = useState(true);
     const [submitting, setSubmitting] = useState(false);
+    const { user: currentUser, hasPermission } = useSession();
+    const [impersonating, setImpersonating] = useState(false);
     const [user, setUser] = useState<ApiUser | null>(null);
     const [availableRoles, setAvailableRoles] = useState<AvailableRole[]>([]);
     const [ownedServers, setOwnedServers] = useState<Server[]>([]);
     const [ownedVms, setOwnedVms] = useState<VmInstance[]>([]);
+    const [ownedWebSpaces, setOwnedWebSpaces] = useState<WebSpaceRow[]>([]);
+    const [webSpacesState, setWebSpacesState] = useState<'idle' | 'ok' | 'failed' | 'forbidden'>('idle');
+    const [activeTab, setActiveTab] = useState<UserTabTarget>('servers');
+    const tabsAnchorRef = useRef<HTMLDivElement>(null);
+    const [verifyingEmail, setVerifyingEmail] = useState(false);
     const [potentialAlts, setPotentialAlts] = useState<PotentialAlt[]>([]);
     const [altSourceIps, setAltSourceIps] = useState<string[]>([]);
     const [altSourceDevices, setAltSourceDevices] = useState<string[]>([]);
@@ -204,6 +206,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
     const [ssoGenerating, setSsoGenerating] = useState(false);
     const [ssoLink, setSsoLink] = useState<string | null>(null);
     const [mailPreview, setMailPreview] = useState<{
+        id: number;
         subject: string;
         body?: string;
         status: string;
@@ -246,8 +249,25 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
         password: '',
         webspace_limit: '0',
     });
+    const { dirty: unsaved, commit: commitForm, restore: restoreForm } = useFormBaseline(editForm);
 
-    const fetchUser = async () => {
+    const loadWebSpaces = async (ownerId: number | undefined) => {
+        if (typeof ownerId !== 'number') {
+            setOwnedWebSpaces([]);
+            setWebSpacesState('ok');
+            return;
+        }
+        try {
+            const { data } = await axios.get('/api/admin/webspaces', { params: { owner_id: ownerId, limit: 50 } });
+            setOwnedWebSpaces(data?.data?.webspaces || []);
+            setWebSpacesState('ok');
+        } catch (error) {
+            setOwnedWebSpaces([]);
+            setWebSpacesState(axios.isAxiosError(error) && error.response?.status === 403 ? 'forbidden' : 'failed');
+        }
+    };
+
+    const fetchUser = async (keepDraft = false) => {
         setLoading(true);
         try {
             const { data } = await axios.get(`/api/admin/users/${resolvedParams.uuid}`);
@@ -276,7 +296,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 console.error('Failed to fetch roles', e);
             }
 
-            setEditForm({
+            const loadedForm: EditForm = {
                 username: apiUser.username || '',
                 first_name: apiUser.first_name || '',
                 last_name: apiUser.last_name || '',
@@ -284,11 +304,15 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 role_id: apiUser.role_id != null ? String(apiUser.role_id) : '',
                 external_id:
                     apiUser.external_id !== null && apiUser.external_id !== undefined
-                        ? Number(apiUser.external_id)
+                        ? String(apiUser.external_id)
                         : undefined,
                 password: '',
                 webspace_limit: String(apiUser.webspace_limit ?? 0),
-            });
+            };
+            if (!keepDraft) {
+                setEditForm(loadedForm);
+                commitForm(loadedForm);
+            }
 
             try {
                 const serversRes = await axios.get(`/api/admin/users/${resolvedParams.uuid}/servers`, {
@@ -307,6 +331,8 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
             } catch {
                 setOwnedVms([]);
             }
+
+            await loadWebSpaces(apiUser.id);
 
             try {
                 const altsRes = await axios.get(`/api/admin/users/${resolvedParams.uuid}/potential-alts`);
@@ -350,7 +376,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 toast.success(t('admin.users.edit.potential_alts.clear_user_success'));
                 setPotentialAlts([]);
                 setAltSourceDevices([]);
-                await fetchUser();
+                await fetchUser(true);
             } else {
                 toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.edit.potential_alts.clear_failed'));
             }
@@ -361,8 +387,8 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
         }
     };
 
-    const handleSubmit = async (e: React.FormEvent) => {
-        e.preventDefault();
+    const handleSubmit = async (e?: React.FormEvent) => {
+        e?.preventDefault();
         if (!user) return;
 
         setSubmitting(true);
@@ -373,8 +399,14 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 delete patchData.password;
             }
 
-            if (patchData.external_id === undefined || patchData.external_id === null || patchData.external_id === 0) {
+            // Only send external_id when it changed (it is a root-only field); empty clears it.
+            const newExternalId = String(patchData.external_id ?? '').trim();
+            const oldExternalId =
+                user.external_id === null || user.external_id === undefined ? '' : String(user.external_id);
+            if (newExternalId === oldExternalId) {
                 delete patchData.external_id;
+            } else {
+                patchData.external_id = newExternalId === '' ? null : newExternalId;
             }
 
             if (patchData.webspace_limit !== undefined) {
@@ -409,7 +441,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 });
                 if (data?.success) {
                     toast.success(t('admin.users.messages.unbanned'));
-                    await fetchUser();
+                    await fetchUser(true);
                 } else {
                     toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.messages.ban_failed'));
                 }
@@ -467,7 +499,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                     }
                 }
                 setBanDialogOpen(false);
-                await fetchUser();
+                await fetchUser(true);
             } else {
                 toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.messages.ban_failed'));
             }
@@ -512,7 +544,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
             });
             if (data?.success) {
                 toast.success(t('admin.users.messages.2fa_disabled'));
-                await fetchUser();
+                await fetchUser(true);
             } else {
                 toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.messages.2fa_failed'));
             }
@@ -536,7 +568,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
             });
             if (data?.success) {
                 toast.success(t('admin.users.messages.discord_unlinked'));
-                await fetchUser();
+                await fetchUser(true);
             } else {
                 toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.messages.discord_failed'));
             }
@@ -575,9 +607,54 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
         }
     };
 
-    const showMailPreview = (mail: { subject: string; body?: string; status: string; created_at: string }) => {
-        setMailPreview(mail);
+    const verifyEmail = async () => {
+        if (!user) return;
+        if (!confirm(t('admin.users.messages.force_verify_email_confirm', { username: user.username }))) return;
+
+        setVerifyingEmail(true);
+        try {
+            const { data } = await axios.post(`/api/admin/users/${user.uuid}/verify-email`);
+            if (data?.success) {
+                toast.success(t('admin.users.messages.force_verify_email_success'));
+                await fetchUser(true);
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.messages.force_verify_email_failed'));
+            }
+        } catch (error: unknown) {
+            toast.error(getApiErrorMessage(error, t, 'admin.users.messages.force_verify_email_failed'));
+        } finally {
+            setVerifyingEmail(false);
+        }
+    };
+
+    const openTab = (tab: UserTabTarget) => {
+        setActiveTab(tab);
+        tabsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+
+    const openIpBan = (ip: string) => {
+        setIpBanTarget(ip);
+        setIpBanDuration('');
+        setIpBanReason('');
+        setIpBanDialogOpen(true);
+    };
+
+    const showMailPreview = async (mail: { id: number; subject: string; status: string; created_at: string }) => {
+        setMailPreview({ ...mail, body: undefined });
         setMailPreviewOpen(true);
+        if (!user) return;
+        try {
+            const { data } = await axios.get(`/api/admin/users/${user.uuid}/mails/${mail.id}`);
+            if (data?.success && data.data?.mail) {
+                setMailPreview((current) =>
+                    current && current.id === mail.id ? { ...current, body: data.data.mail.body ?? '' } : current,
+                );
+            } else {
+                toast.error(getApiErrorMessageFromPayload(data, t, 'common.error'));
+            }
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'common.error'));
+        }
     };
 
     const handleResendMail = async (mail: { id: number; subject: string; status: string }) => {
@@ -588,7 +665,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
             const { data } = await axios.post(`/api/admin/users/${user.uuid}/mails/${mail.id}/resend`);
             if (data?.success) {
                 toast.success(t('admin.users.edit.mails.resend_success'));
-                await fetchUser();
+                await fetchUser(true);
             } else {
                 toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.edit.mails.resend_failed'));
             }
@@ -622,7 +699,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 toast.success(t('admin.users.messages.email_sent'));
                 setSendEmailOpen(false);
                 setSendEmailData({ subject: '', body: '' });
-                await fetchUser();
+                await fetchUser(true);
             } else {
                 toast.error(getApiErrorMessageFromPayload(data, t, 'admin.users.messages.email_send_failed'));
             }
@@ -662,8 +739,21 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
         ...(user.id != null && user.id !== undefined ? { userId: user.id } : {}),
     };
 
+    const startImpersonation = async () => {
+        if (!user || !window.confirm(t('impersonation.confirm', { username: user.username }))) return;
+        setImpersonating(true);
+        try {
+            await axios.post(`/api/admin/users/${user.uuid}/impersonate`);
+            // Full reload so the session, navigation and permissions switch to the user.
+            window.location.href = window.location.origin + '/dashboard';
+        } catch (e) {
+            toast.error(getApiErrorMessage(e, t, 'impersonation.startFailed'));
+            setImpersonating(false);
+        }
+    };
+
     return (
-        <div className='space-y-6'>
+        <div className='space-y-4'>
             <WidgetRenderer widgets={getWidgets('admin-users-edit', 'top-of-page')} context={widgetContext} />
 
             <PageHeader
@@ -671,135 +761,160 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 description={t('admin.users.edit.description')}
                 icon={User}
                 actions={
-                    <Button variant='outline' onClick={() => router.push('/admin/users')}>
-                        <ArrowLeft className='mr-2 h-4 w-4' />
-                        {t('admin.users.back_to_list')}
-                    </Button>
+                    <div className='flex flex-wrap gap-2'>
+                        {hasPermission(Permissions.ADMIN_USERS_IMPERSONATE) && user.uuid !== currentUser?.uuid && (
+                            <Button variant='outline' onClick={startImpersonation} disabled={impersonating}>
+                                <Eye className='mr-2 h-4 w-4' />
+                                {t('impersonation.viewAsUser')}
+                            </Button>
+                        )}
+                        <Button variant='outline' onClick={() => router.push('/admin/users')}>
+                            <ArrowLeft className='mr-2 h-4 w-4' />
+                            {t('admin.users.back_to_list')}
+                        </Button>
+                    </div>
                 }
             />
 
             <WidgetRenderer widgets={getWidgets('admin-users-edit', 'after-header')} context={widgetContext} />
 
-            <div className='grid grid-cols-1 gap-6 lg:grid-cols-3'>
-                <div className='space-y-6 lg:col-span-2'>
-                    <PageCard title={t('admin.users.edit.form.title')} icon={User} className='h-full'>
-                        <form onSubmit={handleSubmit} className='space-y-6' data-fp-save-shortcut>
-                            <div>
-                                <Label htmlFor='edit-username'>{t('admin.users.edit.form.username')}</Label>
-                                <Input
-                                    id='edit-username'
-                                    value={editForm.username}
-                                    onChange={(e) => setEditForm({ ...editForm, username: e.target.value })}
-                                    placeholder={t('admin.users.create.form.username_placeholder')}
-                                    required
-                                    className='mt-2'
-                                />
-                            </div>
+            <UserIdentityCard
+                user={user}
+                banSubmitting={banSubmitting}
+                onToggleBan={toggleBanUser}
+                onCompose={() => setSendEmailOpen(true)}
+                ssoGenerating={ssoGenerating}
+                ssoLink={ssoLink}
+                onGenerateSso={generateSsoLoginLink}
+            />
 
-                            <div className='grid grid-cols-1 gap-6 md:grid-cols-2'>
+            <UserOverviewTiles overview={user.overview} onOpenTab={openTab} />
+
+            <div className='grid grid-cols-1 gap-4 lg:grid-cols-3'>
+                <div className='min-w-0 space-y-4 lg:col-span-2'>
+                    <PageCard compact title={t('admin.users.edit.form.title')} icon={User}>
+                        <form onSubmit={handleSubmit} className='space-y-4' data-fp-save-shortcut>
+                            <div className='grid grid-cols-1 gap-x-4 gap-y-3 sm:grid-cols-2'>
                                 <div>
-                                    <Label htmlFor='edit-firstname'>{t('admin.users.edit.form.first_name')}</Label>
+                                    <FieldLabel htmlFor='edit-username' label={t('admin.users.edit.form.username')} />
+                                    <Input
+                                        id='edit-username'
+                                        value={editForm.username}
+                                        onChange={(e) => setEditForm({ ...editForm, username: e.target.value })}
+                                        placeholder={t('admin.users.create.form.username_placeholder')}
+                                        required
+                                        className='mt-1.5 py-2'
+                                    />
+                                </div>
+                                <div>
+                                    <FieldLabel htmlFor='edit-email' label={t('admin.users.edit.form.email')} />
+                                    <Input
+                                        id='edit-email'
+                                        type='email'
+                                        data-fp-sensitive=''
+                                        value={editForm.email}
+                                        onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                                        placeholder={t('admin.users.create.form.email_placeholder')}
+                                        required
+                                        className='mt-1.5 py-2'
+                                    />
+                                </div>
+                                <div>
+                                    <FieldLabel
+                                        htmlFor='edit-firstname'
+                                        label={t('admin.users.edit.form.first_name')}
+                                    />
                                     <Input
                                         id='edit-firstname'
                                         value={editForm.first_name}
                                         onChange={(e) => setEditForm({ ...editForm, first_name: e.target.value })}
                                         placeholder={t('admin.users.create.form.first_name_placeholder')}
-                                        className='mt-2'
+                                        className='mt-1.5 py-2'
                                     />
                                 </div>
                                 <div>
-                                    <Label htmlFor='edit-lastname'>{t('admin.users.edit.form.last_name')}</Label>
+                                    <FieldLabel htmlFor='edit-lastname' label={t('admin.users.edit.form.last_name')} />
                                     <Input
                                         id='edit-lastname'
                                         value={editForm.last_name}
                                         onChange={(e) => setEditForm({ ...editForm, last_name: e.target.value })}
                                         placeholder={t('admin.users.create.form.last_name_placeholder')}
-                                        className='mt-2'
+                                        className='mt-1.5 py-2'
+                                    />
+                                </div>
+                                <div>
+                                    <FieldLabel htmlFor='edit-role' label={t('admin.users.edit.form.role')} />
+                                    <Select
+                                        id='edit-role'
+                                        value={editForm.role_id}
+                                        onChange={(e) => setEditForm({ ...editForm, role_id: e.target.value })}
+                                        required
+                                        className='mt-1.5 h-10 w-full rounded-lg py-2'
+                                    >
+                                        <option value=''>{t('admin.users.create.form.select_role')}</option>
+                                        {availableRoles.map((role) => (
+                                            <option key={role.id} value={role.id}>
+                                                {role.display_name}
+                                            </option>
+                                        ))}
+                                    </Select>
+                                </div>
+                                <div>
+                                    <FieldLabel
+                                        htmlFor='edit-webspace-limit'
+                                        label={t('ui.admin.users.edit.webSpaceLimit')}
+                                        hint={t('admin.users.edit.form.webspace_limit_hint')}
+                                    />
+                                    <Input
+                                        id='edit-webspace-limit'
+                                        type='number'
+                                        min={0}
+                                        value={editForm.webspace_limit ?? '0'}
+                                        onChange={(e) => setEditForm({ ...editForm, webspace_limit: e.target.value })}
+                                        className='mt-1.5 py-2'
+                                    />
+                                </div>
+                                <div>
+                                    <FieldLabel
+                                        htmlFor='edit-externalid'
+                                        label={t('admin.users.edit.form.external_id')}
+                                        hint={t('admin.users.edit.form.optional')}
+                                    />
+                                    <Input
+                                        id='edit-externalid'
+                                        type='text'
+                                        maxLength={191}
+                                        value={editForm.external_id ?? ''}
+                                        onChange={(e) =>
+                                            setEditForm({
+                                                ...editForm,
+                                                external_id: e.target.value,
+                                            })
+                                        }
+                                        placeholder={t('admin.users.edit.form.external_id_placeholder')}
+                                        title={t('admin.users.edit.form.external_id_help')}
+                                        className='mt-1.5 py-2'
+                                    />
+                                </div>
+                                <div className='sm:col-span-2'>
+                                    <FieldLabel
+                                        htmlFor='edit-password'
+                                        label={t('admin.users.edit.form.password')}
+                                        hint={t('admin.users.edit.form.password_help')}
+                                    />
+                                    <Input
+                                        id='edit-password'
+                                        type='password'
+                                        autoComplete='new-password'
+                                        value={editForm.password}
+                                        onChange={(e) => setEditForm({ ...editForm, password: e.target.value })}
+                                        placeholder={t('admin.users.edit.form.password_placeholder')}
+                                        className='mt-1.5 py-2'
                                     />
                                 </div>
                             </div>
-
-                            <div>
-                                <Label htmlFor='edit-email'>{t('admin.users.edit.form.email')}</Label>
-                                <Input
-                                    id='edit-email'
-                                    type='email'
-                                    value={editForm.email}
-                                    onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
-                                    placeholder={t('admin.users.create.form.email_placeholder')}
-                                    required
-                                    className='mt-2'
-                                />
-                            </div>
-
-                            <div>
-                                <Label htmlFor='edit-role'>{t('admin.users.edit.form.role')}</Label>
-                                <Select
-                                    id='edit-role'
-                                    value={editForm.role_id}
-                                    onChange={(e) => setEditForm({ ...editForm, role_id: e.target.value })}
-                                    required
-                                    className='mt-2 w-full'
-                                >
-                                    <option value=''>{t('admin.users.create.form.select_role')}</option>
-                                    {availableRoles.map((role) => (
-                                        <option key={role.id} value={role.id}>
-                                            {role.display_name}
-                                        </option>
-                                    ))}
-                                </Select>
-                            </div>
-
-                            <div>
-                                <Label htmlFor='edit-webspace-limit'>WebSpace limit</Label>
-                                <Input
-                                    id='edit-webspace-limit'
-                                    type='number'
-                                    min={0}
-                                    value={editForm.webspace_limit ?? '0'}
-                                    onChange={(e) => setEditForm({ ...editForm, webspace_limit: e.target.value })}
-                                    className='mt-2'
-                                />
-                                <p className='text-muted-foreground mt-1 text-xs'>0 = unlimited self-service orders</p>
-                            </div>
-
-                            <div>
-                                <Label htmlFor='edit-externalid'>{t('admin.users.edit.form.external_id')}</Label>
-                                <Input
-                                    id='edit-externalid'
-                                    type='number'
-                                    value={editForm.external_id ?? ''}
-                                    onChange={(e) =>
-                                        setEditForm({
-                                            ...editForm,
-                                            external_id: e.target.value === '' ? undefined : Number(e.target.value),
-                                        })
-                                    }
-                                    placeholder={t('admin.users.edit.form.external_id_help')}
-                                    className='mt-2'
-                                />
-                                <p className='text-muted-foreground mt-1.5 text-xs'>
-                                    {t('admin.users.edit.form.external_id_help')}
-                                </p>
-                            </div>
-
-                            <div>
-                                <Label htmlFor='edit-password'>{t('admin.users.edit.form.password')}</Label>
-                                <Input
-                                    id='edit-password'
-                                    type='password'
-                                    value={editForm.password}
-                                    onChange={(e) => setEditForm({ ...editForm, password: e.target.value })}
-                                    placeholder={t('admin.users.edit.form.password_placeholder')}
-                                    className='mt-2'
-                                />
-                                <p className='text-muted-foreground mt-1.5 text-xs'>
-                                    {t('admin.users.edit.form.password_help')}
-                                </p>
-                            </div>
-
-                            <div className='border-border/50 flex justify-end border-t pt-4'>
-                                <Button type='submit' disabled={submitting}>
+                            <div className='flex justify-end border-t border-[var(--fp-surface-border)] pt-3'>
+                                <Button type='submit' size='sm' disabled={submitting}>
                                     {submitting ? (
                                         <>
                                             <RefreshCw className='mr-2 h-4 w-4 animate-spin' />
@@ -815,244 +930,40 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                             </div>
                         </form>
                     </PageCard>
+
+                    <UserLinkedAccounts
+                        user={user}
+                        onDisable2fa={disable2FA}
+                        onUnlinkDiscord={unlinkDiscord}
+                        onVerifyEmail={verifyEmail}
+                        verifyingEmail={verifyingEmail}
+                    />
                 </div>
 
-                <div className='space-y-6'>
-                    <PageCard title={t('admin.users.edit.account_info.title')} icon={User}>
-                        <div className='mb-6 flex flex-col items-center'>
-                            <Avatar className='ring-background mb-4 h-24 w-24 shadow-lg ring-4'>
-                                <AvatarImage src={user.avatar} alt={user.username} />
-                            </Avatar>
-                            <h2 className='text-xl font-bold'>{user.username}</h2>
-                            <p className='text-muted-foreground text-sm'>{user.email}</p>
-
-                            <div className='mt-4 flex flex-wrap justify-center gap-2'>
-                                {user.role ? (
-                                    <RoleBadge role={user.role} variant='solid' size='sm' />
-                                ) : (
-                                    <Badge variant='secondary'>-</Badge>
-                                )}
-                                <Badge variant={user.banned === 'true' ? 'destructive' : 'secondary'}>
-                                    {user.banned === 'true'
-                                        ? t('admin.users.badges.banned')
-                                        : t('admin.users.badges.active')}
-                                </Badge>
-                                <Badge variant={user.two_fa_enabled === 'true' ? 'secondary' : 'outline'}>
-                                    {user.two_fa_enabled === 'true'
-                                        ? t('admin.users.badges.2fa')
-                                        : t('admin.users.badges.no_2fa')}
-                                </Badge>
-                                {user.discord_oauth2_linked === 'true' && (
-                                    <Badge className='border-[#5865F2]/20 bg-[#5865F2]/10 text-[#5865F2]'>
-                                        {t('admin.users.badges.discord_linked')}
-                                    </Badge>
-                                )}
-                                {user.ldap_provider_uuid && user.ldap_dn ? (
-                                    <Badge className='border-primary/20 bg-primary/10 text-primary'>
-                                        {t('admin.users.badges.ldap')}
-                                    </Badge>
-                                ) : user.oidc_provider && user.oidc_subject ? (
-                                    <Badge className='border-cyan-500/20 bg-cyan-500/10 text-cyan-600'>
-                                        {t('admin.users.badges.oidc')}
-                                    </Badge>
-                                ) : (
-                                    <Badge className='border-gray-500/20 bg-gray-500/10 text-gray-600'>
-                                        {t('admin.users.badges.local')}
-                                    </Badge>
-                                )}
-                            </div>
-                        </div>
-
-                        <div className='border-border/50 space-y-3 border-t pt-4 text-sm'>
-                            <div className='flex justify-between'>
-                                <span className='text-muted-foreground'>
-                                    {t('admin.users.edit.account_info.user_id')}
-                                </span>
-                                <span className='font-mono'>{user.id}</span>
-                            </div>
-                            <div className='flex justify-between'>
-                                <span className='text-muted-foreground'>{t('admin.users.edit.account_info.uuid')}</span>
-                                <span className='font-mono text-xs' title={user.uuid}>
-                                    {user.uuid.substring(0, 8)}...
-                                </span>
-                            </div>
-                            <div className='flex justify-between'>
-                                <span className='text-muted-foreground'>
-                                    {t('admin.users.edit.account_info.created')}
-                                </span>
-                                <span title={formatDateTimeInTz(user.created_at || user.first_seen, dateOpts)}>
-                                    {formatDateTimeInTz(user.created_at || user.first_seen, dateOpts)}
-                                </span>
-                            </div>
-                            <div className='flex justify-between'>
-                                <span className='text-muted-foreground'>
-                                    {t('admin.users.edit.account_info.last_seen')}
-                                </span>
-                                <span title={user.last_seen ? formatDateTimeInTz(user.last_seen, dateOpts) : undefined}>
-                                    {user.last_seen ? formatRelativeTime(user.last_seen, dateOpts) : '-'}
-                                </span>
-                            </div>
-                            {user.last_ip && (
-                                <div className='flex items-center justify-between gap-2'>
-                                    <span className='text-muted-foreground'>
-                                        {t('admin.users.edit.account_info.last_ip')}
-                                    </span>
-                                    <div className='flex items-center gap-2'>
-                                        <span className='font-mono'>{user.last_ip}</span>
-                                        <Button
-                                            type='button'
-                                            variant='outline'
-                                            size='sm'
-                                            className='h-7 px-2 text-xs'
-                                            onClick={() => {
-                                                setIpBanTarget(user.last_ip || '');
-                                                setIpBanDuration('');
-                                                setIpBanReason('');
-                                                setIpBanDialogOpen(true);
-                                            }}
-                                        >
-                                            <Ban className='mr-1 h-3 w-3' />
-                                            {t('admin.blocked_ips.quick_ban')}
-                                        </Button>
-                                    </div>
-                                </div>
-                            )}
-                            {user.first_ip && (
-                                <div className='flex items-center justify-between gap-2'>
-                                    <span className='text-muted-foreground'>
-                                        {t('admin.users.edit.account_info.first_ip')}
-                                    </span>
-                                    <div className='flex items-center gap-2'>
-                                        <span className='font-mono'>{user.first_ip}</span>
-                                        {user.first_ip !== user.last_ip ? (
-                                            <Button
-                                                type='button'
-                                                variant='outline'
-                                                size='sm'
-                                                className='h-7 px-2 text-xs'
-                                                onClick={() => {
-                                                    setIpBanTarget(user.first_ip || '');
-                                                    setIpBanDuration('');
-                                                    setIpBanReason('');
-                                                    setIpBanDialogOpen(true);
-                                                }}
-                                            >
-                                                <Ban className='mr-1 h-3 w-3' />
-                                                {t('admin.blocked_ips.quick_ban')}
-                                            </Button>
-                                        ) : null}
-                                    </div>
-                                </div>
-                            )}
-                            {user.discord_oauth2_username && (
-                                <div className='border-border/50 mt-4 flex justify-between border-t pt-4'>
-                                    <span className='text-muted-foreground'>
-                                        {t('admin.users.edit.account_info.discord_user')}
-                                    </span>
-                                    <span className='font-medium'>{user.discord_oauth2_username}</span>
-                                </div>
-                            )}
-                            {user.discord_oauth2_id && (
-                                <div className='flex justify-between'>
-                                    <span className='text-muted-foreground'>
-                                        {t('admin.users.edit.account_info.discord_id')}
-                                    </span>
-                                    <span className='font-mono text-xs'>{user.discord_oauth2_id}</span>
-                                </div>
-                            )}
-                        </div>
-                    </PageCard>
-
-                    <PageCard title={t('admin.users.edit.actions.title')} icon={Shield} variant='default'>
-                        <div className='space-y-4'>
-                            <ModerationStatusCard
-                                active={user.banned === 'true'}
-                                reason={user.ban_reason}
-                                actedAt={user.banned_at}
-                                actedBy={user.banned_by}
-                                title={t('admin.moderation.user_banned_title')}
-                                inactiveLabel={t('admin.moderation.user_not_banned')}
-                            />
-
-                            <Button
-                                variant={user.banned === 'true' ? 'default' : 'destructive'}
-                                className='w-full justify-start'
-                                onClick={toggleBanUser}
-                                loading={banSubmitting}
-                            >
-                                {user.banned === 'true' ? (
-                                    <>
-                                        <Unlock className='mr-2 h-4 w-4' /> {t('admin.users.edit.unban_user')}
-                                    </>
-                                ) : (
-                                    <>
-                                        <Ban className='mr-2 h-4 w-4' /> {t('admin.users.edit.ban_user')}
-                                    </>
-                                )}
-                            </Button>
-
-                            {user.two_fa_enabled === 'true' && (
-                                <Button variant='destructive' className='w-full justify-start' onClick={disable2FA}>
-                                    <Shield className='mr-2 h-4 w-4' /> {t('admin.users.edit.disable_2fa')}
-                                </Button>
-                            )}
-
-                            {user.discord_oauth2_linked === 'true' && (
-                                <Button variant='destructive' className='w-full justify-start' onClick={unlinkDiscord}>
-                                    <Trash2 className='mr-2 h-4 w-4' /> {t('admin.users.edit.unlink_discord')}
-                                </Button>
-                            )}
-                        </div>
-
-                        <div className='border-border/50 mt-6 border-t pt-6'>
-                            <Label className='text-muted-foreground mb-2 block text-xs font-bold tracking-wider uppercase'>
-                                {t('admin.users.edit.actions.sso.title')}
-                            </Label>
-                            <div className='space-y-2'>
-                                {ssoLink ? (
-                                    <div className='flex gap-2'>
-                                        <Input value={ssoLink} readOnly className='h-10 font-mono text-xs' />
-                                        <Button size='icon' variant='outline' onClick={() => copyToClipboard(ssoLink)}>
-                                            <Copy className='h-4 w-4' />
-                                        </Button>
-                                    </div>
-                                ) : (
-                                    <Button
-                                        variant='secondary'
-                                        className='w-full'
-                                        onClick={generateSsoLoginLink}
-                                        disabled={ssoGenerating}
-                                    >
-                                        {ssoGenerating ? (
-                                            <RefreshCw className='mr-2 h-4 w-4 animate-spin' />
-                                        ) : (
-                                            <Key className='mr-2 h-4 w-4' />
-                                        )}
-                                        {t('admin.users.edit.actions.sso.generate')}
-                                    </Button>
-                                )}
-                            </div>
-                        </div>
-
-                        <div className='border-border/50 mt-6 border-t pt-6'>
-                            <Label className='text-muted-foreground mb-2 block text-xs font-bold tracking-wider uppercase'>
-                                {t('admin.users.edit.actions.email.title', { defaultValue: 'Direct Email' })}
-                            </Label>
-                            <Button variant='secondary' className='w-full' onClick={() => setSendEmailOpen(true)}>
-                                <Mail className='mr-2 h-4 w-4' />
-                                {t('admin.users.edit.actions.email.compose', { defaultValue: 'Compose email' })}
-                            </Button>
-                        </div>
-                    </PageCard>
+                <div className='min-w-0 space-y-4'>
+                    <UserAccountDetails user={user} onBanIp={openIpBan} />
+                    {typeof user.id === 'number' && <UserDiskQuotaCard userId={user.id} />}
                 </div>
             </div>
 
-            <Tabs defaultValue='servers' className='w-full'>
-                <div className='mb-4 flex items-center justify-between'>
-                    <TabsList>
+            <div ref={tabsAnchorRef} className='scroll-mt-20' />
+            <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as UserTabTarget)} className='w-full'>
+                <div className='mb-3 flex min-w-0'>
+                    <ScrollableTabsList wrapperClassName='max-w-full'>
                         <TabsTrigger value='servers' className='gap-2'>
                             <ServerIcon className='h-4 w-4' />
                             {t('admin.users.edit.tabs.servers')}
+                            <CountBadge value={user.overview?.counts?.servers_owned ?? 0} />
+                        </TabsTrigger>
+                        <TabsTrigger value='vds' className='gap-2'>
+                            <ServerIcon className='h-4 w-4' />
+                            {t('admin.users.edit.tabs.vds')}
+                            <CountBadge value={user.overview?.counts?.vds_owned ?? 0} />
+                        </TabsTrigger>
+                        <TabsTrigger value='webspaces' className='gap-2'>
+                            <Globe className='h-4 w-4' />
+                            {t('admin.users.edit.tabs.webspaces')}
+                            <CountBadge value={user.overview?.counts?.webspaces_owned ?? 0} />
                         </TabsTrigger>
                         <TabsTrigger value='activities' className='gap-2'>
                             <Activity className='h-4 w-4' />
@@ -1061,25 +972,24 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                         <TabsTrigger value='potential-alts' className='gap-2'>
                             <Users className='h-4 w-4' />
                             {t('admin.users.edit.tabs.potential_alts')}
-                            {potentialAlts.length > 0 && (
-                                <Badge variant='secondary' className='ml-1 h-5 min-w-5 px-1.5'>
-                                    {potentialAlts.length}
-                                </Badge>
-                            )}
+                            <CountBadge value={potentialAlts.length} />
                         </TabsTrigger>
-                        <TabsTrigger value='vds' className='gap-2'>
-                            <ServerIcon className='h-4 w-4' />
-                            {t('admin.users.edit.tabs.vds', { defaultValue: 'VDS' })}
+                        <TabsTrigger value='sessions' className='gap-2'>
+                            <MonitorSmartphone className='h-4 w-4' />
+                            {t('admin.users.edit.tabs.sessions')}
+                            <CountBadge value={user.overview?.counts?.sessions ?? 0} />
                         </TabsTrigger>
                         <TabsTrigger value='mails' className='gap-2'>
                             <Mail className='h-4 w-4' />
                             {t('admin.users.edit.tabs.mails')}
+                            <CountBadge value={user.overview?.counts?.mails ?? 0} />
                         </TabsTrigger>
-                    </TabsList>
+                    </ScrollableTabsList>
                 </div>
 
                 <TabsContent value='servers'>
                     <PageCard
+                        compact
                         title={t('admin.users.edit.servers.title')}
                         icon={ServerIcon}
                         action={
@@ -1095,17 +1005,17 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                         <div className='overflow-x-auto'>
                             <table className='w-full text-sm'>
                                 <thead>
-                                    <tr className='border-b border-white/5 text-left'>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                    <tr className='border-b border-[var(--fp-surface-border)] text-left'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.servers.name')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.servers.status')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.servers.created')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 text-right font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 text-right font-medium'>
                                             {t('admin.users.edit.servers.actions')}
                                         </th>
                                     </tr>
@@ -1113,7 +1023,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                 <tbody>
                                     {ownedServers.length === 0 ? (
                                         <tr>
-                                            <td colSpan={4} className='text-muted-foreground p-8 text-center'>
+                                            <td colSpan={4} className='text-muted-foreground p-6 text-center'>
                                                 {t('admin.users.edit.servers.no_servers')}
                                             </td>
                                         </tr>
@@ -1121,15 +1031,15 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                         ownedServers.map((server) => (
                                             <tr
                                                 key={server.id}
-                                                className='border-b border-white/5 transition-colors last:border-0 hover:bg-white/5'
+                                                className='hover:bg-foreground/[0.04] border-b border-[var(--fp-surface-border)] transition-colors last:border-0'
                                             >
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <div className='font-medium'>{server.name}</div>
                                                     <div className='text-muted-foreground text-xs'>
                                                         {server.uuidShort}
                                                     </div>
                                                 </td>
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <Badge
                                                         variant={
                                                             server.status === 'Online' ? 'secondary' : 'destructive'
@@ -1138,12 +1048,13 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                         {server.status || t('admin.users.edit.servers.offline')}
                                                     </Badge>
                                                 </td>
-                                                <td className='text-muted-foreground p-4'>
+                                                <td className='text-muted-foreground px-3 py-2'>
                                                     {formatDateTimeInTz(server.created_at, dateOpts)}
                                                 </td>
-                                                <td className='p-4 text-right'>
+                                                <td className='px-3 py-2 text-right'>
                                                     <div className='flex justify-end gap-2'>
                                                         <Button
+                                                            aria-label={t('common.open')}
                                                             size='sm'
                                                             variant='ghost'
                                                             onClick={() => router.push(`/server/${server.uuidShort}`)}
@@ -1151,6 +1062,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                             <ExternalLink className='h-4 w-4' />
                                                         </Button>
                                                         <Button
+                                                            aria-label={t('common.edit')}
                                                             size='sm'
                                                             variant='ghost'
                                                             onClick={() =>
@@ -1171,21 +1083,21 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 </TabsContent>
 
                 <TabsContent value='activities'>
-                    <PageCard title={t('admin.users.edit.activities.title')} icon={Activity}>
+                    <PageCard compact title={t('admin.users.edit.activities.title')} icon={Activity}>
                         <div className='overflow-x-auto'>
                             <table className='w-full text-sm'>
                                 <thead>
-                                    <tr className='border-b border-white/5 text-left'>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                    <tr className='border-b border-[var(--fp-surface-border)] text-left'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.activities.name')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.activities.context')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.activities.ip')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.activities.created')}
                                         </th>
                                     </tr>
@@ -1193,7 +1105,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                 <tbody>
                                     {!user.activities || user.activities.length === 0 ? (
                                         <tr>
-                                            <td colSpan={4} className='text-muted-foreground p-8 text-center'>
+                                            <td colSpan={4} className='text-muted-foreground p-6 text-center'>
                                                 {t('admin.users.edit.activities.no_activities')}
                                             </td>
                                         </tr>
@@ -1201,12 +1113,14 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                         user.activities.map((activity, index) => (
                                             <tr
                                                 key={index}
-                                                className='border-b border-white/5 transition-colors last:border-0 hover:bg-white/5'
+                                                className='hover:bg-foreground/[0.04] border-b border-[var(--fp-surface-border)] transition-colors last:border-0'
                                             >
-                                                <td className='p-4 font-medium'>{activity.name}</td>
-                                                <td className='text-muted-foreground p-4'>{activity.context}</td>
-                                                <td className='p-4 font-mono text-xs'>{activity.ip_address}</td>
-                                                <td className='text-muted-foreground p-4'>
+                                                <td className='px-3 py-2 font-medium'>{activity.name}</td>
+                                                <td className='text-muted-foreground px-3 py-2'>{activity.context}</td>
+                                                <td className='px-3 py-2 font-mono text-xs'>
+                                                    <Sensitive>{activity.ip_address}</Sensitive>
+                                                </td>
+                                                <td className='text-muted-foreground px-3 py-2'>
                                                     {formatDateTimeInTz(activity.created_at, dateOpts)}
                                                 </td>
                                             </tr>
@@ -1220,6 +1134,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
 
                 <TabsContent value='potential-alts'>
                     <PageCard
+                        compact
                         title={t('admin.users.edit.potential_alts.title')}
                         icon={Users}
                         action={
@@ -1239,8 +1154,8 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                             {t('admin.users.edit.potential_alts.description')}
                         </p>
                         {altSourceIps.length > 0 && (
-                            <div className='mb-6 rounded-lg border border-white/5 bg-white/5 p-4'>
-                                <p className='text-muted-foreground mb-2 text-xs font-bold tracking-wider uppercase'>
+                            <div className='fp-surface-inset mb-3 rounded-lg border p-3'>
+                                <p className='text-muted-foreground mb-2 text-xs font-medium'>
                                     {t('admin.users.edit.potential_alts.source_ips')}
                                 </p>
                                 <div className='flex flex-wrap gap-2'>
@@ -1253,8 +1168,8 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                             </div>
                         )}
                         {altSourceDevices.length > 0 && (
-                            <div className='mb-6 rounded-lg border border-white/5 bg-white/5 p-4'>
-                                <p className='text-muted-foreground mb-2 text-xs font-bold tracking-wider uppercase'>
+                            <div className='fp-surface-inset mb-3 rounded-lg border p-3'>
+                                <p className='text-muted-foreground mb-2 text-xs font-medium'>
                                     {t('admin.users.edit.potential_alts.source_devices')}
                                 </p>
                                 <div className='flex flex-wrap gap-2'>
@@ -1269,23 +1184,23 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                         <div className='overflow-x-auto'>
                             <table className='w-full text-sm'>
                                 <thead>
-                                    <tr className='border-b border-white/5 text-left'>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                    <tr className='border-b border-[var(--fp-surface-border)] text-left'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.potential_alts.user')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.potential_alts.role')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.potential_alts.signals')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.potential_alts.confidence')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.potential_alts.last_seen')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 text-right font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 text-right font-medium'>
                                             {t('admin.users.edit.potential_alts.actions')}
                                         </th>
                                     </tr>
@@ -1293,7 +1208,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                 <tbody>
                                     {potentialAlts.length === 0 ? (
                                         <tr>
-                                            <td colSpan={6} className='text-muted-foreground p-8 text-center'>
+                                            <td colSpan={6} className='text-muted-foreground p-6 text-center'>
                                                 {t('admin.users.edit.potential_alts.empty')}
                                             </td>
                                         </tr>
@@ -1301,22 +1216,23 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                         potentialAlts.map((alt) => (
                                             <tr
                                                 key={alt.uuid}
-                                                className='border-b border-white/5 transition-colors last:border-0 hover:bg-white/5'
+                                                className='hover:bg-foreground/[0.04] border-b border-[var(--fp-surface-border)] transition-colors last:border-0'
                                             >
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <div className='flex items-center gap-3'>
                                                         <Avatar className='h-8 w-8'>
+                                                            <AvatarFallback name={alt.username} />
                                                             <AvatarImage src={alt.avatar} alt={alt.username} />
                                                         </Avatar>
                                                         <div>
                                                             <div className='font-medium'>{alt.username}</div>
                                                             <div className='text-muted-foreground text-xs'>
-                                                                {alt.email}
+                                                                <Sensitive>{alt.email}</Sensitive>
                                                             </div>
                                                         </div>
                                                     </div>
                                                 </td>
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <div className='flex flex-wrap gap-1'>
                                                         {alt.role ? (
                                                             <RoleBadge role={alt.role} variant='solid' size='sm' />
@@ -1330,7 +1246,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                         )}
                                                     </div>
                                                 </td>
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <div className='space-y-2'>
                                                         {alt.shared_ips.length > 0 && (
                                                             <div className='flex max-w-xs flex-wrap gap-1'>
@@ -1378,7 +1294,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                         )}
                                                     </div>
                                                 </td>
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <Badge
                                                         variant={
                                                             alt.confidence === 'high'
@@ -1398,7 +1314,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                         {t('admin.users.edit.potential_alts.match_total')}
                                                     </div>
                                                 </td>
-                                                <td className='text-muted-foreground p-4'>
+                                                <td className='text-muted-foreground px-3 py-2'>
                                                     <span
                                                         title={
                                                             alt.last_seen
@@ -1411,8 +1327,9 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                             : '-'}
                                                     </span>
                                                 </td>
-                                                <td className='p-4 text-right'>
+                                                <td className='px-3 py-2 text-right'>
                                                     <Button
+                                                        aria-label={t('common.open')}
                                                         size='sm'
                                                         variant='ghost'
                                                         onClick={() => router.push(`/admin/users/${alt.uuid}/edit`)}
@@ -1429,8 +1346,13 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                     </PageCard>
                 </TabsContent>
 
+                <TabsContent value='sessions'>
+                    <AdminUserSessionsPanel userUuid={resolvedParams.uuid} />
+                </TabsContent>
+
                 <TabsContent value='vds'>
                     <PageCard
+                        compact
                         title={t('admin.users.edit.vds.title', { defaultValue: 'Owned VDS' })}
                         icon={ServerIcon}
                         action={
@@ -1442,20 +1364,20 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                         <div className='overflow-x-auto'>
                             <table className='w-full text-sm'>
                                 <thead>
-                                    <tr className='border-b border-white/5 text-left'>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                    <tr className='border-b border-[var(--fp-surface-border)] text-left'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.vds.hostname', { defaultValue: 'Hostname' })}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.vds.status', { defaultValue: 'Status' })}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.vds.ip', { defaultValue: 'IP' })}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.vds.node', { defaultValue: 'Node' })}
                                         </th>
-                                        <th className='text-muted-foreground p-4 text-right font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 text-right font-medium'>
                                             {t('admin.users.edit.vds.actions', { defaultValue: 'Actions' })}
                                         </th>
                                     </tr>
@@ -1463,7 +1385,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                 <tbody>
                                     {ownedVms.length === 0 ? (
                                         <tr>
-                                            <td colSpan={5} className='text-muted-foreground p-8 text-center'>
+                                            <td colSpan={5} className='text-muted-foreground p-6 text-center'>
                                                 {t('admin.users.edit.vds.empty', {
                                                     defaultValue: 'This user does not own any VDS.',
                                                 })}
@@ -1473,15 +1395,15 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                         ownedVms.map((vm) => (
                                             <tr
                                                 key={vm.id}
-                                                className='border-b border-white/5 transition-colors last:border-0 hover:bg-white/5'
+                                                className='hover:bg-foreground/[0.04] border-b border-[var(--fp-surface-border)] transition-colors last:border-0'
                                             >
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <div className='font-medium'>{vm.hostname || `VM #${vm.id}`}</div>
                                                     <div className='text-muted-foreground text-xs'>
                                                         {vm.vm_type?.toUpperCase() || 'QEMU'} • VMID {vm.vmid}
                                                     </div>
                                                 </td>
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2'>
                                                     <Badge
                                                         variant={
                                                             vm.suspended === 1 || vm.status === 'suspended'
@@ -1498,13 +1420,16 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                             : vm.status || t('vds.console.status.unknown')}
                                                     </Badge>
                                                 </td>
-                                                <td className='p-4 font-mono text-xs'>{vm.ip_address || '-'}</td>
-                                                <td className='text-muted-foreground p-4'>
+                                                <td className='px-3 py-2 font-mono text-xs'>
+                                                    {vm.ip_address ? <Sensitive>{vm.ip_address}</Sensitive> : '-'}
+                                                </td>
+                                                <td className='text-muted-foreground px-3 py-2'>
                                                     {vm.node_name || vm.pve_node || '-'}
                                                 </td>
-                                                <td className='p-4 text-right'>
+                                                <td className='px-3 py-2 text-right'>
                                                     <div className='flex justify-end gap-2'>
                                                         <Button
+                                                            aria-label={t('common.open')}
                                                             size='sm'
                                                             variant='ghost'
                                                             onClick={() => router.push(`/vds/${vm.id}`)}
@@ -1512,6 +1437,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                             <ExternalLink className='h-4 w-4' />
                                                         </Button>
                                                         <Button
+                                                            aria-label={t('common.edit')}
                                                             size='sm'
                                                             variant='ghost'
                                                             onClick={() =>
@@ -1531,22 +1457,121 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                     </PageCard>
                 </TabsContent>
 
-                <TabsContent value='mails'>
-                    <PageCard title={t('admin.users.edit.mails.title')} icon={Mail}>
+                <TabsContent value='webspaces'>
+                    <PageCard
+                        compact
+                        title={t('admin.users.edit.webspaces.title')}
+                        icon={Globe}
+                        action={
+                            <Button variant='outline' size='sm' onClick={() => router.push('/admin/webspaces')}>
+                                {t('admin.users.edit.webspaces.viewAll')}
+                            </Button>
+                        }
+                    >
                         <div className='overflow-x-auto'>
                             <table className='w-full text-sm'>
                                 <thead>
-                                    <tr className='border-b border-white/5 text-left'>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                    <tr className='border-b border-[var(--fp-surface-border)] text-left'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
+                                            {t('admin.users.edit.webspaces.name')}
+                                        </th>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
+                                            {t('admin.users.edit.webspaces.domains')}
+                                        </th>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
+                                            {t('admin.users.edit.webspaces.status')}
+                                        </th>
+                                        <th className='text-muted-foreground px-3 py-2 text-right font-medium'>
+                                            {t('admin.users.edit.webspaces.actions')}
+                                        </th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {ownedWebSpaces.length === 0 ? (
+                                        <tr>
+                                            <td colSpan={4} className='text-muted-foreground p-6 text-center'>
+                                                {webSpacesState === 'forbidden' ? (
+                                                    t('admin.users.edit.webspaces.no_access')
+                                                ) : webSpacesState === 'failed' ? (
+                                                    <div className='flex flex-col items-center gap-2'>
+                                                        <span>{t('admin.users.edit.webspaces.load_failed')}</span>
+                                                        <Button
+                                                            size='sm'
+                                                            variant='outline'
+                                                            onClick={() => loadWebSpaces(user?.id)}
+                                                        >
+                                                            {t('admin.users.edit.webspaces.retry')}
+                                                        </Button>
+                                                    </div>
+                                                ) : webSpacesState === 'ok' ? (
+                                                    t('admin.users.edit.webspaces.empty')
+                                                ) : null}
+                                            </td>
+                                        </tr>
+                                    ) : (
+                                        ownedWebSpaces.map((space) => (
+                                            <tr
+                                                key={space.uuid}
+                                                className='border-b border-[var(--fp-surface-border)] last:border-0'
+                                            >
+                                                <td className='px-3 py-2'>
+                                                    <div className='font-medium'>{space.name}</div>
+                                                    {space.web_node_name && (
+                                                        <div className='text-muted-foreground text-xs'>
+                                                            {space.web_node_name}
+                                                        </div>
+                                                    )}
+                                                </td>
+                                                <td className='text-muted-foreground px-3 py-2 text-xs'>
+                                                    {space.domains && space.domains.length > 0
+                                                        ? space.domains.slice(0, 2).join(', ') +
+                                                          (space.domains.length > 2
+                                                              ? ` +${space.domains.length - 2}`
+                                                              : '')
+                                                        : '-'}
+                                                </td>
+                                                <td className='px-3 py-2'>
+                                                    <Badge variant='secondary'>{space.status || '-'}</Badge>
+                                                </td>
+                                                <td className='px-3 py-2 text-right'>
+                                                    <Button
+                                                        size='sm'
+                                                        variant='ghost'
+                                                        aria-label={t('admin.users.edit.webspaces.edit', {
+                                                            name: space.name,
+                                                        })}
+                                                        onClick={() =>
+                                                            router.push(`/admin/webspaces/${space.uuid}/edit`)
+                                                        }
+                                                    >
+                                                        <Edit className='h-4 w-4' />
+                                                    </Button>
+                                                </td>
+                                            </tr>
+                                        ))
+                                    )}
+                                </tbody>
+                            </table>
+                        </div>
+                    </PageCard>
+                </TabsContent>
+
+                <TabsContent value='mails'>
+                    <PageCard compact title={t('admin.users.edit.mails.title')} icon={Mail}>
+                        <div className='overflow-x-auto'>
+                            <table className='w-full text-sm'>
+                                <thead>
+                                    <tr className='border-b border-[var(--fp-surface-border)] text-left'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.mails.subject')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.mails.status')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 font-medium'>
                                             {t('admin.users.edit.mails.created')}
                                         </th>
-                                        <th className='text-muted-foreground p-4 text-right font-medium'>
+                                        <th className='text-muted-foreground px-3 py-2 text-right font-medium'>
                                             {t('admin.users.edit.mails.actions')}
                                         </th>
                                     </tr>
@@ -1554,7 +1579,7 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                 <tbody>
                                     {!user.mails || user.mails.length === 0 ? (
                                         <tr>
-                                            <td colSpan={4} className='text-muted-foreground p-8 text-center'>
+                                            <td colSpan={4} className='text-muted-foreground p-6 text-center'>
                                                 {t('admin.users.edit.mails.no_mails')}
                                             </td>
                                         </tr>
@@ -1562,10 +1587,10 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                         user.mails.map((mail) => (
                                             <tr
                                                 key={mail.id}
-                                                className='border-b border-white/5 transition-colors last:border-0 hover:bg-white/5'
+                                                className='hover:bg-foreground/[0.04] border-b border-[var(--fp-surface-border)] transition-colors last:border-0'
                                             >
-                                                <td className='p-4 font-medium'>{mail.subject}</td>
-                                                <td className='p-4'>
+                                                <td className='px-3 py-2 font-medium'>{mail.subject}</td>
+                                                <td className='px-3 py-2'>
                                                     <Badge
                                                         variant={
                                                             mail.status === 'sent'
@@ -1578,10 +1603,10 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                                                         {mail.status}
                                                     </Badge>
                                                 </td>
-                                                <td className='text-muted-foreground p-4'>
+                                                <td className='text-muted-foreground px-3 py-2'>
                                                     {formatDateTimeInTz(mail.created_at, dateOpts)}
                                                 </td>
-                                                <td className='p-4 text-right'>
+                                                <td className='px-3 py-2 text-right'>
                                                     <div className='flex justify-end gap-2'>
                                                         <Button
                                                             size='sm'
@@ -1624,10 +1649,11 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                             {mailPreview?.status}
                         </DialogDescription>
                     </DialogHeader>
-                    <div className='bg-muted/50 mt-4 max-h-[60vh] overflow-auto rounded-xl border p-4'>
-                        <div
-                            className='prose prose-sm dark:prose-invert max-w-none'
-                            dangerouslySetInnerHTML={{ __html: mailPreview?.body || '' }}
+                    <div className='mt-4 h-[60vh] overflow-hidden rounded-lg border'>
+                        <MailHtmlFrame
+                            html={mailPreview?.body || ''}
+                            title={mailPreview?.subject || ''}
+                            className='h-full'
                         />
                     </div>
                 </DialogContent>
@@ -1651,7 +1677,13 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                             <Label htmlFor='send-email-recipient'>
                                 {t('admin.users.edit.actions.email.to', { defaultValue: 'To' })}
                             </Label>
-                            <Input id='send-email-recipient' value={user.email || ''} readOnly className='mt-2' />
+                            <Input
+                                id='send-email-recipient'
+                                data-fp-sensitive=''
+                                value={user.email || ''}
+                                readOnly
+                                className='mt-2'
+                            />
                         </div>
 
                         <div>
@@ -1799,7 +1831,23 @@ export default function UserEditPage({ params }: { params: Promise<{ uuid: strin
                 </AlertDialogContent>
             </AlertDialog>
 
+            {user && (
+                <div className='mt-6'>
+                    <NodeVisibilityEditor subjectType='user' subjectId={user.uuid} />
+                </div>
+            )}
+
             <WidgetRenderer widgets={getWidgets('admin-users-edit', 'bottom-of-page')} context={widgetContext} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={submitting}
+                onSave={() => void handleSubmit()}
+                onDiscard={() => {
+                    const saved = restoreForm();
+                    if (saved) setEditForm(saved);
+                }}
+            />
         </div>
     );
 }

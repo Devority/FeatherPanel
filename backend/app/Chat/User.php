@@ -27,11 +27,34 @@ use App\Config\ConfigInterface;
 class User
 {
     /**
+     * Columns that hold secrets (password hash, session token, TOTP secret, one-time codes,
+     * third-party access tokens) and must never be returned to API clients.
+     *
+     * @var string[]
+     */
+    public const SENSITIVE_FIELDS = [
+        'password',
+        'remember_token',
+        'two_fa_key',
+        'mail_verify',
+        'email_login_code',
+        'account_deletion_otp',
+        'discord_oauth2_access_token',
+    ];
+    /**
      * @var string The users table name
      */
     private static string $table = 'featherpanel_users';
 
     private static ?array $columnsCache = null;
+
+    /**
+     * Get the name of the table.
+     */
+    public static function getTableName(): string
+    {
+        return self::$table;
+    }
 
     /**
      * Create a new user.
@@ -111,6 +134,18 @@ class User
             }
         }
 
+        // Without an explicit role the account gets the default registration role
+        // (never a hard-coded id: the seeded roles may have been deleted).
+        if (!isset($insert['role_id']) || (int) $insert['role_id'] <= 0) {
+            $defaultRoleId = \App\Helpers\RoleSafeguards::defaultRegistrationRoleId();
+            if ($defaultRoleId !== null) {
+                if (!in_array('role_id', $fields, true)) {
+                    $fields[] = 'role_id';
+                }
+                $insert['role_id'] = $defaultRoleId;
+            }
+        }
+
         // Handle optional ID for migrations (EXACT same pattern as Location.php)
         // NOTE: ID 1 is reserved for the main user and should be skipped
         $hasId = false;
@@ -142,9 +177,10 @@ class User
     /**
      * Fetch a user by ID.
      */
-    public static function getUserById(int $id): ?array
+    public static function getUserById(?int $id): ?array
     {
-        if ($id <= 0) {
+        // System servers have no owner (owner_id NULL): callers may pass that straight through.
+        if ($id === null || $id <= 0) {
             return null;
         }
         $pdo = Database::getPdoConnection();
@@ -152,6 +188,33 @@ class User
         $stmt->execute(['id' => $id]);
 
         return AvatarHelper::enrichUser($stmt->fetch(\PDO::FETCH_ASSOC) ?: null);
+    }
+
+    /**
+     * Fetch users by IDs, keyed by id (one query instead of one per row).
+     *
+     * @param int[] $ids
+     *
+     * @return array<int, array>
+     */
+    public static function getUsersByIds(array $ids): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $id): bool => $id > 0)));
+        if ($ids === []) {
+            return [];
+        }
+
+        $pdo = Database::getPdoConnection();
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare('SELECT * FROM ' . self::$table . ' WHERE id IN (' . $placeholders . ')');
+        $stmt->execute($ids);
+
+        $map = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $map[(int) $row['id']] = AvatarHelper::enrichUser($row);
+        }
+
+        return $map;
     }
 
     /**
@@ -297,6 +360,12 @@ class User
             $sql .= ' WHERE ' . implode(' AND ', $where);
         }
 
+        // Security: only known columns may reach the ORDER BY clause.
+        if (!in_array($sortBy, ['id', 'username', 'email', 'last_seen', 'first_seen'], true)) {
+            $sortBy = 'id';
+        }
+        $sortOrder = strtoupper($sortOrder) === 'DESC' ? 'DESC' : 'ASC';
+
         $sql .= " ORDER BY $sortBy $sortOrder";
         $offset = max(0, ($page - 1) * $limit);
         $sql .= ' LIMIT :limit OFFSET :offset';
@@ -318,8 +387,11 @@ class User
     /**
      * Update a user by ID.
      */
-    public static function updateUser(string $uuid, array $data): bool
+    public static function updateUser(string $uuid, array $data, ?\PDOException &$error = null): bool
     {
+        if (array_key_exists('role_id', $data)) {
+            \App\Helpers\PermissionHelper::forgetUser($uuid);
+        }
         try {
             if (empty($data)) {
                 App::getInstance(true)->getLogger()->error('No data to update');
@@ -336,6 +408,10 @@ class User
 
             $columns = self::getColumns();
             $columns = array_map(fn ($c) => $c['Field'], $columns);
+            // A password chosen by the user counts as a login method again (SSO only accounts start without one).
+            if (array_key_exists('password', $data) && !array_key_exists('password_set', $data) && in_array('password_set', $columns, true)) {
+                $data['password_set'] = 'true';
+            }
             $missing = array_diff(array_keys($data), $columns);
             if (!empty($missing)) {
                 App::getInstance(true)->getLogger()->error('Invalid fields: ' . implode(', ', $missing));
@@ -349,13 +425,14 @@ class User
 
                 return false;
             }
-            $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+            $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
             $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE uuid = :uuid';
             $stmt = $pdo->prepare($sql);
             $data['uuid'] = $uuid;
 
             return $stmt->execute($data);
         } catch (\PDOException $e) {
+            $error = $e;
             App::getInstance(true)->getLogger()->error('Failed to update user: ' . $e->getMessage());
 
             return false;
@@ -386,10 +463,18 @@ class User
             return false;
         }
         $pdo = Database::getPdoConnection();
+        $uuidStmt = $pdo->prepare('SELECT uuid FROM ' . self::$table . ' WHERE id = :id LIMIT 1');
+        $uuidStmt->execute(['id' => $id]);
+        $uuid = $uuidStmt->fetchColumn();
         $sql = 'DELETE FROM ' . self::$table . ' WHERE id = :id';
         $stmt = $pdo->prepare($sql);
+        $success = $stmt->execute(['id' => $id]);
+        if ($success && is_string($uuid) && $uuid !== '') {
+            $policyDelete = $pdo->prepare("DELETE FROM featherpanel_node_visibility_policies WHERE subject_type = 'user' AND subject_id = :subject_id");
+            $policyDelete->execute(['subject_id' => $uuid]);
+        }
 
-        return $stmt->execute(['id' => $id]);
+        return $success;
     }
 
     /**
@@ -469,11 +554,35 @@ class User
      */
     public static function getUserByRememberToken(string $rememberToken): ?array
     {
+        if (UserSession::isSessionToken($rememberToken)) {
+            return self::getUserBySessionToken($rememberToken);
+        }
+
         $pdo = Database::getPdoConnection();
         $stmt = $pdo->prepare('SELECT * FROM ' . self::$table . ' WHERE remember_token = :remember_token LIMIT 1');
         $stmt->execute(['remember_token' => $rememberToken]);
 
         return AvatarHelper::enrichUser($stmt->fetch(\PDO::FETCH_ASSOC) ?: null);
+    }
+
+    /**
+     * Remove secret columns from a user row before it is serialized into an API response.
+     *
+     * @param array|null $user The user row
+     *
+     * @return array|null The user row without sensitive fields
+     */
+    public static function stripSensitiveFields(?array $user): ?array
+    {
+        if ($user === null) {
+            return null;
+        }
+
+        foreach (self::SENSITIVE_FIELDS as $field) {
+            unset($user[$field]);
+        }
+
+        return $user;
     }
 
     public static function getColumns(): array
@@ -637,10 +746,23 @@ class User
         }
 
         $ignoredIps = ['127.0.0.1', '::1', '0.0.0.0', ''];
-        $sourceIps = Activity::getDistinctIpsByUserUuid($userUuid);
-        $sourceIps = array_merge($sourceIps, ServerActivity::getDistinctIpsByUserId((int) $user['id']));
+        // IP evidence older than the latest alt detection reset (per user or
+        // global) is ignored, so "Clear fingerprint" unlinks in both directions.
+        $sourceCutoff = AltDetectionReset::cutoffFor($userUuid);
+        $since = $sourceCutoff ?? AltDetectionReset::EPOCH;
+        $pdo = Database::getPdoConnection();
+        $stmtIps = $pdo->prepare('SELECT DISTINCT ip_address FROM featherpanel_activity WHERE user_uuid = ? AND ip_address IS NOT NULL AND ip_address != \'\' AND created_at > ?');
+        $stmtIps->execute([$userUuid, $since]);
+        $sourceIps = array_column($stmtIps->fetchAll(\PDO::FETCH_ASSOC), 'ip_address');
+        $stmtIps = $pdo->prepare('SELECT DISTINCT ip FROM featherpanel_server_activities WHERE user_id = ? AND ip IS NOT NULL AND ip != \'\' AND `timestamp` > ?');
+        $stmtIps->execute([(int) $user['id'], $since]);
+        $sourceIps = array_merge($sourceIps, array_column($stmtIps->fetchAll(\PDO::FETCH_ASSOC), 'ip'));
 
-        foreach (['first_ip', 'last_ip'] as $field) {
+        $userIpFields = $sourceCutoff === null ? ['first_ip', 'last_ip'] : [];
+        if ($sourceCutoff !== null && !empty($user['last_seen']) && strtotime((string) $user['last_seen']) > strtotime($sourceCutoff)) {
+            $userIpFields[] = 'last_ip';
+        }
+        foreach ($userIpFields as $field) {
             $ip = trim((string) ($user[$field] ?? ''));
             if ($ip !== '' && !in_array($ip, $ignoredIps, true)) {
                 $sourceIps[] = $ip;
@@ -663,17 +785,18 @@ class User
             return ['source_ips' => [], 'source_devices' => [], 'potential_alts' => []];
         }
 
-        $pdo = Database::getPdoConnection();
         $ipMatches = [];
+        $resetJoin = ' LEFT JOIN ' . AltDetectionReset::TABLE . ' r ON r.user_uuid = u.uuid ';
+        $after = 'GREATEST(?, COALESCE(r.reset_at, ?))';
         if (!empty($sourceIps)) {
             $placeholders = implode(',', array_fill(0, count($sourceIps), '?'));
 
             $sql = 'SELECT u.uuid, u.username, u.email, u.avatar, u.banned, u.first_ip, u.last_ip, u.last_seen, u.role_id,
                            a.ip_address AS shared_ip, \'panel_activity\' AS match_source
                     FROM featherpanel_activity a
-                    INNER JOIN ' . self::$table . ' u ON u.uuid = a.user_uuid
-                    WHERE a.ip_address IN (' . $placeholders . ') AND u.uuid != ?';
-            $params = array_merge($sourceIps, [$userUuid]);
+                    INNER JOIN ' . self::$table . ' u ON u.uuid = a.user_uuid' . $resetJoin . '
+                    WHERE a.ip_address IN (' . $placeholders . ') AND u.uuid != ? AND a.created_at > ' . $after;
+            $params = array_merge($sourceIps, [$userUuid, $since, AltDetectionReset::EPOCH]);
             $stmt = $pdo->prepare($sql);
             $stmt->execute($params);
             $ipMatches = array_merge($ipMatches, $stmt->fetchAll(\PDO::FETCH_ASSOC));
@@ -681,22 +804,24 @@ class User
             $sqlServer = 'SELECT u.uuid, u.username, u.email, u.avatar, u.banned, u.first_ip, u.last_ip, u.last_seen, u.role_id,
                                   sa.ip AS shared_ip, \'server_activity\' AS match_source
                            FROM featherpanel_server_activities sa
-                           INNER JOIN ' . self::$table . ' u ON u.id = sa.user_id
-                           WHERE sa.ip IN (' . $placeholders . ') AND u.uuid != ?';
+                           INNER JOIN ' . self::$table . ' u ON u.id = sa.user_id' . $resetJoin . '
+                           WHERE sa.ip IN (' . $placeholders . ') AND u.uuid != ? AND sa.`timestamp` > ' . $after;
             $stmtServer = $pdo->prepare($sqlServer);
             $stmtServer->execute($params);
             $ipMatches = array_merge($ipMatches, $stmtServer->fetchAll(\PDO::FETCH_ASSOC));
 
-            $sql2 = 'SELECT uuid, username, email, avatar, banned, first_ip, last_ip, last_seen, role_id,
-                            first_ip AS shared_ip, \'user_ip\' AS match_source
-                     FROM ' . self::$table . '
-                     WHERE uuid != ? AND first_ip IN (' . $placeholders . ')
+            // first_ip has no timestamp: it only counts while neither user was reset.
+            // last_ip counts when the other user was seen after both resets.
+            $cols = 'u.uuid, u.username, u.email, u.avatar, u.banned, u.first_ip, u.last_ip, u.last_seen, u.role_id';
+            $sql2 = 'SELECT ' . $cols . ', u.first_ip AS shared_ip, \'user_ip\' AS match_source
+                     FROM ' . self::$table . ' u' . $resetJoin . '
+                     WHERE u.uuid != ? AND u.first_ip IN (' . $placeholders . ') AND r.reset_at IS NULL AND ? = 0
                      UNION ALL
-                     SELECT uuid, username, email, avatar, banned, first_ip, last_ip, last_seen, role_id,
-                            last_ip AS shared_ip, \'user_ip\' AS match_source
-                     FROM ' . self::$table . '
-                     WHERE uuid != ? AND last_ip IN (' . $placeholders . ')';
-            $params2 = array_merge([$userUuid], $sourceIps, [$userUuid], $sourceIps);
+                     SELECT ' . $cols . ', u.last_ip AS shared_ip, \'user_ip\' AS match_source
+                     FROM ' . self::$table . ' u' . $resetJoin . '
+                     WHERE u.uuid != ? AND u.last_ip IN (' . $placeholders . ') AND (u.last_seen > ' . $after . ' OR (u.last_seen IS NULL AND r.reset_at IS NULL AND ? = 0))';
+            $flag = $sourceCutoff === null ? 0 : 1;
+            $params2 = array_merge([$userUuid], $sourceIps, [$flag, $userUuid], $sourceIps, [$since, AltDetectionReset::EPOCH, $flag]);
             $stmt2 = $pdo->prepare($sql2);
             $stmt2->execute($params2);
             $ipMatches = array_merge($ipMatches, $stmt2->fetchAll(\PDO::FETCH_ASSOC));
@@ -784,5 +909,27 @@ class User
             'source_devices' => $sourceDevices,
             'potential_alts' => $alts,
         ];
+    }
+
+    /**
+     * Resolve a per-device session token (see UserSession) to its user.
+     * The session only counts while the user's account token is the one it was issued for.
+     */
+    private static function getUserBySessionToken(string $token): ?array
+    {
+        $session = UserSession::findActive($token);
+        if ($session === null) {
+            return null;
+        }
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare('SELECT * FROM ' . self::$table . ' WHERE id = :id LIMIT 1');
+        $stmt->execute(['id' => (int) $session['user_id']]);
+        $user = $stmt->fetch(\PDO::FETCH_ASSOC) ?: null;
+        if ($user === null || !hash_equals((string) $session['account_token_hash'], UserSession::hash((string) ($user['remember_token'] ?? '')))) {
+            return null;
+        }
+        UserSession::touch($session, \App\CloudFlare\CloudFlareRealIP::getRealIP());
+
+        return AvatarHelper::enrichUser($user);
     }
 }

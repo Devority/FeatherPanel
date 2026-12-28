@@ -1,44 +1,69 @@
 # FeatherPanel All-in-One OCI Dockerfile
-# Combines: MariaDB, Redis, PHP Backend, Next.js Frontend, Rust Async Runner
+# Combines MariaDB, Redis, PHP, Next.js, the async runner, and MCP.
 # Usage (from repo root):
 #   docker build -f deploy/oci/Dockerfile -t featherpanel-oci .
 #   docker run -p 80:80 -v featherpanel_data:/home/container/data featherpanel-oci
 
-FROM node:22-bookworm AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:22-bookworm AS frontend-builder
 
-# Build the Next.js frontend
 WORKDIR /app
 RUN npm install -g pnpm
 COPY frontendv2/package.json frontendv2/pnpm-lock.yaml frontendv2/pnpm-workspace.yaml ./
 COPY frontendv2/patches ./patches
-RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
-    pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile
 COPY frontendv2/ .
-RUN pnpm build
+ARG TARGETARCH
+ARG BUILDARCH
+RUN if [ "$TARGETARCH" = 386 ]; then export FEATHERPANEL_UNOPTIMIZED_IMAGES=1; fi; \
+    pnpm build
 
-# ============================================================================
-FROM rust:1.93-slim AS runner-builder
+# Next builds on the host. Replace native runtime dependencies in cross-builds.
+RUN set -eu; \
+    if [ "$TARGETARCH" = "$BUILDARCH" ]; then exit 0; fi; \
+    case "$TARGETARCH" in amd64) cpu=x64 ;; arm64) cpu=arm64 ;; arm) cpu=arm ;; 386) cpu=ia32 ;; esac; \
+    mkdir /runtime-deps; \
+    cp -r package.json pnpm-lock.yaml pnpm-workspace.yaml patches /runtime-deps; \
+    pnpm --dir /runtime-deps install --prod --frozen-lockfile --ignore-scripts --os linux --cpu "$cpu" --libc glibc; \
+    mkdir -p /runtime-deps/node_modules/@swc; \
+    cp -R .next/standalone/node_modules/@swc/helpers /runtime-deps/node_modules/@swc/; \
+    rm -rf .next/standalone/node_modules; \
+    mv /runtime-deps/node_modules .next/standalone/
 
-# Build the Rust async runner
+FROM --platform=$BUILDPLATFORM node:22-bookworm AS mcp-builder
+WORKDIR /mcp
+RUN npm install -g pnpm@12.29.0
+COPY mcp/package.json mcp/pnpm-lock.yaml mcp/pnpm-workspace.yaml mcp/.npmrc ./
+RUN pnpm install --frozen-lockfile
+COPY mcp/tsconfig.json ./
+COPY mcp/src ./src
+RUN pnpm run build && pnpm prune --prod
+
+# Keep the Rust build and PHP runtime on matching Debian suites.
+FROM --platform=$BUILDPLATFORM rust:slim-bookworm AS rust-amd64
+FROM rust-amd64 AS rust-arm64
+FROM --platform=$BUILDPLATFORM rust:slim-trixie AS rust-386
+FROM rust-386 AS rust-arm
+FROM rust-${TARGETARCH} AS runner-builder
+
 WORKDIR /build
-RUN apt-get update && apt-get install -y pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+ARG TARGETVARIANT
+COPY runner/setup-target.sh /usr/local/bin/setup-rust-target
+RUN sh /usr/local/bin/setup-rust-target
 COPY runner/Cargo.toml runner/Cargo.lock ./
-RUN mkdir -p src && printf "fn main() {}\n" > src/main.rs
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/target \
-    cargo build --release
+RUN mkdir -p src && printf "fn main() {}\n" > src/main.rs \
+    && cargo build --release --locked \
+    && cargo clean --release -p async-runner \
+    && rm src/main.rs
 COPY runner/src ./src
-RUN find src -type f -exec touch {} +
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/target \
-    cargo build --release --locked --bin async-runner && \
-    cp /build/target/release/async-runner /build/async-runner
+RUN cargo build --release --locked --bin async-runner \
+    && cp target/*/release/async-runner /build/async-runner
 
-# ============================================================================
-FROM dunglas/frankenphp:php8.5 AS final
+FROM dunglas/frankenphp:php8.5-bookworm AS php-amd64
+FROM php-amd64 AS php-arm64
+FROM dunglas/frankenphp:php8.5-trixie AS php-386
+FROM php-386 AS php-arm
+FROM php-${TARGETARCH} AS final
 
 # Prevent interactive prompts
 ENV DEBIAN_FRONTEND=noninteractive
@@ -58,17 +83,21 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     # Node.js dependencies
     curl ca-certificates gnupg \
     # Backend dependencies
-    git zip unzip cron libssl3 libcap2-bin \
+    git zip unzip cron openssl libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
 
 # Bind :80 as non-root (FeatherWings / Pterodactyl-style UID containers)
 RUN F="$(command -v frankenphp 2>/dev/null || true)"; \
     if [ -n "$F" ] && command -v setcap >/dev/null 2>&1; then setcap 'cap_net_bind_service=+ep' "$F" || true; fi
 
-# Install Node.js 22.x (LTS) for Next.js frontend
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+# NodeSource does not publish 32-bit x86. Trixie ships Node 20.19 on both 32-bit targets.
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      arm|386) apt-get update ;; \
+      *) curl -fsSLo /tmp/nodesource.sh https://deb.nodesource.com/setup_22.x \
+           && bash /tmp/nodesource.sh && rm /tmp/nodesource.sh ;; \
+    esac \
     && apt-get install -y nodejs \
-    && npm install -g pnpm \
     && rm -rf /var/lib/apt/lists/*
 
 # Install PHP extensions
@@ -80,10 +109,10 @@ COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
 
 # ============================================================================
 # Setup MariaDB - use /home/container/data for all runtime files
-RUN mkdir -p /var/lib/mysql /home/container/data/mysql /home/container/data/mysql/run \
+RUN mkdir -p /var/lib/mysql /run/mysqld /home/container/data/mysql/run \
     && chown -R mysql:mysql /var/lib/mysql /home/container/data/mysql \
     && chmod -R 777 /home/container/data/mysql \
-    && ln -sf /home/container/data/mysql/run /var/run/mysqld
+    && ln -sfn /home/container/data/mysql/run/mysqld.sock /run/mysqld/mysqld.sock
 
 # Create MySQL init directory (init scripts are generated at runtime if needed)
 RUN mkdir -p /docker-entrypoint-initdb.d/
@@ -119,7 +148,8 @@ RUN mkdir -p /var/www/html/bootstrap/cache \
     && chmod -R 0777 /var/www/html/public/attachments /var/www/html/public/translations
 
 # Custom PHP configuration
-RUN echo 'memory_limit = -1\n\
+RUN echo 'session.upload_progress.enabled = Off\n\
+memory_limit = -1\n\
 upload_max_filesize = 100M\n\
 post_max_size = 100M\n\
 max_execution_time = 300\n\
@@ -131,53 +161,27 @@ log_errors = On\n\
 error_log = /var/log/php_errors.log\n\
 allow_url_fopen = On\n\
 date.timezone = UTC\n\
+realpath_cache_size = 4096K\n\
+realpath_cache_ttl = 600\n\
 opcache.enable = 1\n\
-opcache.memory_consumption = 128\n\
-opcache.interned_strings_buffer = 8\n\
-opcache.max_accelerated_files = 4000\n\
+opcache.enable_cli = 0\n\
+opcache.memory_consumption = 256\n\
+opcache.interned_strings_buffer = 32\n\
+opcache.max_accelerated_files = 20000\n\
+opcache.validate_timestamps = 1\n\
 opcache.revalidate_freq = 2\n\
-opcache.fast_shutdown = 1' > /usr/local/etc/php/conf.d/custom.ini
+zend.assertions = -1' > /usr/local/etc/php/conf.d/custom.ini
 
 # Create backend directories
 RUN mkdir -p /var/www/html/storage/{logs,cache,uploads,temp,config,backups,addons,data} \
     /var/www/html/public/{attachments,translations,addons,components} \
     /var/log/cron /var/www/html/storage/cron
 
-# Backend Caddyfile (internal only - backend listens on :8080)
-COPY <<'EOF' /etc/caddy/backend.Caddyfile
-:8080 {
-    root * /var/www/html/public
-    encode zstd br gzip
-    header Server FeatherPanel
-
-    log {
-        output file /var/www/html/storage/logs/featherpanel-web.fplog {
-            roll_size 50mb
-            roll_keep 3
-        }
-        format console
-        level INFO
-    }
-
-    request_body {
-        max_size 250MB
-    }
-
-    @block_php path_regexp ^/(attachments|uploads|storage)/.*\.php$
-    handle @block_php {
-        respond 403
-    }
-
-    @dot_ht path_regexp /\.ht
-    handle @dot_ht {
-        respond 403
-    }
-
-    php_server {
-        try_files {path} index.php
-    }
-}
-EOF
+# Backend Caddyfile (internal only - backend listens on :8080). The same file as
+# backend/Caddyfile; SERVER_NAME / CADDY_ADMIN_ADDRESS are set on the supervisor
+# program so it does not clash with caddy-main on :80 / admin :2019.
+COPY backend/Caddyfile /etc/caddy/backend.Caddyfile
+COPY backend/caddy/ /etc/caddy/caddy/
 
 # Backend init script
 COPY <<'EOF' /usr/local/bin/backend-init.sh
@@ -296,7 +300,7 @@ setup_env_file
 ensure_data_dirs
 
 echo "Waiting for MariaDB to be ready..."
-for i in {1..30}; do
+for i in {1..90}; do
     if mysqladmin ping -h127.0.0.1 -P3306 --silent 2>/dev/null; then
         echo "MariaDB is ready!"
         break
@@ -363,18 +367,16 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 echo "Addon symlinks resynced."
 
+if [ "${ENABLE_ASYNC_RUNNER:-true}" = "true" ]; then
+    echo "Starting async-runner..."
+    supervisorctl -c /etc/supervisor/conf.d/supervisord.conf start async-runner
+fi
+
 echo "Ensuring phpMyAdmin installation..."
 if php cli module ensure pma; then
     echo "phpMyAdmin ensure completed."
 else
     echo "phpMyAdmin ensure skipped."
-fi
-
-# Start services that depend on initialization
-sleep 2
-if command -v supervisorctl >/dev/null 2>&1; then
-    echo "Starting async-runner..."
-    supervisorctl start async-runner 2>/dev/null || true
 fi
 
 echo "Backend initialization complete!"
@@ -436,6 +438,12 @@ COPY --from=runner-builder /build/async-runner /app/runner
 RUN mkdir -p /tmp/runner-logs /var/www/html/storage/logs
 
 # ============================================================================
+# MCP uses the panel backend and stores OAuth state on the data volume.
+COPY --from=mcp-builder --chown=www-data:www-data /mcp/package.json /mcp/package.json
+COPY --from=mcp-builder --chown=www-data:www-data /mcp/node_modules /mcp/node_modules
+COPY --from=mcp-builder --chown=www-data:www-data /mcp/dist /mcp/dist
+ENV MCP_OAUTH_STORE_PATH=/home/container/data/mcp/oauth-store.json
+
 # Main Caddyfile (external - reverse proxies to all services)
 COPY <<'EOF' /etc/caddy/Caddyfile
 {
@@ -445,7 +453,9 @@ COPY <<'EOF' /etc/caddy/Caddyfile
 }
 
 :80 {
-    encode zstd gzip
+    # SSE streams (chatbot, Mercure live updates) must not be buffered by the compressor
+    @compressible not path /api/user/chatbot/chat/stream /api/user/vds-chatbot/chat/stream /api/mercure /mcp /mcp/*
+    encode @compressible zstd gzip
 
     request_body {
         max_size 250MB
@@ -453,16 +463,31 @@ COPY <<'EOF' /etc/caddy/Caddyfile
 
     header X-Frame-Options "SAMEORIGIN"
     header X-Content-Type-Options "nosniff"
-    header X-XSS-Protection "1; mode=block"
     header Referrer-Policy "strict-origin-when-cross-origin"
+    header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
 
     @api path /api*
     handle @api {
         reverse_proxy 127.0.0.1:8080
     }
 
+    # phpMyAdmin signon bridge + phpMyAdmin itself. Restrict who can reach it with
+    # PMA_ALLOWED_IPS (space-separated IPs/CIDRs, default open for backwards compat).
+    # Set PMA_ALLOWED_IPS="127.0.0.1 ::1" to expose it only to localhost (i.e. disable
+    # it publicly). NOTE: remote_ip is the direct peer - behind another proxy/CDN you
+    # must configure trusted_proxies for this to see real client IPs.
     @pma path /pma*
     handle @pma {
+        @pma_blocked not remote_ip {$PMA_ALLOWED_IPS:0.0.0.0/0 ::/0}
+        respond @pma_blocked "Forbidden" 403
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    # Panel-managed Roundcube webmail SSO bridge (public/webmail). Without an
+    # installed module the backend falls back to a clean JSON 404 instead of an
+    # empty 500 from the frontend SPA.
+    @webmail path /webmail /webmail/*
+    handle @webmail {
         reverse_proxy 127.0.0.1:8080
     }
 
@@ -479,6 +504,14 @@ COPY <<'EOF' /etc/caddy/Caddyfile
     @components path /components*
     handle @components {
         reverse_proxy 127.0.0.1:8080
+    }
+
+    @mcp path /mcp /mcp/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/* /.well-known/oauth-authorization-server /authorize /token /register /revoke /oauth/*
+    handle @mcp {
+        reverse_proxy 127.0.0.1:3001 {
+            header_up Host 127.0.0.1:3001
+            flush_interval -1
+        }
     }
 
     handle {
@@ -500,6 +533,16 @@ ENV REDIS_PASSWORD=featherpanel_redis
 ENV MARIADB_ROOT_PASSWORD=featherpanel_root
 ENV PANEL_DOCKER_DEPLOYMENT=true
 ENV TRUST_PROXY_HEADERS=true
+# FrankenPHP tuning (see backend/Caddyfile). Worker mode is the default; FRANKENPHP_WORKER=false for classic.
+ENV PHP_MEMORY_LIMIT=512M \
+    FRANKENPHP_MAX_THREADS=auto \
+    FRANKENPHP_MAX_WAIT_TIME=30s \
+    FRANKENPHP_WORKER=true \
+    FEATHERPANEL_WORKER_MAX_REQUESTS=1000
+
+# phpMyAdmin gate (see Caddyfile above): space-separated IPs/CIDRs allowed to reach
+# /pma/*. "0.0.0.0/0 ::/0" = public (backwards compatible); "127.0.0.1" = localhost only.
+ENV PMA_ALLOWED_IPS="0.0.0.0/0 ::/0"
 
 # MariaDB init
 COPY <<'EOF' /docker-entrypoint-initdb.d/init.sql
@@ -526,15 +569,11 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 export OCI_RUN_AS_ROOT=$RUN_AS_ROOT
 
-MYSQL_BOOT_SOCK="/var/run/mysqld/mysqld.sock"
-if [ "$RUN_AS_ROOT" -eq 0 ]; then
-    # Ensure /home/container/data/mysql exists and is writable by any user (for non-root execution)
-    if [ -d "/home/container/data/mysql" ]; then
-        chmod 777 /home/container/data/mysql 2>/dev/null || true
-    fi
-    mkdir -p /home/container/data/mysql/run 2>/dev/null || { echo "ERROR: Cannot create /home/container/data/mysql/run - check volume permissions"; exit 1; }
-    chmod 777 /home/container/data/mysql/run 2>/dev/null || true
-    MYSQL_BOOT_SOCK="/home/container/data/mysql/run/mysqld.sock"
+MYSQL_RUN_DIR=/home/container/data/mysql/run
+MYSQL_BOOT_SOCK="$MYSQL_RUN_DIR/mysqld.sock"
+mkdir -p "$MYSQL_RUN_DIR"
+if [ "$RUN_AS_ROOT" -eq 1 ]; then
+    chown mysql:mysql "$MYSQL_RUN_DIR"
 fi
 
 # Generate encryption key for database
@@ -609,34 +648,43 @@ create_first_admin() {
 }
 
 # Initialize MariaDB data directory if empty
-if [ ! -d "/home/container/data/mysql/mysql" ]; then
-    echo "Initializing MariaDB data directory..."
-    if [ "$RUN_AS_ROOT" -eq 1 ]; then
-        mysql_install_db --user=mysql --datadir=/home/container/data/mysql --rpm
-        chown -R mysql:mysql /home/container/data/mysql
-    else
-        mysql_install_db --datadir=/home/container/data/mysql --rpm 2>/dev/null || mariadb-install-db --datadir=/home/container/data/mysql --skip-test-db
-    fi
-fi
-
-# Start MariaDB temporarily for init
+mysql_user=()
 if [ "$RUN_AS_ROOT" -eq 1 ]; then
-    mysqld_safe --datadir=/home/container/data/mysql --skip-networking &
-else
-    mariadbd --datadir=/home/container/data/mysql --skip-networking --socket="$MYSQL_BOOT_SOCK" &
+    mysql_user=(--user=mysql)
 fi
-MYSQL_PID=$!
+if [ ! -d /home/container/data/mysql/mysql ]; then
+    echo "Initializing MariaDB data directory..."
+    mariadb-install-db "${mysql_user[@]}" --datadir=/home/container/data/mysql --skip-test-db
+fi
 
-# Wait for MariaDB socket
-for i in {1..30}; do
-    if mysqladmin ping --socket="$MYSQL_BOOT_SOCK" --silent 2>/dev/null; then
+# Use an explicit socket and PID path on both Debian suites, even with a fresh data volume.
+mariadbd "${mysql_user[@]}" --datadir=/home/container/data/mysql --skip-networking \
+    --socket="$MYSQL_BOOT_SOCK" --pid-file="$MYSQL_RUN_DIR/bootstrap.pid" &
+mysql_pid=$!
+trap 'kill "$mysql_pid" 2>/dev/null || true; wait "$mysql_pid" 2>/dev/null || true' EXIT
+
+# 32-bit emulation can take more than a minute before the socket is ready.
+for _ in {1..180}; do
+    if mariadb-admin --socket="$MYSQL_BOOT_SOCK" --silent ping >/dev/null 2>&1; then
         break
+    fi
+    if ! kill -0 "$mysql_pid" 2>/dev/null; then
+        echo "MariaDB exited before creating $MYSQL_BOOT_SOCK" >&2
+        exit 1
     fi
     sleep 1
 done
+if ! mariadb-admin --socket="$MYSQL_BOOT_SOCK" --silent ping >/dev/null 2>&1; then
+    echo "MariaDB did not become ready at $MYSQL_BOOT_SOCK" >&2
+    exit 1
+fi
 
-# Run init SQL
-mysql --socket="$MYSQL_BOOT_SOCK" -u root <<MYSQL
+# Fresh databases allow socket login; existing databases may use the configured root password.
+mysql_auth=()
+if ! mariadb --socket="$MYSQL_BOOT_SOCK" -u root -e 'SELECT 1' >/dev/null 2>&1; then
+    mysql_auth=(--password="$MARIADB_ROOT_PASSWORD")
+fi
+mariadb --socket="$MYSQL_BOOT_SOCK" -u root "${mysql_auth[@]}" <<MYSQL
 ALTER USER 'root'@'localhost' IDENTIFIED BY '${MARIADB_ROOT_PASSWORD}';
 CREATE DATABASE IF NOT EXISTS ${DATABASE_DATABASE} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS '${DATABASE_USER}'@'127.0.0.1' IDENTIFIED BY '${DATABASE_PASSWORD}';
@@ -646,10 +694,9 @@ GRANT ALL PRIVILEGES ON ${DATABASE_DATABASE}.* TO '${DATABASE_USER}'@'localhost'
 FLUSH PRIVILEGES;
 MYSQL
 
-# Stop temp MariaDB
-mysqladmin --socket="$MYSQL_BOOT_SOCK" -u root -p"${MARIADB_ROOT_PASSWORD}" shutdown 2>/dev/null || true
-kill $MYSQL_PID 2>/dev/null || true
-sleep 2
+mariadb-admin --socket="$MYSQL_BOOT_SOCK" -u root --password="$MARIADB_ROOT_PASSWORD" shutdown
+wait "$mysql_pid"
+trap - EXIT
 
 echo "MariaDB initialized!"
 
@@ -679,8 +726,8 @@ if [ -d /var/www/html/public/pma ] && [ ! -L /var/www/html/public/pma ]; then
 fi
 ln -sfn /home/container/data/pma /var/www/html/public/pma 2>/dev/null || true
 
-# Create symlink for async-runner config (expects /app/config/.env)
-ln -sf /home/container/data/config /app/config 2>/dev/null || true
+# Let the runner read /app/config/.env directly so dotenv preserves the encryption key.
+ln -sfn /home/container/data/config /app/config 2>/dev/null || true
 
 # Setup environment file
 setup_env_file
@@ -696,10 +743,9 @@ echo "  All services running in single container"
 echo "  http://localhost"
 echo "========================================"
 
-# Export DATABASE_ENCRYPTION_KEY from .env file for async-runner
-if [ -f /home/container/data/config/.env ]; then
-    export DATABASE_ENCRYPTION_KEY=$(grep '^DATABASE_ENCRYPTION_KEY=' /home/container/data/config/.env | cut -d'=' -f2)
-    echo "Exported DATABASE_ENCRYPTION_KEY for services"
+# Export PHP worker and Mercure settings before Supervisor starts its services.
+if [ "${ENABLE_BACKEND:-true}" = "true" ]; then
+    . /etc/caddy/caddy/frankenphp-env.sh
 fi
 
 # Generate supervisord config based on enabled services
@@ -707,6 +753,15 @@ fi
 
 # Create initialization flag for post-startup tasks
 touch /tmp/first-start
+
+if [ "${ENABLE_MCP:-true}" = "true" ]; then
+    mcp_data_dir="$(dirname "$MCP_OAUTH_STORE_PATH")"
+    mkdir -p "$mcp_data_dir"
+    chmod 0700 "$mcp_data_dir"
+    if [ "$OCI_RUN_AS_ROOT" = "1" ]; then
+        chown www-data:www-data "$mcp_data_dir"
+    fi
+fi
 
 # Start all services via supervisor
 exec /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf
@@ -738,12 +793,25 @@ SUPERVISOR_CONF="/etc/supervisor/conf.d/supervisord.conf"
     fi
 } > "$SUPERVISOR_CONF"
 
+cat >> "$SUPERVISOR_CONF" <<'SUPERVISOR'
+
+[unix_http_server]
+file=/tmp/featherpanel-supervisor.sock
+chmod=0600
+
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory=supervisor.rpcinterface:make_main_rpcinterface
+
+[supervisorctl]
+serverurl=unix:///tmp/featherpanel-supervisor.sock
+SUPERVISOR
+
 # Add services based on env vars
 if [ "${ENABLE_MARIADB:-true}" = "true" ]; then
 # Always use /home/container/data for PID file to ensure writability in all environments
-MYSQLD_CMD="/usr/sbin/mysqld --user=mysql --datadir=/home/container/data/mysql --pid-file=/home/container/data/mysql/mysqld.pid"
+MYSQLD_CMD="/usr/sbin/mariadbd --user=mysql --datadir=/home/container/data/mysql --socket=/home/container/data/mysql/run/mysqld.sock --pid-file=/home/container/data/mysql/run/mysqld.pid"
 if [ "${OCI_RUN_AS_ROOT:-1}" != "1" ]; then
-    MYSQLD_CMD="/usr/sbin/mysqld --datadir=/home/container/data/mysql --pid-file=/home/container/data/mysql/mysqld.pid"
+    MYSQLD_CMD="/usr/sbin/mariadbd --datadir=/home/container/data/mysql --socket=/home/container/data/mysql/run/mysqld.sock --pid-file=/home/container/data/mysql/run/mysqld.pid"
 fi
 cat >> "$SUPERVISOR_CONF" <<SV1
 
@@ -779,6 +847,7 @@ RS1
 fi
 
 if [ "${ENABLE_BACKEND:-true}" = "true" ]; then
+mkdir -p /var/www/html/storage/caches/runtime && chmod 0777 /var/www/html/storage/caches/runtime
 cat >> "$SUPERVISOR_CONF" <<'SVCFILE'
 
 [program:backend-init]
@@ -802,8 +871,14 @@ stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 autostart=true
 autorestart=true
+startsecs=5
+startretries=10
+stopwaitsecs=30
 priority=4
 SVCFILE
+cat >> "$SUPERVISOR_CONF" <<SVCENV
+environment=SERVER_NAME=":8080",CADDY_ADMIN_ADDRESS="localhost:2020",FEATHERPANEL_ROOT="/var/www/html"
+SVCENV
 fi
 
 if [ "${ENABLE_FRONTEND:-true}" = "true" ]; then
@@ -821,6 +896,26 @@ autostart=true
 autorestart=true
 priority=5
 SVCFILE
+fi
+
+if [ "${ENABLE_MCP:-true}" = "true" ]; then
+cat >> "$SUPERVISOR_CONF" <<'SVCFILE'
+
+[program:mcp]
+command=node dist/index.js
+directory=/mcp
+environment=NODE_ENV="production",FEATHERPANEL_URL="http://127.0.0.1:8080",MCP_HOST="127.0.0.1",MCP_PORT="3001",MCP_TRUST_PROXY="1"
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+autostart=true
+autorestart=true
+priority=5
+SVCFILE
+    if [ "${OCI_RUN_AS_ROOT:-1}" = "1" ]; then
+        echo 'user=www-data' >> "$SUPERVISOR_CONF"
+    fi
 fi
 
 if [ "${ENABLE_ASYNC_RUNNER:-true}" = "true" ]; then
@@ -877,6 +972,9 @@ RUN chmod +x /usr/local/bin/generate-supervisord-conf.sh
 
 # Expose port 80
 EXPOSE 80
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=5 \
+    CMD [ "${ENABLE_BACKEND:-true}" != "true" ] || curl -fsS -o /dev/null http://127.0.0.1/api/system/health || exit 1
 
 # Data volume for persistence
 VOLUME ["/home/container/data"]

@@ -29,6 +29,7 @@ use App\Config\ConfigInterface;
 use App\Helpers\WebAuthnHelper;
 use App\Helpers\PermissionHelper;
 use Webauthn\PublicKeyCredential;
+use App\Helpers\PasswordResetTokenHelper;
 use App\Helpers\TwoFactorChallengeHelper;
 use Webauthn\PublicKeyCredentialDescriptor;
 use Webauthn\PublicKeyCredentialParameters;
@@ -304,6 +305,13 @@ class PasskeyController
             return ApiResponse::error('Maximum number of passkeys reached', 'PASSKEY_LIMIT', 400);
         }
 
+        // A passkey survives password resets and 2FA changes, so adding one is a
+        // security change of the account and needs a confirmed session.
+        $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ACCOUNT_SECURITY);
+        if ($reauth !== null) {
+            return $reauth;
+        }
+
         $serializer = WebAuthnHelper::getSerializer();
         $challenge = random_bytes(32);
         $userEntity = PublicKeyCredentialUserEntity::create(
@@ -372,6 +380,12 @@ class PasskeyController
         $user = $request->attributes->get('user');
         if (!is_array($user) || !isset($user['uuid'])) {
             return ApiResponse::error('Not authenticated', 'NOT_AUTHENTICATED', 401);
+        }
+        // Same gate as postRegistrationOptions: a pending challenge does not
+        // survive a session that is not confirmed right now.
+        $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ACCOUNT_SECURITY);
+        if ($reauth !== null) {
+            return $reauth;
         }
         $data = json_decode($request->getContent(), true);
         if (!is_array($data) || !isset($data['challenge_token'], $data['credential'])) {
@@ -571,7 +585,7 @@ class PasskeyController
             return ApiResponse::error('User is banned', 'USER_BANNED');
         }
         $requiresEmailVerification = $config->getSetting(ConfigInterface::REGISTRATION_REQUIRE_EMAIL_VERIFICATION, 'false') === 'true';
-        $isEmailVerified = !isset($userInfo['mail_verify']) || $userInfo['mail_verify'] === null || trim((string) $userInfo['mail_verify']) === '';
+        $isEmailVerified = PasswordResetTokenHelper::isEmailVerified($userInfo['mail_verify'] ?? null);
         if ($requiresEmailVerification && !$isEmailVerified) {
             return ApiResponse::error('Email verification is required before login. Please verify your email first.', 'EMAIL_NOT_VERIFIED', 403);
         }

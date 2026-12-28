@@ -38,6 +38,8 @@ class Task
      */
     public static function createTask(array $data): int | false
     {
+        $data = self::normalizeFlags($data);
+
         // Required fields for task creation
         $required = [
             'schedule_id',
@@ -122,9 +124,13 @@ class Task
         $data['updated_at'] = $data['updated_at'] ?? date('Y-m-d H:i:s');
 
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
         $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-        $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+        $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
         $stmt = $pdo->prepare($sql);
         if ($stmt->execute($data)) {
             return (int) $pdo->lastInsertId();
@@ -274,6 +280,12 @@ class Task
             $sql .= ' WHERE ' . implode(' AND ', $where);
         }
 
+        // Security: only known columns may reach the ORDER BY clause.
+        if (!in_array($sortBy, ['id', 'schedule_id', 'sequence_id', 'action', 'created_at'], true)) {
+            $sortBy = 'id';
+        }
+        $sortOrder = strtoupper($sortOrder) === 'DESC' ? 'DESC' : 'ASC';
+
         $sql .= " ORDER BY $sortBy $sortOrder";
         $offset = max(0, ($page - 1) * $limit);
         $sql .= ' LIMIT :limit OFFSET :offset';
@@ -293,6 +305,26 @@ class Task
     }
 
     /**
+     * The API documents `is_queued` and `continue_on_failure` as booleans, but the columns are tinyints and the
+     * validation in createTask() only accepts numbers. Convert real booleans (JSON true/false) to 1/0 so the
+     * documented request body works instead of failing with CREATION_FAILED.
+     *
+     * @param array $data Task fields
+     *
+     * @return array The same fields with boolean flags turned into 0/1
+     */
+    public static function normalizeFlags(array $data): array
+    {
+        foreach (['is_queued', 'continue_on_failure'] as $flag) {
+            if (isset($data[$flag]) && is_bool($data[$flag])) {
+                $data[$flag] = (int) $data[$flag];
+            }
+        }
+
+        return $data;
+    }
+
+    /**
      * Update a task by ID.
      */
     public static function updateTask(int $id, array $data): bool
@@ -301,6 +333,7 @@ class Task
             if ($id <= 0) {
                 return false;
             }
+            $data = self::normalizeFlags($data);
             if (empty($data)) {
                 App::getInstance(true)->getLogger()->error('No data to update');
 
@@ -312,6 +345,10 @@ class Task
             }
             $columns = self::getColumns();
             $columns = array_map(fn ($c) => $c['Field'], $columns);
+            // The creator column arrives with a migration; leave it out until it exists.
+            if (!in_array('created_by', $columns, true)) {
+                unset($data['created_by']);
+            }
             $missing = array_diff(array_keys($data), $columns);
             if (!empty($missing)) {
                 App::getInstance(true)->getLogger()->error('Missing fields: ' . implode(', ', $missing));
@@ -325,7 +362,7 @@ class Task
 
                 return false;
             }
-            $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+            $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
             $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
             $stmt = $pdo->prepare($sql);
             $data['id'] = $id;
@@ -529,11 +566,7 @@ class Task
      */
     public static function getColumns(): array
     {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('SHOW COLUMNS FROM ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        return Database::getTableColumnDefinitions(self::$table);
     }
 
     /**
@@ -555,7 +588,8 @@ class Task
             'container_shell', // docker exec `sh -c` inside the server container (admin gated)
         ];
 
-        return in_array($action, $validActions);
+        // Schedules 2.0 programmable steps (JSON payloads), see ScheduleSteps.
+        return in_array($action, $validActions, true) || \App\Services\Server\Schedules\ScheduleSteps::isProgrammable($action);
     }
 
     /**

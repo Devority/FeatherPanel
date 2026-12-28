@@ -20,6 +20,7 @@ namespace App\Controllers\Admin;
 use App\App;
 use App\Chat\Node;
 use App\Chat\Server;
+use App\Chat\Database;
 use App\Chat\Allocation;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
@@ -155,9 +156,10 @@ class ServerAllocationsController
             $data = json_decode($request->getContent(), true);
             $allocationId = $data['allocation_id'] ?? null;
 
-            if (!$allocationId) {
+            if (!$allocationId || !is_numeric($allocationId)) {
                 return ApiResponse::error('Allocation ID is required', 'MISSING_ALLOCATION_ID', 400);
             }
+            $allocationId = (int) $allocationId;
 
             // Get server details
             $server = Server::getServerById($serverId);
@@ -329,7 +331,7 @@ class ServerAllocationsController
     #[OA\Post(
         path: '/api/admin/servers/{serverId}/allocations/{allocationId}/primary',
         summary: 'Set primary allocation (Admin)',
-        description: 'Set a specific allocation as the primary allocation for the server.',
+        description: 'Set the primary allocation. If the selected allocation is free and the server is at its allocation limit, it replaces the previous primary.',
         tags: ['Admin - Server Allocations'],
         parameters: [
             new OA\Parameter(
@@ -366,60 +368,55 @@ class ServerAllocationsController
     public function setPrimaryAllocation(Request $request, int $serverId, int $allocationId): Response
     {
         try {
-            // Get server details
-            $server = Server::getServerById($serverId);
-            if (!$server) {
-                return ApiResponse::error('Server not found', 'SERVER_NOT_FOUND', 404);
-            }
-
-            // Get allocation details
-            $allocation = Allocation::getById($allocationId);
-            if (!$allocation) {
-                return ApiResponse::error('Allocation not found', 'ALLOCATION_NOT_FOUND', 404);
-            }
-
-            $previousPrimaryAllocationId = (int) ($server['allocation_id'] ?? 0);
-
-            // Allocation can be used as primary if it is already on this server OR currently unassigned.
-            // If unassigned, attach it first (respecting allocation limit). Never steal from another server.
-            $allocationServerId = (int) ($allocation['server_id'] ?? 0);
-            if ($allocationServerId !== 0 && $allocationServerId !== $serverId) {
-                return ApiResponse::error('Allocation is already assigned to another server', 'ALLOCATION_IN_USE', 400);
-            }
-
-            if ($allocationServerId === 0) {
-                $currentAllocations = count(Allocation::getByServerId($serverId));
-                $allocationLimit = (int) ($server['allocation_limit'] ?? 100);
-
-                if ($currentAllocations >= $allocationLimit) {
-                    return ApiResponse::error('Allocation limit reached', 'ALLOCATION_LIMIT_REACHED', 400);
+            $pdo = Database::getPdoConnection();
+            $pdo->beginTransaction();
+            try {
+                $server = Server::getServerById($serverId, $pdo, forUpdate: true);
+                if (!$server) {
+                    return ApiResponse::error('Server not found', 'SERVER_NOT_FOUND', 404);
                 }
 
-                $assigned = Allocation::assignToServer($allocationId, $serverId);
-                if (!$assigned) {
-                    return ApiResponse::error('Failed to assign allocation before setting primary', 'ASSIGNMENT_FAILED', 500);
+                $allocation = Allocation::getById($allocationId, forUpdate: true);
+                if (!$allocation) {
+                    return ApiResponse::error('Allocation not found', 'ALLOCATION_NOT_FOUND', 404);
                 }
-            }
+                if ((int) $allocation['node_id'] !== (int) $server['node_id']) {
+                    return ApiResponse::error('Allocation must be on the same node as the server', 'ALLOCATION_NODE_MISMATCH', 400);
+                }
 
-            // Update the server's primary allocation
-            $success = Server::updateServerById($serverId, ['allocation_id' => $allocationId]);
-            if (!$success) {
-                return ApiResponse::error('Failed to set primary allocation', 'PRIMARY_ALLOCATION_UPDATE_FAILED', 500);
-            }
+                $allocationServerId = (int) ($allocation['server_id'] ?? 0);
+                if ($allocationServerId !== 0 && $allocationServerId !== $serverId) {
+                    return ApiResponse::error('Allocation is already assigned to another server', 'ALLOCATION_IN_USE', 400);
+                }
 
-            // "Replace" semantics for default allocation:
-            // once new primary is selected, detach previous primary if it was different.
-            if ($previousPrimaryAllocationId > 0 && $previousPrimaryAllocationId !== $allocationId) {
-                $previousPrimary = Allocation::getById($previousPrimaryAllocationId);
-                if ($previousPrimary && (int) ($previousPrimary['server_id'] ?? 0) === $serverId) {
-                    $unassigned = Allocation::unassignFromServer($previousPrimaryAllocationId);
-                    if (!$unassigned) {
-                        return ApiResponse::error(
-                            'Failed to unassign previous primary allocation',
-                            'PRIMARY_ALLOCATION_CLEANUP_FAILED',
-                            500
-                        );
+                $previousPrimaryToRelease = null;
+                if ($allocationServerId === 0) {
+                    $currentAllocations = count(Allocation::getByServerId($serverId));
+                    $allocationLimit = (int) ($server['allocation_limit'] ?? 100);
+                    if ($currentAllocations >= $allocationLimit) {
+                        $previousPrimary = Allocation::getById((int) $server['allocation_id'], forUpdate: true);
+                        if ((int) ($previousPrimary['server_id'] ?? 0) !== $serverId) {
+                            return ApiResponse::error('Allocation limit reached', 'ALLOCATION_LIMIT_REACHED', 400);
+                        }
+                        $previousPrimaryToRelease = (int) $previousPrimary['id'];
                     }
+
+                    if (!Allocation::assignToServer($allocationId, $serverId, $pdo)) {
+                        return ApiResponse::error('Failed to assign allocation before setting primary', 'ASSIGNMENT_FAILED', 500);
+                    }
+                }
+
+                if (!Server::updateServerById($serverId, ['allocation_id' => $allocationId], $pdo)) {
+                    return ApiResponse::error('Failed to set primary allocation', 'PRIMARY_ALLOCATION_UPDATE_FAILED', 500);
+                }
+                if ($previousPrimaryToRelease !== null && !Allocation::unassignFromServer($previousPrimaryToRelease, $pdo)) {
+                    return ApiResponse::error('Failed to release previous primary allocation', 'ALLOCATION_UPDATE_FAILED', 500);
+                }
+
+                $pdo->commit();
+            } finally {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
                 }
             }
 

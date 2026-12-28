@@ -24,6 +24,43 @@ use App\CloudFlare\CloudFlareTurnstile;
 
 class CaptchaHelper
 {
+    public const HCAPTCHA_SITEVERIFY_URL = 'https://hcaptcha.com/siteverify';
+    public const RECAPTCHA_SITEVERIFY_URL = 'https://www.google.com/recaptcha/api/siteverify';
+    public const FRIENDLY_CAPTCHA_SITEVERIFY_URL = 'https://api.friendlycaptcha.com/api/v1/siteverify';
+
+    /**
+     * Siteverify endpoint for providers that post form params (not Turnstile).
+     */
+    public static function siteverifyUrl(string $provider): ?string
+    {
+        return match (strtolower(trim($provider))) {
+            'hcaptcha' => self::HCAPTCHA_SITEVERIFY_URL,
+            'recaptcha' => self::RECAPTCHA_SITEVERIFY_URL,
+            'friendlycaptcha' => self::FRIENDLY_CAPTCHA_SITEVERIFY_URL,
+            default => null,
+        };
+    }
+
+    /**
+     * Only v3 is special-cased; everything else is treated as v2 checkbox.
+     */
+    public static function normalizeRecaptchaVersion(string $version): string
+    {
+        $version = strtolower(trim($version));
+
+        return $version === 'v3' ? 'v3' : 'v2';
+    }
+
+    /**
+     * Clamp configured reCAPTCHA v3 minimum score to [0, 1]; invalid → 0.5.
+     */
+    public static function parseV3MinScore(mixed $raw): float
+    {
+        $parsed = filter_var($raw, FILTER_VALIDATE_FLOAT);
+
+        return $parsed !== false ? max(0.0, min(1.0, (float) $parsed)) : 0.5;
+    }
+
     /**
      * Validate a captcha response based on the configured provider.
      *
@@ -45,13 +82,12 @@ class CaptchaHelper
             case 'hcaptcha':
                 return self::validateHCaptcha($token, $ip, $config->getSetting(ConfigInterface::HCAPTCHA_SECRET_KEY, ''));
             case 'recaptcha':
-                $recaptchaVersion = strtolower(trim($config->getSetting(ConfigInterface::RECAPTCHA_VERSION, 'v2')));
-                if ($recaptchaVersion !== 'v3') {
-                    $recaptchaVersion = 'v2';
-                }
-                $minRaw = $config->getSetting(ConfigInterface::RECAPTCHA_V3_MIN_SCORE, '0.5');
-                $parsedMin = filter_var($minRaw, FILTER_VALIDATE_FLOAT);
-                $v3MinScore = $parsedMin !== false ? max(0.0, min(1.0, (float) $parsedMin)) : 0.5;
+                $recaptchaVersion = self::normalizeRecaptchaVersion(
+                    (string) $config->getSetting(ConfigInterface::RECAPTCHA_VERSION, 'v2')
+                );
+                $v3MinScore = self::parseV3MinScore(
+                    $config->getSetting(ConfigInterface::RECAPTCHA_V3_MIN_SCORE, '0.5')
+                );
                 $v3Action = trim($config->getSetting(ConfigInterface::RECAPTCHA_V3_ACTION, 'submit'));
 
                 return self::validateReCaptcha(
@@ -64,12 +100,6 @@ class CaptchaHelper
                 );
             case 'friendlycaptcha':
                 return self::validateFriendlyCaptcha($token, $config->getSetting(ConfigInterface::FRIENDLY_CAPTCHA_SECRET_KEY, ''), $config->getSetting(ConfigInterface::FRIENDLY_CAPTCHA_SITE_KEY, ''));
-            case 'reforge':
-                return self::validateReForgeCaptcha(
-                    $token,
-                    $config->getSetting(ConfigInterface::REFORGE_CAPTCHA_SECRET_KEY, ''),
-                    $config->getSetting(ConfigInterface::REFORGE_CAPTCHA_MIN_SCORE, '0.5'),
-                );
             case 'turnstile':
             default:
                 return CloudFlareTurnstile::validate($token, $ip, $config->getSetting(ConfigInterface::TURNSTILE_KEY_PRIV, ''));
@@ -87,7 +117,7 @@ class CaptchaHelper
 
         $client = new Client(['timeout' => 5.0]);
         try {
-            $response = $client->post('https://hcaptcha.com/siteverify', [
+            $response = $client->post(self::HCAPTCHA_SITEVERIFY_URL, [
                 'form_params' => [
                     'secret' => $secret,
                     'response' => $token,
@@ -119,7 +149,7 @@ class CaptchaHelper
 
         $client = new Client(['timeout' => 5.0]);
         try {
-            $response = $client->post('https://www.google.com/recaptcha/api/siteverify', [
+            $response = $client->post(self::RECAPTCHA_SITEVERIFY_URL, [
                 'form_params' => [
                     'secret' => $secret,
                     'response' => $token,
@@ -161,7 +191,7 @@ class CaptchaHelper
 
         $client = new Client(['timeout' => 5.0]);
         try {
-            $response = $client->post('https://api.friendlycaptcha.com/api/v1/siteverify', [
+            $response = $client->post(self::FRIENDLY_CAPTCHA_SITEVERIFY_URL, [
                 'form_params' => [
                     'secret' => $secret,
                     'solution' => $token,
@@ -171,47 +201,6 @@ class CaptchaHelper
             $data = json_decode($response->getBody()->getContents(), true);
 
             return $data['success'] ?? false;
-        } catch (\Exception $e) {
-            return false;
-        }
-    }
-
-    /**
-     * Validate reForge Captcha token via https://reforgecaptcha.cloud/api/verify.
-     */
-    private static function validateReForgeCaptcha(string $token, string $secret, string $minScoreRaw): bool
-    {
-        if (empty($secret) || trim($token) === '') {
-            return false;
-        }
-
-        $parsedMin = filter_var($minScoreRaw, FILTER_VALIDATE_FLOAT);
-        $minScore = $parsedMin !== false ? max(0.0, min(1.0, (float) $parsedMin)) : 0.5;
-
-        $client = new Client(['timeout' => 5.0]);
-        try {
-            $response = $client->post('https://reforgecaptcha.cloud/api/verify', [
-                'headers' => [
-                    'Content-Type' => 'application/json',
-                    'Accept' => 'application/json',
-                ],
-                'json' => [
-                    'secret' => $secret,
-                    'token' => $token,
-                ],
-            ]);
-            $data = json_decode($response->getBody()->getContents(), true);
-            if (!is_array($data) || !($data['success'] ?? false)) {
-                return false;
-            }
-            if (isset($data['score']) && is_numeric($data['score'])) {
-                $score = (float) $data['score'];
-                if ($score < $minScore) {
-                    return false;
-                }
-            }
-
-            return true;
         } catch (\Exception $e) {
             return false;
         }

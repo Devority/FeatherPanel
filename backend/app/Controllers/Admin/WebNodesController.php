@@ -25,15 +25,19 @@ use App\Chat\MailHost;
 use App\Helpers\DemoGuard;
 use App\Helpers\ApiResponse;
 use App\Helpers\AppUrlHelper;
+use App\Helpers\FeatureFlags;
 use OpenApi\Attributes as OA;
 use App\Helpers\WingsUrlHelper;
+use App\Chat\NodeMetricsSetting;
 use App\Helpers\FeatherQuilldProbe;
 use App\CloudFlare\CloudFlareRealIP;
 use App\Helpers\FeatherQuilldClient;
+use App\Services\NodeVisibilityService;
 use App\Helpers\FeatherQuilldCapabilities;
 use App\Helpers\FeatherQuilldConfigBuilder;
 use App\Plugins\Events\Events\WebNodeEvent;
 use Symfony\Component\HttpFoundation\Request;
+use App\Observability\NodeDaemonObservability;
 use Symfony\Component\HttpFoundation\Response;
 
 #[OA\Schema(
@@ -240,8 +244,9 @@ class WebNodesController
             }
         }
 
-        $webNodes = WebNode::searchWebNodes(page: $page, limit: $limit, search: (string) $search, locationId: $locationId);
-        $total = WebNode::getWebNodesCount(search: (string) $search, locationId: $locationId);
+        $allowedNodeIds = NodeVisibilityService::getEffectiveAllowedNodeIds($request->attributes->get('user'), 'web');
+        $webNodes = WebNode::searchWebNodes(page: $page, limit: $limit, search: (string) $search, locationId: $locationId, allowedNodeIds: $allowedNodeIds);
+        $total = WebNode::getWebNodesCount(search: (string) $search, locationId: $locationId, allowedNodeIds: $allowedNodeIds);
 
         $totalPages = (int) ceil($total / $limit);
         $from = ($page - 1) * $limit + 1;
@@ -312,7 +317,7 @@ class WebNodesController
     {
         $admin = $request->attributes->get('user');
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
 
@@ -434,7 +439,7 @@ class WebNodesController
         }
 
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
 
@@ -525,6 +530,9 @@ class WebNodesController
         if (!$success) {
             return ApiResponse::error('Failed to delete web node', 'WEB_NODE_DELETE_FAILED', 400);
         }
+        NodeVisibilityService::removeNodeFromPolicies('web', $id);
+        NodeMetricsSetting::deleteForNode(NodeMetricsSetting::KIND_WEB, $id);
+        NodeDaemonObservability::forget(NodeDaemonObservability::KIND_WEB, $id);
 
         Activity::createActivity([
             'user_uuid' => $admin['uuid'] ?? null,
@@ -781,6 +789,11 @@ class WebNodesController
 
     public function diagnostics(Request $request, int $id): Response
     {
+        $disabled = FeatureFlags::check(FeatureFlags::NODE_DIAGNOSTICS);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
         $webNode = WebNode::getWebNodeById($id);
         if (!$webNode) {
             return ApiResponse::error('Web node not found', 'WEB_NODE_NOT_FOUND', 404);
@@ -808,6 +821,11 @@ class WebNodesController
 
     public function systemLogs(Request $request, int $id): Response
     {
+        $disabled = FeatureFlags::check(FeatureFlags::NODE_SYSTEM_LOGS);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
         $webNode = WebNode::getWebNodeById($id);
         if (!$webNode) {
             return ApiResponse::error('Web node not found', 'WEB_NODE_NOT_FOUND', 404);
@@ -937,7 +955,10 @@ class WebNodesController
         }
 
         $mailHostId = null;
-        if (strtolower($packageId) === 'mailserver') {
+        // Both mail stacks sit behind the same daemon API (/api/mail/*), so a node's mail host is
+        // registered for either package. Which backend FeatherQuilld drives is a node setting
+        // (system.mail.backend), not a panel one.
+        if (in_array(strtolower($packageId), ['mailserver', 'mailcow'], true)) {
             $mailHostId = MailHost::ensureNodeMailHost($id, $webNode);
         }
         if (strtolower($packageId) === 'webmail') {

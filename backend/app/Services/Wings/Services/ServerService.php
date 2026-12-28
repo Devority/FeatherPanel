@@ -34,6 +34,9 @@ use App\Services\Wings\Exceptions\WingsAuthenticationException;
  */
 class ServerService
 {
+    /** Trash entries fetched per listing from Calagopus wings-rs. */
+    private const CALAGOPUS_TRASH_PAGE_SIZE = 1000;
+
     private WingsConnection $connection;
 
     /**
@@ -89,10 +92,13 @@ class ServerService
     /**
      * Delete a server.
      */
-    public function deleteServer(string $serverUuid): WingsResponse
+    public function deleteServer(string $serverUuid, bool $keepBackups = false): WingsResponse
     {
         try {
-            $response = $this->connection->delete("/api/servers/{$serverUuid}");
+            // keep_backups is understood by FeatherWings with the keep_backups_on_delete feature;
+            // other daemons ignore the query string.
+            $path = "/api/servers/{$serverUuid}" . ($keepBackups ? '?keep_backups=1' : '');
+            $response = $this->connection->delete($path);
 
             return new WingsResponse($response, 200);
         } catch (\Exception $e) {
@@ -165,7 +171,8 @@ class ServerService
     public function getServerLogs(string $serverUuid, int $lines = 100): WingsResponse
     {
         try {
-            $response = $this->connection->get("/api/servers/{$serverUuid}/logs?lines={$lines}");
+            // Wings reads the line count from "size" (capped at 100).
+            $response = $this->connection->get("/api/servers/{$serverUuid}/logs?size={$lines}");
 
             return new WingsResponse($response, 200);
         } catch (\Exception $e) {
@@ -198,7 +205,7 @@ class ServerService
     /**
      * Execute a shell command inside the server Docker container via docker exec.
      *
-     * @param int $timeoutSeconds Optional timeout (1–120); Wings defaults to 30 when omitted/0
+     * @param int $timeoutSeconds Optional timeout (1-120); Wings defaults to 30 when omitted/0
      */
     public function execInContainer(string $serverUuid, string $command, int $timeoutSeconds = 30): WingsResponse
     {
@@ -259,9 +266,7 @@ class ServerService
         }
     }
 
-    // ========================================
     // File Management Methods
-    // ========================================
 
     /**
      * List items in a directory.
@@ -299,6 +304,9 @@ class ServerService
 
                 throw $e;
             }
+        } catch (WingsRequestException $e) {
+            // Keep a daemon 404 (folder not found) so callers can tell it apart from other failures.
+            return new WingsResponse(['error' => $e->getMessage()], (int) $e->getCode() === 404 ? 404 : 500);
         } catch (\Exception $e) {
             return new WingsResponse(['error' => $e->getMessage()], 500);
         }
@@ -306,7 +314,7 @@ class ServerService
 
     /**
      * Search files with advanced filters.
-     * FeatherWings uses GET; Calagopus wings-rs uses POST — retry with POST on 404/405/501.
+     * FeatherWings uses GET; Calagopus wings-rs uses POST - retry with POST on 404/405/501.
      *
      * @param array<string,mixed> $filters
      */
@@ -346,7 +354,7 @@ class ServerService
     public function listArchiveDirectory(string $serverUuid, string $directory, string $file, string $innerPath = ''): WingsResponse
     {
         try {
-            // Calagopus mounts archives as a virtual filesystem — list the joined path.
+            // Calagopus mounts archives as a virtual filesystem - list the joined path.
             if ($this->connection->isWingsRs()) {
                 $base = rtrim($directory === '' ? '/' : $directory, '/');
                 if ($base === '') {
@@ -527,6 +535,25 @@ class ServerService
             if (!empty($options['trash']) && is_array($options['trash'])) {
                 $data['trash'] = $options['trash'];
             }
+
+            // Calagopus wings-rs moves files to its trash through POST /files/trash instead of a delete flag.
+            if ($this->connection->isWingsRs() && !empty($options['use_trash']) && empty($options['permanent'])) {
+                try {
+                    $response = $this->connection->post("/api/servers/{$serverUuid}/files/trash", [
+                        'root' => $root,
+                        'files' => $files,
+                    ]);
+
+                    return new WingsResponse($response, 200);
+                } catch (WingsRequestException $e) {
+                    // 417: trash is turned off for this server on the daemon, so delete for real.
+                    if ((int) $e->getCode() !== 417) {
+                        throw $e;
+                    }
+                }
+                $data = ['root' => $root, 'files' => $files];
+            }
+
             $response = $this->connection->post("/api/servers/{$serverUuid}/files/delete", $data);
 
             return new WingsResponse($response, 204);
@@ -541,6 +568,12 @@ class ServerService
     public function listTrash(string $serverUuid, int $maxSizeBytes = 0, int $retentionDays = 0): WingsResponse
     {
         try {
+            if ($this->connection->isWingsRs()) {
+                $response = $this->connection->get("/api/servers/{$serverUuid}/files/trash?per_page=" . self::CALAGOPUS_TRASH_PAGE_SIZE);
+
+                return new WingsResponse(self::normalizeCalagopusTrashList($response), 200);
+            }
+
             $query = http_build_query([
                 'max_size_bytes' => $maxSizeBytes,
                 'retention_days' => $retentionDays,
@@ -559,6 +592,15 @@ class ServerService
     public function restoreTrash(string $serverUuid, array $ids, bool $overwrite = false): WingsResponse
     {
         try {
+            if ($this->connection->isWingsRs()) {
+                $response = $this->connection->post("/api/servers/{$serverUuid}/files/trash/restore", [
+                    'entries' => array_map(static fn ($id): array => ['uuid' => (string) $id], array_values($ids)),
+                    'overwrite' => $overwrite,
+                ]);
+
+                return new WingsResponse($response, 200);
+            }
+
             $this->connection->post("/api/servers/{$serverUuid}/files/trash/restore", [
                 'ids' => $ids,
                 'overwrite' => $overwrite,
@@ -578,6 +620,14 @@ class ServerService
     public function deleteTrashEntries(string $serverUuid, array $ids): WingsResponse
     {
         try {
+            if ($this->connection->isWingsRs()) {
+                $response = $this->connection->post("/api/servers/{$serverUuid}/files/trash/purge", [
+                    'entries' => array_values(array_map('strval', $ids)),
+                ]);
+
+                return new WingsResponse($response, 200);
+            }
+
             $response = $this->connection->post("/api/servers/{$serverUuid}/files/trash/delete", [
                 'ids' => $ids,
             ]);
@@ -600,6 +650,129 @@ class ServerService
         } catch (\Exception $e) {
             return new WingsResponse(['error' => $e->getMessage()], 500);
         }
+    }
+
+    /**
+     * Read one trash entry with its restorations (Calagopus wings-rs).
+     */
+    public function getTrashEntry(string $serverUuid, string $entryId): WingsResponse
+    {
+        try {
+            $response = $this->connection->get("/api/servers/{$serverUuid}/files/trash/" . rawurlencode($entryId));
+            $entry = is_array($response['entry'] ?? null) ? $response['entry'] : [];
+
+            return new WingsResponse(['entry' => $entry === [] ? null : self::normalizeCalagopusTrashEntry($entry)], 200);
+        } catch (WingsRequestException $e) {
+            return new WingsResponse(['error' => $e->getMessage()], $e->getCode() > 0 ? $e->getCode() : 500);
+        } catch (\Exception $e) {
+            return new WingsResponse(['error' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Restore paths from inside a trashed folder (Calagopus wings-rs POST /files/trash/{entry}/restore).
+     *
+     * @param list<array{from: string, to?: string|null}> $files
+     */
+    public function restoreTrashEntryFiles(string $serverUuid, string $entryId, array $files, bool $overwrite = false): WingsResponse
+    {
+        try {
+            $payload = [];
+            foreach ($files as $file) {
+                $row = ['from' => (string) $file['from']];
+                if (($file['to'] ?? '') !== '') {
+                    $row['to'] = $file['to'];
+                }
+                $payload[] = $row;
+            }
+            $response = $this->connection->post(
+                "/api/servers/{$serverUuid}/files/trash/" . rawurlencode($entryId) . '/restore',
+                ['files' => $payload, 'overwrite' => $overwrite]
+            );
+
+            return new WingsResponse($response, 200);
+        } catch (WingsRequestException $e) {
+            return new WingsResponse(['error' => $e->getMessage()], $e->getCode() > 0 ? $e->getCode() : 500);
+        } catch (\Exception $e) {
+            return new WingsResponse(['error' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Move earlier partial restorations back into a trash entry (Calagopus wings-rs POST /files/trash/{entry}/return).
+     *
+     * @param list<string> $restorations
+     */
+    public function returnTrashRestorations(string $serverUuid, string $entryId, array $restorations): WingsResponse
+    {
+        try {
+            $response = $this->connection->post(
+                "/api/servers/{$serverUuid}/files/trash/" . rawurlencode($entryId) . '/return',
+                ['restorations' => array_values(array_map('strval', $restorations))]
+            );
+
+            return new WingsResponse($response, 200);
+        } catch (WingsRequestException $e) {
+            return new WingsResponse(['error' => $e->getMessage()], $e->getCode() > 0 ? $e->getCode() : 500);
+        } catch (\Exception $e) {
+            return new WingsResponse(['error' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Map a Calagopus trash listing onto the FeatherWings shape the panel UI reads.
+     *
+     * @param array<string, mixed> $response
+     *
+     * @return array{entries: list<array<string, mixed>>, total_size: int, total: int}
+     */
+    public static function normalizeCalagopusTrashList(array $response): array
+    {
+        $entries = [];
+        $totalSize = 0;
+        foreach (is_array($response['entries'] ?? null) ? $response['entries'] : [] as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $mapped = self::normalizeCalagopusTrashEntry($entry);
+            $totalSize += (int) $mapped['size'];
+            $entries[] = $mapped;
+        }
+
+        return [
+            'entries' => $entries,
+            'total_size' => $totalSize,
+            'total' => (int) ($response['total'] ?? count($entries)),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $entry
+     *
+     * @return array<string, mixed>
+     */
+    public static function normalizeCalagopusTrashEntry(array $entry): array
+    {
+        $path = '/' . ltrim(str_replace('\\', '/', (string) ($entry['path'] ?? '')), '/');
+        $name = (string) ($entry['name'] ?? '');
+        if ($name === '') {
+            $name = basename($path);
+        }
+        $root = rtrim(str_replace('\\', '/', dirname($path)), '/');
+
+        $mapped = [
+            'id' => (string) ($entry['uuid'] ?? $entry['id'] ?? ''),
+            'original_root' => $root === '' ? '/' : $root,
+            'original_name' => $name,
+            'deleted_at' => (string) ($entry['deleted'] ?? $entry['deleted_at'] ?? ''),
+            'size' => (int) ($entry['size'] ?? 0),
+            'is_directory' => (bool) ($entry['directory'] ?? $entry['is_directory'] ?? false),
+        ];
+        if (isset($entry['restorations']) && is_array($entry['restorations'])) {
+            $mapped['restorations'] = array_values(array_filter($entry['restorations'], 'is_array'));
+        }
+
+        return $mapped;
     }
 
     /**
@@ -645,6 +818,7 @@ class ServerService
         string $extension = 'tar.gz',
         ?int $timeout = null,
         ?bool $foreground = null,
+        array $ignoredFiles = [],
     ): WingsResponse {
         try {
             // Ensure $files is an array
@@ -690,6 +864,9 @@ class ServerService
             if ($foreground !== null) {
                 $data['foreground'] = $foreground;
             }
+            if ($ignoredFiles !== []) {
+                $data['ignored_files'] = array_values($ignoredFiles);
+            }
 
             // Use 15 minute timeout for archive operations (like pelican) if not specified
             $requestTimeout = $timeout ?? (60 * 15);
@@ -715,6 +892,7 @@ class ServerService
         string $root,
         ?int $timeout = null,
         ?bool $foreground = null,
+        array $ignoredFiles = [],
     ): WingsResponse {
         try {
             $data = [
@@ -723,6 +901,9 @@ class ServerService
             ];
             if ($foreground !== null) {
                 $data['foreground'] = $foreground;
+            }
+            if ($ignoredFiles !== []) {
+                $data['ignored_files'] = array_values($ignoredFiles);
             }
 
             // Use 15 minute timeout for archive operations (like pelican) if not specified
@@ -747,6 +928,7 @@ class ServerService
         string $destination,
         array $entries,
         ?int $timeout = null,
+        array $ignoredFiles = [],
     ): WingsResponse {
         try {
             $data = [
@@ -755,6 +937,9 @@ class ServerService
                 'destination' => $destination,
                 'entries' => array_values($entries),
             ];
+            if ($ignoredFiles !== []) {
+                $data['ignored_files'] = array_values($ignoredFiles);
+            }
 
             $requestTimeout = $timeout ?? (60 * 15);
             $response = $this->connection->post("/api/servers/{$serverUuid}/files/archive/extract", $data, [], 3, $requestTimeout);
@@ -839,7 +1024,7 @@ class ServerService
                         'to' => $destination,
                     ]]);
                     if (!$rename->isSuccessful()) {
-                        // The copy succeeded but the rename to the final destination didn't —
+                        // The copy succeeded but the rename to the final destination didn't -
                         // remove the orphaned temporary copy so it isn't left behind.
                         $this->deleteFiles($serverUuid, '/', [$temporaryDestination]);
                         $skipped[] = $this->skippedFileEntry($destination);
@@ -1035,9 +1220,7 @@ class ServerService
         }
     }
 
-    // ========================================
     // Backup Methods
-    // ========================================
 
     /**
      * Create backup.
@@ -1062,17 +1245,28 @@ class ServerService
 
     /**
      * Restore backup.
+     *
+     * @param array<string, string> $headers extra request headers Wings sends when fetching download_url
+     *                                       (s3 and resumable adapters), e.g. a provider bearer token
      */
-    public function restoreBackup(string $serverUuid, string $backupId, string $adapter, bool $truncateDirectory, ?string $downloadUrl = null): WingsResponse
+    public function restoreBackup(string $serverUuid, string $backupId, string $adapter, bool $truncateDirectory, ?string $downloadUrl = null, array $headers = [], ?string $sourceServerUuid = null): WingsResponse
     {
         try {
             $data = [
                 'adapter' => $adapter,
                 'truncate_directory' => $truncateDirectory,
             ];
+            // Only sent when restoring a backup of another server, so older daemons keep
+            // receiving the same body as before.
+            if ($sourceServerUuid !== null && $sourceServerUuid !== '' && $sourceServerUuid !== $serverUuid) {
+                $data['source_server'] = $sourceServerUuid;
+            }
 
             if ($downloadUrl) {
                 $data['download_url'] = $downloadUrl;
+            }
+            if ($headers !== []) {
+                $data['headers'] = $headers;
             }
 
             $response = $this->connection->post("/api/servers/{$serverUuid}/backup/{$backupId}/restore", $data);
@@ -1104,9 +1298,28 @@ class ServerService
         }
     }
 
-    // ========================================
+    /**
+     * Delete a backup kept after its server was deleted (FeatherWings keep_backups_on_delete feature).
+     */
+    public function deleteKeptBackup(string $sourceServerUuid, string $backupId, ?string $snapshot = null): WingsResponse
+    {
+        try {
+            $path = '/api/backups/' . rawurlencode($sourceServerUuid) . '/' . rawurlencode($backupId);
+            $snapshot = is_string($snapshot) ? trim($snapshot) : '';
+            if ($snapshot !== '') {
+                $path .= '?' . http_build_query(['snapshot' => $snapshot]);
+            }
+            $response = $this->connection->delete($path);
+
+            return new WingsResponse($response, 204);
+        } catch (WingsAuthenticationException | WingsRequestException $e) {
+            return new WingsResponse(['error' => $e->getMessage()], $e->getCode() > 0 ? $e->getCode() : 500);
+        } catch (\Exception $e) {
+            return new WingsResponse(['error' => $e->getMessage()], 500);
+        }
+    }
+
     // WebSocket JWT Management
-    // ========================================
 
     /**
      * Add JWT tokens to WebSocket deny list.
@@ -1135,12 +1348,27 @@ class ServerService
      */
     public function deAuthUser(string $user, string $serverUuid): WingsResponse
     {
+        return $this->deAuthUserFromServers($user, [$serverUuid]);
+    }
+
+    /**
+     * Ends the user's websocket and SFTP sessions on the given servers and rejects tokens issued before now.
+     *
+     * @param list<string> $serverUuids at least one server; an empty list would mean every server on the node
+     */
+    public function deAuthUserFromServers(string $user, array $serverUuids, int $maxRetries = 3): WingsResponse
+    {
+        $serverUuids = array_values(array_filter(array_map('strval', $serverUuids), static fn (string $u): bool => $u !== ''));
+        if ($serverUuids === []) {
+            return new WingsResponse(['skipped' => true, 'reason' => 'no servers'], 204);
+        }
+
         try {
             $data = [
                 'user' => $user,
-                'servers' => [$serverUuid],
+                'servers' => $serverUuids,
             ];
-            $response = $this->connection->post('/api/deauthorize-user', $data);
+            $response = $this->connection->post('/api/deauthorize-user', $data, [], $maxRetries);
 
             return new WingsResponse($response, 204);
         } catch (WingsRequestException $e) {
@@ -1157,9 +1385,7 @@ class ServerService
         }
     }
 
-    // ========================================
     // Server Sync
-    // ========================================
 
     /**
      * Synchronize server configuration.
@@ -1431,9 +1657,7 @@ class ServerService
         }
     }
 
-    // ========================================
     // Firewall Management
-    // ========================================
 
     /**
      * Get all firewall rules for a server.
@@ -1537,9 +1761,7 @@ class ServerService
         }
     }
 
-    // ========================================
     // Proxy Management
-    // ========================================
 
     /**
      * Create a reverse proxy configuration.
@@ -1602,9 +1824,7 @@ class ServerService
         }
     }
 
-    // ========================================
     // Server Import Management
-    // ========================================
 
     /**
      * Import server files from a remote SFTP or FTP server.
@@ -1622,9 +1842,7 @@ class ServerService
         }
     }
 
-    // ========================================
     // FastDL Management
-    // ========================================
 
     /**
      * Get FastDL configuration for a server.

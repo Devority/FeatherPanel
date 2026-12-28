@@ -26,7 +26,8 @@ import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Textarea } from '@/components/featherui/Textarea';
 import { Select } from '@/components/ui/select-native';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsContent, TabsTrigger } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
@@ -49,8 +50,19 @@ import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { SpellInheritanceField } from '@/components/admin/SpellInheritanceField';
 import { SpellConfigField } from '@/components/admin/SpellConfigField';
+import { SpellVersionsPanel } from '@/components/admin/spell-versions/SpellVersionsPanel';
 import { spellConfigPayload, spellConfigText } from '@/lib/spellConfig';
 import { isEnabled } from '@/lib/utils';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import {
+    EMPTY_SPELL_CRASH_POLICY,
+    SpellCrashPolicyCard,
+    spellCrashPolicyFromSpell,
+    spellCrashPolicyPayload,
+    spellCrashPolicyValid,
+    type SpellCrashPolicyForm,
+} from '@/components/admin/spells/SpellCrashPolicyCard';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
 
 interface Variable {
     id: number;
@@ -71,6 +83,8 @@ export default function EditSpellPage() {
     const spellId = params?.id as string;
 
     const [loading, setLoading] = useState(true);
+    // Bumped after an update or rollback from the versions tab reloads the spell and variables.
+    const [reloadKey, setReloadKey] = useState(0);
     const [saving, setSaving] = useState(false);
     const [activeTab, setActiveTab] = useState('general');
 
@@ -118,6 +132,12 @@ export default function EditSpellPage() {
     const [defaultDockerImage, setDefaultDockerImage] = useState('');
     const [features, setFeatures] = useState<string[]>([]);
     const [inheritFeatures, setInheritFeatures] = useState(false);
+    const [crashPolicy, setCrashPolicy] = useState<SpellCrashPolicyForm>(EMPTY_SPELL_CRASH_POLICY);
+    const {
+        dirty: unsaved,
+        markClean,
+        restore: restoreSaved,
+    } = useFormBaseline({ form, dockerImages, defaultDockerImage, features, inheritFeatures, crashPolicy });
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-spells-edit');
 
@@ -155,6 +175,7 @@ export default function EditSpellPage() {
                     startup: spell.startup || '',
                 });
                 setInheritFeatures(spell.features == null && !!spell.config_from);
+                setCrashPolicy(spellCrashPolicyFromSpell(spell));
 
                 try {
                     const dockerImagesData = spell.docker_images || '{}';
@@ -180,12 +201,13 @@ export default function EditSpellPage() {
                 toast.error(getApiErrorMessage(error, t, 'admin.spells.messages.fetch_failed'));
                 router.push('/admin/spells');
             } finally {
+                markClean();
                 setLoading(false);
             }
         };
 
         fetchSpell();
-    }, [spellId, router, t]);
+    }, [spellId, router, t, markClean, reloadKey]);
 
     useEffect(() => {
         const fetchVariables = async () => {
@@ -201,9 +223,14 @@ export default function EditSpellPage() {
         if (!loading) {
             fetchVariables();
         }
-    }, [spellId, loading, t]);
+    }, [spellId, loading, t, reloadKey]);
 
     const handleSave = async () => {
+        if (!spellCrashPolicyValid(crashPolicy)) {
+            toast.error(t('admin.spells.crashPolicy.invalid'));
+            setActiveTab('features');
+            return;
+        }
         setSaving(true);
         try {
             const dockerImagesObj = dockerImages.reduce(
@@ -222,6 +249,7 @@ export default function EditSpellPage() {
                 docker_images: JSON.stringify(dockerImagesObj),
                 default_docker_image: defaultDockerImage || null,
                 features: form.config_from && inheritFeatures ? null : JSON.stringify(features),
+                ...spellCrashPolicyPayload(crashPolicy),
             });
 
             toast.success(t('admin.spells.messages.updated'));
@@ -400,21 +428,25 @@ export default function EditSpellPage() {
             <WidgetRenderer widgets={getWidgets('admin-spells-edit', 'after-header')} context={{ id: spellId }} />
 
             <Tabs value={activeTab} onValueChange={setActiveTab}>
-                <TabsList className='grid w-full grid-cols-6'>
+                <ScrollableTabsList className='flex h-auto w-full md:grid md:grid-cols-7'>
                     <TabsTrigger value='general'>{t('admin.spells.tabs.general')}</TabsTrigger>
                     <TabsTrigger value='docker'>{t('admin.spells.tabs.docker')}</TabsTrigger>
                     <TabsTrigger value='features'>{t('admin.spells.tabs.features')}</TabsTrigger>
                     <TabsTrigger value='config'>{t('admin.spells.tabs.config')}</TabsTrigger>
                     <TabsTrigger value='script'>{t('admin.spells.tabs.script')}</TabsTrigger>
                     <TabsTrigger value='variables'>{t('admin.spells.tabs.variables')}</TabsTrigger>
-                </TabsList>
+                    <TabsTrigger value='versions'>{t('admin.spells.tabs.versions')}</TabsTrigger>
+                </ScrollableTabsList>
 
                 <TabsContent value='general' className='space-y-4'>
                     <PageCard title={t('admin.spells.form.basic_information')} icon={Sparkles}>
                         <div className='space-y-4'>
-                            <div className='grid grid-cols-2 gap-4'>
+                            <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
                                 <div className='space-y-2'>
-                                    <Label>{t('admin.spells.form.name')} *</Label>
+                                    <Label>
+                                        {t('admin.spells.form.name')}{' '}
+                                        <span className='font-semibold text-red-500'>*</span>
+                                    </Label>
                                     <Input
                                         value={form.name}
                                         onChange={(e) => setForm({ ...form, name: e.target.value })}
@@ -493,6 +525,7 @@ export default function EditSpellPage() {
                                                 className='flex-1'
                                             />
                                             <Button
+                                                aria-label={t('common.delete')}
                                                 type='button'
                                                 size='sm'
                                                 variant='destructive'
@@ -507,7 +540,7 @@ export default function EditSpellPage() {
                                     </Button>
                                 </div>
                             </div>
-                            <div className='grid grid-cols-2 gap-4'>
+                            <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
                                 <div className='space-y-2'>
                                     <Label>{t('admin.spells.form.script_container')}</Label>
                                     <Input
@@ -566,6 +599,7 @@ export default function EditSpellPage() {
                                             className='flex-1'
                                         />
                                         <Button
+                                            aria-label={t('common.delete')}
                                             type='button'
                                             size='sm'
                                             variant='destructive'
@@ -581,6 +615,7 @@ export default function EditSpellPage() {
                             </div>
                         </div>
                     </PageCard>
+                    <SpellCrashPolicyCard value={crashPolicy} onChange={setCrashPolicy} />
                 </TabsContent>
 
                 <TabsContent value='config' className='space-y-4'>
@@ -721,7 +756,7 @@ export default function EditSpellPage() {
                             footer={
                                 <div className='flex justify-end gap-2'>
                                     <Button size='sm' variant='outline' onClick={cancelVariableEdit}>
-                                        Cancel
+                                        {t('common.cancel')}
                                     </Button>
                                     <Button size='sm' onClick={submitVariable}>
                                         <Plus className='mr-2 h-4 w-4' />
@@ -731,17 +766,23 @@ export default function EditSpellPage() {
                             }
                         >
                             <div className='space-y-4'>
-                                <div className='grid grid-cols-2 gap-3'>
+                                <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
                                     <div className='space-y-2'>
-                                        <Label>{t('admin.spells.variables.name')} *</Label>
+                                        <Label>
+                                            {t('admin.spells.variables.name')}{' '}
+                                            <span className='font-semibold text-red-500'>*</span>
+                                        </Label>
                                         <Input
                                             value={variableForm.name}
                                             onChange={(e) => setVariableForm({ ...variableForm, name: e.target.value })}
-                                            placeholder='Server Port'
+                                            placeholder={t('ui.admin.spells.edit.serverPort')}
                                         />
                                     </div>
                                     <div className='space-y-2'>
-                                        <Label>{t('admin.spells.variables.env_variable')} *</Label>
+                                        <Label>
+                                            {t('admin.spells.variables.env_variable')}{' '}
+                                            <span className='font-semibold text-red-500'>*</span>
+                                        </Label>
                                         <Input
                                             value={variableForm.env_variable}
                                             onChange={(e) =>
@@ -752,17 +793,20 @@ export default function EditSpellPage() {
                                     </div>
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label>{t('admin.spells.variables.description_label')} *</Label>
+                                    <Label>
+                                        {t('admin.spells.variables.description_label')}{' '}
+                                        <span className='font-semibold text-red-500'>*</span>
+                                    </Label>
                                     <Textarea
                                         value={variableForm.description}
                                         onChange={(e) =>
                                             setVariableForm({ ...variableForm, description: e.target.value })
                                         }
-                                        placeholder='The port that the server will run on'
+                                        placeholder={t('ui.admin.spells.edit.thePortThatTheServerWill')}
                                         rows={2}
                                     />
                                 </div>
-                                <div className='grid grid-cols-2 gap-3'>
+                                <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
                                     <div className='space-y-2'>
                                         <Label>{t('admin.spells.variables.default_value')}</Label>
                                         <Input
@@ -853,6 +897,7 @@ export default function EditSpellPage() {
                                     editingVariable?.id !== variable.id && (
                                         <div className='flex gap-2'>
                                             <Button
+                                                aria-label={t('common.edit')}
                                                 size='sm'
                                                 variant='outline'
                                                 disabled={addingVariable || editingVariable !== null}
@@ -868,7 +913,7 @@ export default function EditSpellPage() {
                                                         loading={deletingVariable}
                                                         onClick={() => deleteVariable(variable)}
                                                     >
-                                                        Confirm
+                                                        {t('common.confirm')}
                                                     </Button>
                                                     <Button
                                                         size='sm'
@@ -876,11 +921,12 @@ export default function EditSpellPage() {
                                                         disabled={deletingVariable}
                                                         onClick={() => setConfirmDeleteVariable(null)}
                                                     >
-                                                        Cancel
+                                                        {t('common.cancel')}
                                                     </Button>
                                                 </>
                                             ) : (
                                                 <Button
+                                                    aria-label={t('common.delete')}
                                                     size='sm'
                                                     variant='destructive'
                                                     disabled={addingVariable || editingVariable !== null}
@@ -896,7 +942,7 @@ export default function EditSpellPage() {
                                     editingVariable?.id === variable.id && (
                                         <div className='flex justify-end gap-2'>
                                             <Button size='sm' variant='outline' onClick={cancelVariableEdit}>
-                                                Cancel
+                                                {t('common.cancel')}
                                             </Button>
                                             <Button size='sm' onClick={submitVariable}>
                                                 <Pencil className='mr-2 h-4 w-4' />
@@ -908,9 +954,12 @@ export default function EditSpellPage() {
                             >
                                 {editingVariable?.id === variable.id ? (
                                     <div className='space-y-4'>
-                                        <div className='grid grid-cols-2 gap-3'>
+                                        <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
                                             <div className='space-y-2'>
-                                                <Label>{t('admin.spells.variables.name')} *</Label>
+                                                <Label>
+                                                    {t('admin.spells.variables.name')}{' '}
+                                                    <span className='font-semibold text-red-500'>*</span>
+                                                </Label>
                                                 <Input
                                                     value={variableForm.name}
                                                     onChange={(e) =>
@@ -919,7 +968,10 @@ export default function EditSpellPage() {
                                                 />
                                             </div>
                                             <div className='space-y-2'>
-                                                <Label>{t('admin.spells.variables.env_variable')} *</Label>
+                                                <Label>
+                                                    {t('admin.spells.variables.env_variable')}{' '}
+                                                    <span className='font-semibold text-red-500'>*</span>
+                                                </Label>
                                                 <Input
                                                     value={variableForm.env_variable}
                                                     onChange={(e) =>
@@ -932,7 +984,10 @@ export default function EditSpellPage() {
                                             </div>
                                         </div>
                                         <div className='space-y-2'>
-                                            <Label>{t('admin.spells.variables.description_label')} *</Label>
+                                            <Label>
+                                                {t('admin.spells.variables.description_label')}{' '}
+                                                <span className='font-semibold text-red-500'>*</span>
+                                            </Label>
                                             <Textarea
                                                 value={variableForm.description}
                                                 onChange={(e) =>
@@ -944,7 +999,7 @@ export default function EditSpellPage() {
                                                 rows={2}
                                             />
                                         </div>
-                                        <div className='grid grid-cols-2 gap-3'>
+                                        <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
                                             <div className='space-y-2'>
                                                 <Label>{t('admin.spells.variables.default_value')}</Label>
                                                 <Input
@@ -1043,13 +1098,17 @@ export default function EditSpellPage() {
                                         <div className='grid grid-cols-2 gap-4 text-sm'>
                                             <div className='space-y-2'>
                                                 <div className='flex justify-between'>
-                                                    <span className='text-muted-foreground'>Default Value:</span>
+                                                    <span className='text-muted-foreground'>
+                                                        {t('ui.admin.spells.edit.defaultValue')}
+                                                    </span>
                                                     <span className='font-mono text-xs'>
                                                         {variable.default_value || '-'}
                                                     </span>
                                                 </div>
                                                 <div className='flex justify-between'>
-                                                    <span className='text-muted-foreground'>Field Type:</span>
+                                                    <span className='text-muted-foreground'>
+                                                        {t('ui.admin.spells.edit.fieldType')}
+                                                    </span>
                                                     <Badge variant='outline' className='text-xs'>
                                                         {variable.field_type || 'text'}
                                                     </Badge>
@@ -1057,32 +1116,42 @@ export default function EditSpellPage() {
                                             </div>
                                             <div className='space-y-2'>
                                                 <div className='flex justify-between'>
-                                                    <span className='text-muted-foreground'>User Viewable:</span>
+                                                    <span className='text-muted-foreground'>
+                                                        {t('ui.admin.spells.edit.userViewable')}
+                                                    </span>
                                                     <Badge
                                                         variant={
                                                             isEnabled(variable.user_viewable) ? 'default' : 'secondary'
                                                         }
                                                         className='text-xs'
                                                     >
-                                                        {isEnabled(variable.user_viewable) ? 'Yes' : 'No'}
+                                                        {isEnabled(variable.user_viewable)
+                                                            ? t('common.yes')
+                                                            : t('common.no')}
                                                     </Badge>
                                                 </div>
                                                 <div className='flex justify-between'>
-                                                    <span className='text-muted-foreground'>User Editable:</span>
+                                                    <span className='text-muted-foreground'>
+                                                        {t('ui.admin.spells.edit.userEditable')}
+                                                    </span>
                                                     <Badge
                                                         variant={
                                                             isEnabled(variable.user_editable) ? 'default' : 'secondary'
                                                         }
                                                         className='text-xs'
                                                     >
-                                                        {isEnabled(variable.user_editable) ? 'Yes' : 'No'}
+                                                        {isEnabled(variable.user_editable)
+                                                            ? t('common.yes')
+                                                            : t('common.no')}
                                                     </Badge>
                                                 </div>
                                             </div>
                                         </div>
                                         {variable.rules && (
                                             <div className='border-t pt-2 text-sm'>
-                                                <span className='text-muted-foreground'>Validation Rules:</span>
+                                                <span className='text-muted-foreground'>
+                                                    {t('ui.admin.spells.edit.validationRules')}
+                                                </span>
                                                 <code className='bg-muted ml-2 rounded px-2 py-1 font-mono text-xs'>
                                                     {variable.rules}
                                                 </code>
@@ -1096,7 +1165,7 @@ export default function EditSpellPage() {
 
                     {!addingVariable && variables.length === 0 && (
                         <div className='py-8 text-center'>
-                            <Settings className='text-muted-foreground mx-auto mb-3 h-12 w-12' />
+                            <Settings className='text-muted-foreground mx-auto mb-3 h-6 w-6' />
                             <p className='text-muted-foreground text-sm'>{t('admin.spells.variables.no_variables')}</p>
                             <p className='text-muted-foreground mt-1 text-xs'>
                                 {t('admin.spells.variables.no_variables_help')}
@@ -1104,9 +1173,33 @@ export default function EditSpellPage() {
                         </div>
                     )}
                 </TabsContent>
+
+                <TabsContent value='versions' className='space-y-6'>
+                    <SpellVersionsPanel
+                        spellId={Number(spellId)}
+                        onSpellChanged={() => setReloadKey((key) => key + 1)}
+                        hasUnsavedEdits={unsaved}
+                    />
+                </TabsContent>
             </Tabs>
 
             <WidgetRenderer widgets={getWidgets('admin-spells-edit', 'bottom-of-page')} context={{ id: spellId }} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={saving}
+                onSave={() => void handleSave()}
+                onDiscard={() => {
+                    const saved = restoreSaved();
+                    if (!saved) return;
+                    setForm(saved.form);
+                    setDockerImages(saved.dockerImages);
+                    setDefaultDockerImage(saved.defaultDockerImage);
+                    setFeatures(saved.features);
+                    setInheritFeatures(saved.inheritFeatures);
+                    setCrashPolicy(saved.crashPolicy);
+                }}
+            />
         </div>
     );
 }

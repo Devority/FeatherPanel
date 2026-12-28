@@ -32,15 +32,20 @@ use OpenApi\Attributes as OA;
 use App\Chat\TicketAttachment;
 use App\Config\ConfigInterface;
 use App\Helpers\PermissionHelper;
+use App\Helpers\UploadedFileType;
 use App\Middleware\AuthMiddleware;
 use App\CloudFlare\CloudFlareRealIP;
 use App\Plugins\Events\Events\TicketEvent;
+use App\Helpers\Validation\RequestValidator;
 use App\Services\Tickets\TicketAdminNotifier;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 
 class TicketsController
 {
+    /** @var array<string, array<int|string, array|null>> lookups of this request (one controller per request) */
+    private array $lookups = [];
+
     #[OA\Get(
         path: '/api/user/tickets',
         summary: 'Get user tickets',
@@ -161,9 +166,10 @@ class TicketsController
         );
 
         // Enrich tickets with related data
+        $unread = TicketMessage::getUnreadSinceLastReplyForTickets(array_column($tickets, 'id'), (string) $user['uuid']);
         foreach ($tickets as &$ticket) {
             $ticket = $this->enrichTicketData($ticket, $isAdminView);
-            $unreadMeta = TicketMessage::getUnreadSinceLastReply((int) $ticket['id'], $user['uuid']);
+            $unreadMeta = $unread[(int) $ticket['id']] ?? ['unread_count' => 0, 'has_unread' => false];
             $ticket['unread_count'] = $unreadMeta['unread_count'];
             $ticket['has_unread_messages_since_last_reply'] = $unreadMeta['has_unread'];
         }
@@ -189,7 +195,10 @@ class TicketsController
         if ($isAdminViewer) {
             $responseData['is_admin_view'] = $isAdminView;
             $responseData['scope'] = $scope;
-            $responseData['open_tickets_count'] = Ticket::getGlobalOpenTicketsCount();
+            // $openOnly implies no user/status filter; without search/category the list
+            // count above is exactly the global open-ticket count.
+            $unfilteredOpen = $openOnly && $searchQuery === null && !$categoryId;
+            $responseData['open_tickets_count'] = $unfilteredOpen ? $total : Ticket::getGlobalOpenTicketsCount();
         }
 
         return ApiResponse::success($responseData, 'Tickets retrieved successfully', 200);
@@ -303,16 +312,15 @@ class TicketsController
             return ApiResponse::error('User not authenticated', 'UNAUTHORIZED', 401);
         }
 
-        $data = json_decode($request->getContent(), true);
-        if (!$data) {
-            return ApiResponse::error('Invalid request data', 'INVALID_REQUEST_DATA', 400);
-        }
-
-        $requiredFields = ['title', 'description', 'category_id', 'priority_id'];
-        foreach ($requiredFields as $field) {
-            if (!isset($data[$field]) || (is_string($data[$field]) && trim($data[$field]) === '')) {
-                return ApiResponse::error("Missing required field: {$field}", 'MISSING_REQUIRED_FIELD', 400);
-            }
+        $data = RequestValidator::json($request, [
+            'title' => 'required|string|max:255|single_line',
+            'description' => 'required|string|max_bytes:65535|no_control_chars',
+            'category_id' => 'required|integer|min:1',
+            'priority_id' => 'required|integer|min:1',
+            'server_id' => 'nullable|integer|min:1',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
         }
 
         // Validate category exists
@@ -480,9 +488,11 @@ class TicketsController
             return ApiResponse::error('Access denied', 'ACCESS_DENIED', 403);
         }
 
-        $data = json_decode($request->getContent(), true);
-        if (!$data || !isset($data['message']) || trim($data['message']) === '') {
-            return ApiResponse::error('Message is required', 'MISSING_MESSAGE', 400);
+        $data = RequestValidator::json($request, [
+            'message' => 'required|string|max_bytes:65535|no_control_chars',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
         }
 
         // Get message content
@@ -619,45 +629,12 @@ class TicketsController
             return ApiResponse::error('File size too large. Maximum size is 50MB', 'FILE_TOO_LARGE', 400);
         }
 
-        // Define allowed MIME types for ticket attachments
-        $allowedMimeTypes = [
-            // Images (for screenshots)
-            'image/jpeg',
-            'image/png',
-            'image/gif',
-            'image/webp',
-            'image/bmp',
-            // Documents
-            'application/pdf',
-            'application/msword',
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document', // .docx
-            'text/plain',
-            'text/csv',
-            // Spreadsheets
-            'application/vnd.ms-excel',
-            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', // .xlsx
-            // Archives
-            'application/zip',
-            'application/x-rar-compressed',
-            'application/x-tar',
-            'application/gzip',
-        ];
+        // Extension and detected content type must both match the ticket attachment list.
+        $allowedTypes = UploadedFileType::TICKET_ATTACHMENT_TYPES;
+        $originalExtension = UploadedFileType::extensionOf((string) $originalName);
 
-        // Define allowed file extensions (must match MIME types)
-        $allowedExtensions = [
-            'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg',
-            'pdf', 'doc', 'docx', 'txt', 'csv',
-            'xls', 'xlsx',
-            'zip', 'rar', 'tar', 'gz',
-        ];
-
-        // Get file extension from original filename
-        $originalExtension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-        $originalExtension = preg_replace('/[^a-zA-Z0-9]/', '', $originalExtension);
-
-        // Validate extension
-        if (empty($originalExtension) || !in_array($originalExtension, $allowedExtensions, true)) {
-            $allowedList = implode(', ', array_map('strtoupper', $allowedExtensions));
+        if ($originalExtension === '' || !isset($allowedTypes[$originalExtension])) {
+            $allowedList = implode(', ', array_map('strtoupper', array_keys($allowedTypes)));
 
             return ApiResponse::error(
                 'File type not allowed. Allowed file types: ' . $allowedList,
@@ -666,24 +643,8 @@ class TicketsController
             );
         }
 
-        // Get MIME type using reliable server-side detection
-        // Use finfo_file for more reliable detection than getMimeType()
-        $detectedMimeType = null;
-        if (extension_loaded('fileinfo')) {
-            $finfo = finfo_open(FILEINFO_MIME_TYPE);
-            $tempPath = $file->getPathname();
-            if ($tempPath && file_exists($tempPath)) {
-                $detectedMimeType = finfo_file($finfo, $tempPath);
-            }
-        }
-
-        // Fallback to uploaded file's MIME type if finfo failed
-        if (!$detectedMimeType) {
-            $detectedMimeType = $file->getMimeType();
-        }
-
-        // Validate MIME type
-        if (empty($detectedMimeType) || !in_array($detectedMimeType, $allowedMimeTypes, true)) {
+        $detectedMimeType = UploadedFileType::detect($file);
+        if (!UploadedFileType::matches($originalExtension, $detectedMimeType, $allowedTypes)) {
             return ApiResponse::error(
                 'File type not allowed. Please upload a valid file type (images, documents, PDF, archives).',
                 'INVALID_MIME_TYPE',
@@ -700,7 +661,9 @@ class TicketsController
 
         // Generate unique filename with sanitized extension
         $sanitizedBase = preg_replace('/[^a-zA-Z0-9._-]/', '_', pathinfo($originalName, PATHINFO_FILENAME));
-        $filename = uniqid() . '_ticket_' . $sanitizedBase . '.' . $originalExtension;
+        // Attachments are served from public/: the name must not be guessable
+        // (uniqid() is just the upload time in microseconds).
+        $filename = bin2hex(random_bytes(16)) . '_ticket_' . $sanitizedBase . '.' . $originalExtension;
         $filePath = $attachmentsDir . $filename;
 
         // Move uploaded file
@@ -1101,13 +1064,31 @@ class TicketsController
     }
 
     /**
+     * Memoised row lookup: a ticket list or thread repeats the same
+     * categories, statuses and users, so each is fetched once.
+     *
+     * @template K of int|string
+     *
+     * @param K $key
+     * @param callable(K): (array|null) $loader
+     */
+    private function lookup(string $type, int | string $key, callable $loader): ?array
+    {
+        if (!array_key_exists($type, $this->lookups) || !array_key_exists($key, $this->lookups[$type])) {
+            $this->lookups[$type][$key] = $loader($key);
+        }
+
+        return $this->lookups[$type][$key];
+    }
+
+    /**
      * Enrich ticket data with related information.
      */
     private function enrichTicketData(array $ticket, bool $includeUser = false): array
     {
         // Add category
         if (isset($ticket['category_id'])) {
-            $category = TicketCategory::getById((int) $ticket['category_id']);
+            $category = $this->lookup('category', (int) $ticket['category_id'], static fn (int $id) => TicketCategory::getById($id));
             $ticket['category'] = $category ? [
                 'id' => (int) $category['id'],
                 'name' => $category['name'],
@@ -1118,7 +1099,7 @@ class TicketsController
 
         // Add priority
         if (isset($ticket['priority_id'])) {
-            $priority = TicketPriority::getById((int) $ticket['priority_id']);
+            $priority = $this->lookup('priority', (int) $ticket['priority_id'], static fn (int $id) => TicketPriority::getById($id));
             $ticket['priority'] = $priority ? [
                 'id' => (int) $priority['id'],
                 'name' => $priority['name'],
@@ -1128,7 +1109,7 @@ class TicketsController
 
         // Add status
         if (isset($ticket['status_id'])) {
-            $status = TicketStatus::getById((int) $ticket['status_id']);
+            $status = $this->lookup('status', (int) $ticket['status_id'], static fn (int $id) => TicketStatus::getById($id));
             $ticket['status'] = $status ? [
                 'id' => (int) $status['id'],
                 'name' => $status['name'],
@@ -1138,7 +1119,7 @@ class TicketsController
 
         // Add server
         if (isset($ticket['server_id']) && $ticket['server_id'] !== null) {
-            $server = Server::getServerById((int) $ticket['server_id']);
+            $server = $this->lookup('server', (int) $ticket['server_id'], static fn (int $id) => Server::getServerById($id));
             $ticket['server'] = $server ? [
                 'id' => (int) $server['id'],
                 'uuid' => $server['uuid'],
@@ -1150,7 +1131,7 @@ class TicketsController
         }
 
         if ($includeUser && !empty($ticket['user_uuid'])) {
-            $ticketUser = User::getUserByUuid((string) $ticket['user_uuid']);
+            $ticketUser = $this->lookup('user', (string) $ticket['user_uuid'], static fn (string $uuid) => User::getUserByUuid($uuid));
             $ticket['user'] = $ticketUser ? [
                 'uuid' => $ticketUser['uuid'],
                 'username' => $ticketUser['username'],
@@ -1168,7 +1149,7 @@ class TicketsController
     private function enrichMessageData(array $message): array
     {
         if (isset($message['user_uuid']) && $message['user_uuid']) {
-            $user = User::getUserByUuid($message['user_uuid']);
+            $user = $this->lookup('user', (string) $message['user_uuid'], static fn (string $uuid) => User::getUserByUuid($uuid));
             if ($user) {
                 $message['user'] = [
                     'uuid' => $user['uuid'],

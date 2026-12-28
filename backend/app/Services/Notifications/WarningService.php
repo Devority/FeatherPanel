@@ -23,6 +23,7 @@ use App\Chat\Server;
 use App\Chat\Notification;
 use App\Chat\ServerActivity;
 use App\Config\ConfigInterface;
+use App\Mail\MailTemplateSupport;
 use App\Mail\templates\UserWarning;
 use App\CloudFlare\CloudFlareRealIP;
 
@@ -31,6 +32,72 @@ use App\CloudFlare\CloudFlareRealIP;
  */
 class WarningService
 {
+    /** @var list<string> */
+    public const VALID_TYPES = ['info', 'warning', 'danger', 'success', 'error'];
+
+    /**
+     * Validate and normalize the pure fields of a warning payload (no DB lookups).
+     *
+     * @param array<string, mixed> $options
+     *
+     * @return array{
+     *   title: string,
+     *   message_markdown: string,
+     *   type: string,
+     *   user_id: int|null,
+     *   server_id: int|null,
+     *   send_email: bool,
+     *   is_dismissible: bool,
+     *   is_sticky: bool
+     * }|string Error message when validation fails
+     */
+    public static function validatePayload(array $options): array | string
+    {
+        $title = trim((string) ($options['title'] ?? ''));
+        $message = trim((string) ($options['message_markdown'] ?? ''));
+        $type = (string) ($options['type'] ?? 'warning');
+        $userId = isset($options['user_id']) ? (int) $options['user_id'] : null;
+        $serverId = isset($options['server_id']) ? (int) $options['server_id'] : null;
+        $sendEmail = (bool) ($options['send_email'] ?? false);
+        $isDismissible = array_key_exists('is_dismissible', $options) ? (bool) $options['is_dismissible'] : true;
+        $isSticky = array_key_exists('is_sticky', $options) ? (bool) $options['is_sticky'] : false;
+
+        if ($title === '' || $message === '') {
+            return 'title and message_markdown are required';
+        }
+
+        if (strlen($title) > Notification::TITLE_MAX_LENGTH) {
+            return 'title exceeds maximum length';
+        }
+
+        if (strlen($message) > Notification::MESSAGE_MAX_LENGTH) {
+            return 'message_markdown exceeds maximum length';
+        }
+
+        if (!in_array($type, self::VALID_TYPES, true)) {
+            return 'invalid type ' . $type;
+        }
+
+        if ($serverId !== null && $serverId <= 0) {
+            $serverId = null;
+        }
+
+        if ($userId !== null && $userId <= 0) {
+            $userId = null;
+        }
+
+        return [
+            'title' => $title,
+            'message_markdown' => $message,
+            'type' => $type,
+            'user_id' => $userId,
+            'server_id' => $serverId,
+            'send_email' => $sendEmail,
+            'is_dismissible' => $isDismissible,
+            'is_sticky' => $isSticky,
+        ];
+    }
+
     /**
      * Create a warning notification optionally scoped to a user and/or server.
      *
@@ -50,45 +117,34 @@ class WarningService
      */
     public static function send(array $options): array | false
     {
-        $title = trim((string) ($options['title'] ?? ''));
-        $message = trim((string) ($options['message_markdown'] ?? ''));
-        $type = $options['type'] ?? 'warning';
-        $userId = isset($options['user_id']) ? (int) $options['user_id'] : null;
-        $serverId = isset($options['server_id']) ? (int) $options['server_id'] : null;
-        $sendEmail = (bool) ($options['send_email'] ?? false);
-        $isDismissible = array_key_exists('is_dismissible', $options) ? (bool) $options['is_dismissible'] : true;
-        $isSticky = array_key_exists('is_sticky', $options) ? (bool) $options['is_sticky'] : false;
-
-        if ($title === '' || $message === '') {
-            App::getInstance(true)->getLogger()->error('WarningService: title and message_markdown are required');
+        $validated = self::validatePayload($options);
+        if (is_string($validated)) {
+            App::getInstance(true)->getLogger()->error('WarningService: ' . $validated);
 
             return false;
         }
 
-        if (strlen($title) > Notification::TITLE_MAX_LENGTH) {
-            App::getInstance(true)->getLogger()->error('WarningService: title exceeds maximum length');
-
-            return false;
-        }
-
-        if (strlen($message) > Notification::MESSAGE_MAX_LENGTH) {
-            App::getInstance(true)->getLogger()->error('WarningService: message_markdown exceeds maximum length');
-
-            return false;
-        }
-
-        $validTypes = ['info', 'warning', 'danger', 'success', 'error'];
-        if (!in_array($type, $validTypes, true)) {
-            App::getInstance(true)->getLogger()->error('WarningService: invalid type ' . $type);
-
-            return false;
-        }
+        $title = $validated['title'];
+        $message = $validated['message_markdown'];
+        $type = $validated['type'];
+        $userId = $validated['user_id'];
+        $serverId = $validated['server_id'];
+        $sendEmail = $validated['send_email'];
+        $isDismissible = $validated['is_dismissible'];
+        $isSticky = $validated['is_sticky'];
 
         $server = null;
         if ($serverId !== null && $serverId > 0) {
             $server = Server::getServerById($serverId);
             if (!$server) {
                 App::getInstance(true)->getLogger()->error('WarningService: invalid server_id ' . $serverId);
+
+                return false;
+            }
+
+            // System servers have no owner to warn.
+            if (Server::isSystem($server)) {
+                App::getInstance(true)->getLogger()->error('WarningService: server_id ' . $serverId . ' is a system server without an owner');
 
                 return false;
             }
@@ -179,13 +235,16 @@ class WarningService
         try {
             $config = App::getInstance(true)->getConfig();
             $appUrl = $config->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems');
-            $actionUrl = $appUrl . '/dashboard';
-            if ($server && !empty($server['uuidShort'])) {
-                $actionUrl = $appUrl . '/server/' . $server['uuidShort'];
-            }
+            $actionUrl = MailTemplateSupport::serverUrl(
+                $appUrl,
+                $server && !empty($server['uuidShort']) ? (string) $server['uuidShort'] : null
+            );
 
             // Strip basic markdown for the email body preview.
             $plainMessage = trim(strip_tags(str_replace(["\r\n", "\r"], "\n", $message)));
+            if ($plainMessage === '') {
+                return false;
+            }
 
             UserWarning::send([
                 'email' => $user['email'],

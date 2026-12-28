@@ -21,12 +21,14 @@ use App\App;
 use App\Chat\Node;
 use App\Chat\User;
 use App\Chat\Server;
-use App\Services\Wings\Wings;
 use App\Config\ConfigInterface;
-use App\Helpers\WingsUrlHelper;
+use App\Mail\MailTemplateSupport;
 use App\Mail\templates\ServerBanned;
 use App\Helpers\ModerationReasonHelper;
 use App\Plugins\Events\Events\ServerEvent;
+use App\Services\Webhooks\WebhookPayloads;
+use App\Services\Server\WingsSuspensionSync;
+use App\Services\Webhooks\WebhookDispatcher;
 
 /**
  * Suspension Service for FeatherZeroTrust.
@@ -35,6 +37,14 @@ use App\Plugins\Events\Events\ServerEvent;
  */
 class SuspensionService
 {
+    /**
+     * Whether auto-suspend should run for this scan result (config + detection count only).
+     */
+    public static function shouldAutoSuspend(bool $autoSuspendEnabled, int $detectionsCount): bool
+    {
+        return $autoSuspendEnabled && $detectionsCount > 0;
+    }
+
     /**
      * Suspend a server if auto-suspend is enabled and detections are found.
      *
@@ -49,7 +59,7 @@ class SuspensionService
         $configData = $config->getAll();
 
         // Check if auto-suspend is enabled and there are detections
-        if (!$configData['auto_suspend'] || $detectionsCount === 0) {
+        if (!self::shouldAutoSuspend((bool) ($configData['auto_suspend'] ?? false), $detectionsCount)) {
             return false;
         }
 
@@ -90,21 +100,10 @@ class SuspensionService
                 return false;
             }
 
-            // Kill server in Wings
-            $wings = new Wings(
-                $node['fqdn'],
-                $node['daemonListen'],
-                $node['scheme'],
-                $node['daemon_token'],
-                30,
-                WingsUrlHelper::isBehindProxy($node)
-            );
-
-            $response = $wings->getServer()->killServer($serverUuid);
-
-            if (!$response->isSuccessful()) {
-                App::getInstance(true)->getLogger()->warning("FeatherZeroTrust: Failed to kill server {$serverUuid} in Wings: " . $response->getError());
-                // Server is already marked as suspended in DB, so we consider it successful
+            // Sync the suspended flag to Wings (stops the process and closes consoles).
+            // Fall back to a kill if the sync fails; the DB change is already committed.
+            if (!WingsSuspensionSync::afterSuspend($server)) {
+                App::getInstance(true)->getLogger()->warning("FeatherZeroTrust: Failed to sync or kill server {$serverUuid} in Wings");
             }
 
             // Emit event
@@ -123,17 +122,25 @@ class SuspensionService
                 );
             }
 
+            WebhookDispatcher::dispatch('server.suspended', static fn (): array => [
+                'server' => WebhookPayloads::server(Server::getServerById((int) $server['id']) ?? $server),
+                'source' => 'featherzerotrust',
+                'reason' => $reason,
+                'actor' => null,
+            ]);
+
             // Send email notification to server owner
             $config = App::getInstance(true)->getConfig();
             $user = User::getUserById($server['owner_id']);
 
             if ($user) {
                 try {
+                    $appUrl = $config->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems');
                     ServerBanned::send([
                         'email' => $user['email'],
                         'subject' => 'Server suspended on ' . $config->getSetting(ConfigInterface::APP_NAME, 'FeatherPanel'),
                         'app_name' => $config->getSetting(ConfigInterface::APP_NAME, 'FeatherPanel'),
-                        'app_url' => $config->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems'),
+                        'app_url' => $appUrl,
                         'first_name' => $user['first_name'],
                         'last_name' => $user['last_name'],
                         'username' => $user['username'],
@@ -142,6 +149,7 @@ class SuspensionService
                         'enabled' => $config->getSetting(ConfigInterface::SMTP_ENABLED, 'false'),
                         'server_name' => $server['name'],
                         'suspension_reason' => $reason,
+                        'server_url' => MailTemplateSupport::serverUrl($appUrl, (string) ($server['uuidShort'] ?? '')),
                     ]);
                 } catch (\Exception $e) {
                     App::getInstance(true)->getLogger()->error('FeatherZeroTrust: Failed to send server suspended email: ' . $e->getMessage());

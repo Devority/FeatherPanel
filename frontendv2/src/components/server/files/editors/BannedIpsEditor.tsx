@@ -92,9 +92,9 @@ export function BannedIpsEditor({
         const sanitized = entries.map((entry) => ({
             ip: entry.ip.trim(),
             created: entry.created.trim(),
-            source: entry.source.trim() || '(Unknown)',
+            source: entry.source.trim() || t('ui.components.server.files.editors.bannedIpsEditor.unknown'),
             expires: entry.expires.trim() || 'forever',
-            reason: entry.reason.trim() || 'Banned by an operator.',
+            reason: entry.reason.trim() || t('ui.components.server.files.editors.bannedIpsEditor.bannedByAnOperator'),
         }));
         onSave(`${JSON.stringify(sanitized, null, 4)}\n`);
     };
@@ -108,11 +108,13 @@ export function BannedIpsEditor({
     };
 
     return (
-        <Card className='bg-card/50 border-border/50 flex flex-col overflow-hidden rounded-2xl border shadow-sm backdrop-blur-sm'>
+        <Card className='fp-surface flex flex-col overflow-hidden rounded-lg border'>
             <CardHeader className='border-border/10 shrink-0 border-b pb-6'>
                 <div className='flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between'>
                     <div className='space-y-2'>
-                        <CardTitle className='text-2xl font-bold'>{t('files.editors.bannedIpsConfig.title')}</CardTitle>
+                        <CardTitle className='text-lg font-semibold tracking-tight'>
+                            {t('files.editors.bannedIpsConfig.title')}
+                        </CardTitle>
                         <CardDescription className='text-muted-foreground text-sm'>
                             {t('files.editors.bannedIpsConfig.description')}
                         </CardDescription>
@@ -133,7 +135,7 @@ export function BannedIpsEditor({
             </CardHeader>
             <div className='flex-1 space-y-8 overflow-y-auto p-8'>
                 <section className='space-y-6'>
-                    <div className='border-destructive/20 bg-destructive/5 text-muted-foreground rounded-xl border p-4 text-sm'>
+                    <div className='border-destructive/20 bg-destructive/5 text-muted-foreground rounded-lg border p-4 text-sm'>
                         {t('files.editors.bannedIpsConfig.notice')}
                     </div>
                     <div className='flex justify-end'>
@@ -143,22 +145,20 @@ export function BannedIpsEditor({
                         </Button>
                     </div>
                     {entries.length === 0 && (
-                        <div className='border-border/30 text-muted-foreground bg-muted/10 rounded-xl border border-dashed p-8 text-center text-sm'>
+                        <div className='border-border/30 text-muted-foreground bg-muted/10 rounded-lg border border-dashed p-8 text-center text-sm'>
                             {t('files.editors.bannedIpsConfig.emptyState')}
                         </div>
                     )}
                     {entries.map((entry, index) => (
-                        <div
-                            key={`banned-ip-${index}`}
-                            className='bg-card/30 border-border/30 space-y-6 rounded-xl border p-6'
-                        >
+                        <div key={`banned-ip-${index}`} className='fp-surface-inset space-y-6 rounded-lg border p-6'>
                             <div className='flex items-start justify-between gap-4'>
                                 <div className='flex-1 space-y-3'>
-                                    <label className='text-muted-foreground ml-1 text-xs font-medium'>
+                                    <label className='text-sm font-medium'>
                                         {t('files.editors.bannedIpsConfig.fields.ip')}
                                     </label>
                                     <Input
                                         type='text'
+                                        data-fp-sensitive=''
                                         value={entry.ip}
                                         onChange={(e) => updateEntry(index, 'ip', e.target.value)}
                                         readOnly={readonly}
@@ -166,6 +166,7 @@ export function BannedIpsEditor({
                                     />
                                 </div>
                                 <Button
+                                    aria-label={t('common.delete')}
                                     variant='ghost'
                                     size='sm'
                                     className='text-muted-foreground hover:text-destructive'
@@ -177,7 +178,7 @@ export function BannedIpsEditor({
                             </div>
                             <div className='grid grid-cols-1 gap-6 md:grid-cols-2'>
                                 <div className='space-y-3'>
-                                    <label className='text-muted-foreground ml-1 text-xs font-medium'>
+                                    <label className='text-sm font-medium'>
                                         {t('files.editors.bannedIpsConfig.fields.created')}
                                     </label>
                                     <Input
@@ -189,7 +190,7 @@ export function BannedIpsEditor({
                                     />
                                 </div>
                                 <div className='space-y-3'>
-                                    <label className='text-muted-foreground ml-1 text-xs font-medium'>
+                                    <label className='text-sm font-medium'>
                                         {t('files.editors.bannedIpsConfig.fields.source')}
                                     </label>
                                     <Input
@@ -197,13 +198,13 @@ export function BannedIpsEditor({
                                         value={entry.source}
                                         onChange={(e) => updateEntry(index, 'source', e.target.value)}
                                         readOnly={readonly}
-                                        placeholder='(Unknown)'
+                                        placeholder={t('ui.components.server.files.editors.bannedIpsEditor.unknown')}
                                     />
                                 </div>
                             </div>
                             <div className='grid grid-cols-1 gap-6 md:grid-cols-2'>
                                 <div className='space-y-3'>
-                                    <label className='text-muted-foreground ml-1 text-xs font-medium'>
+                                    <label className='text-sm font-medium'>
                                         {t('files.editors.bannedIpsConfig.fields.expires')}
                                     </label>
                                     <Input
@@ -215,7 +216,7 @@ export function BannedIpsEditor({
                                     />
                                 </div>
                                 <div className='space-y-3'>
-                                    <label className='text-muted-foreground ml-1 text-xs font-medium'>
+                                    <label className='text-sm font-medium'>
                                         {t('files.editors.bannedIpsConfig.fields.reason')}
                                     </label>
                                     <Textarea

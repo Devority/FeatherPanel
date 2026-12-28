@@ -1,4 +1,6 @@
 #!/bin/bash
+# LEGACY: only installer/install.bash still runs this. FeatherCli installs, updates and removes
+# source installs natively (cli/Installer/Services/SourcePanelService.cs); change both until install.bash is retired.
 
 set -euo pipefail
 
@@ -8,11 +10,21 @@ PANEL_GIT_REF="${PANEL_GIT_REF:-develop}"
 BACKEND_DIR="${BACKEND_DIR:-${PANEL_DIR}/backend}"
 FRONTEND_DIR="${FRONTEND_DIR:-${PANEL_DIR}/frontendv2}"
 RUNNER_DIR="${RUNNER_DIR:-${PANEL_DIR}/runner}"
+MCP_DIR="${MCP_DIR:-${PANEL_DIR}/mcp}"
+MCP_SERVICE_NAME="${MCP_SERVICE_NAME:-featherpanel-mcp}"
+# Node major the frontend is built and tested with.
+NODE_VERSION="${NODE_VERSION:-24}"
+# V8 heap for "next build": Node's default limit (sized from RAM) is too small for
+# this frontend on common VPS sizes ("JavaScript heap out of memory").
+FRONTEND_BUILD_HEAP_MB="${FRONTEND_BUILD_HEAP_MB:-4096}"
 
 NEXT_SERVICE_NAME="${NEXT_SERVICE_NAME:-featherpanel-next}"
 RUNNER_SERVICE_NAME="${RUNNER_SERVICE_NAME:-featherpanel-async-runner}"
 NGINX_SITE_NAME="${NGINX_SITE_NAME:-FeatherPanel.conf}"
 NGINX_SITE_FILE="${NGINX_SITE_FILE:-/etc/nginx/sites-available/${NGINX_SITE_NAME}}"
+# frankenphp (default): FrankenPHP worker mode + Mercure on 127.0.0.1:8721.
+# fpm: keep an existing nginx + php-fpm backend untouched.
+FEATHERPANEL_BACKEND="${FEATHERPANEL_BACKEND:-frankenphp}"
 
 GIT_CLEAN_EXCLUDES=(
     -e 'backend/public/pma'
@@ -141,8 +153,8 @@ run_as_www_data() {
 
 run_frontend_with_nvm() {
     local cmd="$1"
-    # NVM lives under /root — frontend build must run as root.
-    bash -lc "export NVM_DIR=\"/root/.nvm\" && [ -s \"\$NVM_DIR/nvm.sh\" ] && . \"\$NVM_DIR/nvm.sh\" && ${cmd}"
+    # NVM lives under /root - frontend build must run as root.
+    bash -lc "export NVM_DIR=\"/root/.nvm\" && [ -s \"\$NVM_DIR/nvm.sh\" ] && . \"\$NVM_DIR/nvm.sh\" && { nvm use --silent ${NODE_VERSION} || nvm install ${NODE_VERSION}; } && ${cmd}"
 }
 
 set_runtime_permissions() {
@@ -190,15 +202,35 @@ update_repo() {
 
 update_backend() {
     step "Installing backend dependencies and running migrations..."
-    COMPOSER_ALLOW_SUPERUSER=1 composer install --working-dir="$BACKEND_DIR" --no-interaction --prefer-dist
+    COMPOSER_ALLOW_SUPERUSER=1 composer install --working-dir="$BACKEND_DIR" --no-interaction --prefer-dist --optimize-autoloader
     run_as_www_data "cd '${PANEL_DIR}' && php app migrate"
     run_as_www_data "cd '${PANEL_DIR}' && php app module ensure pma" || true
+}
+
+warn_if_low_memory_for_build() {
+    local have needed
+    have="$(awk '/^(MemTotal|SwapTotal):/ { kb += $2 } END { print int(kb / 1024) }' /proc/meminfo 2>/dev/null || echo 0)"
+    needed=$((FRONTEND_BUILD_HEAP_MB + 1024))
+    if [ "${have:-0}" -gt 0 ] && [ "$have" -lt "$needed" ]; then
+        echo "WARNING: ${have} MB of RAM + swap; building the frontend needs about ${needed} MB." >&2
+        echo "         If the build is killed, add swap (e.g. a 4 GB swap file) and run again." >&2
+    fi
 }
 
 update_frontend() {
     step "Installing frontend dependencies and building frontend..."
     run_frontend_with_nvm "cd '${FRONTEND_DIR}' && pnpm install --frozen-lockfile=false"
-    run_frontend_with_nvm "cd '${FRONTEND_DIR}' && pnpm build"
+    warn_if_low_memory_for_build
+    run_frontend_with_nvm "cd '${FRONTEND_DIR}' && NODE_OPTIONS=--max-old-space-size=${FRONTEND_BUILD_HEAP_MB} pnpm build"
+    # The Next service (panel.bash) runs the standalone server, which needs these next to it.
+    if [ -f "${FRONTEND_DIR}/.next/standalone/server.js" ]; then
+        rm -rf "${FRONTEND_DIR}/.next/standalone/.next/static" "${FRONTEND_DIR}/.next/standalone/public"
+        cp -a "${FRONTEND_DIR}/.next/static" "${FRONTEND_DIR}/.next/standalone/.next/static"
+        cp -a "${FRONTEND_DIR}/public" "${FRONTEND_DIR}/.next/standalone/public"
+    fi
+    if [ -f "${MCP_DIR}/package.json" ] && [ -f "/etc/systemd/system/${MCP_SERVICE_NAME}.service" ]; then
+        run_frontend_with_nvm "cd '${MCP_DIR}' && pnpm install --frozen-lockfile=false && pnpm build"
+    fi
 }
 
 update_runner() {
@@ -359,10 +391,76 @@ ensure_nginx_proxy_buffers() {
     echo "Inserted proxy_buffer_size into ${site_file}"
 }
 
+# Move the backend from nginx + php-fpm to FrankenPHP (once), or restart it
+# so worker mode picks up the new code. If FrankenPHP does not come up the
+# old nginx config is restored, so the panel keeps running on php-fpm.
+setup_frankenphp_backend() {
+    local lib="${PANEL_DIR}/installer/source/lib/frankenphp.bash"
+    local migrated=0 snapshot
+    if [ "$FEATHERPANEL_BACKEND" = "fpm" ]; then
+        echo "FEATHERPANEL_BACKEND=fpm: leaving the php-fpm backend as it is."
+        return 0
+    fi
+    if [ ! -f "$lib" ]; then
+        echo "No FrankenPHP installer library in this panel version; skipping." >&2
+        return 0
+    fi
+    # shellcheck source=/dev/null
+    . "$lib"
+
+    step "Setting up the FrankenPHP backend (worker mode, Mercure, OPcache)..."
+    if ! (fp_setup_backend "$BACKEND_DIR"); then
+        echo "FrankenPHP setup failed; the backend stays on its current setup." >&2
+        return 0
+    fi
+
+    snapshot="${NGINX_SITE_FILE}.bak.pre-frankenphp-update"
+    [ -f "$NGINX_SITE_FILE" ] && cp -a "$NGINX_SITE_FILE" "$snapshot"
+
+    if [ -f "$NGINX_SITE_FILE" ] && grep -Eq "listen[[:space:]]+(127\.0\.0\.1:)?${FP_BACKEND_PORT}[[:space:];]" "$NGINX_SITE_FILE"; then
+        fp_strip_nginx_fpm_backend "$NGINX_SITE_FILE"
+        migrated=1
+    fi
+    fp_ensure_nginx_mercure_location "$NGINX_SITE_FILE"
+    if ! nginx -t; then
+        echo "nginx rejected the updated config, restoring the previous one." >&2
+        restore_nginx_backup "$snapshot"
+        return 0
+    fi
+    # nginx must release port ${FP_BACKEND_PORT} before FrankenPHP binds it.
+    if [ "$migrated" -eq 1 ]; then
+        systemctl restart nginx
+    fi
+
+    if ! (fp_start_backend); then
+        if [ "$migrated" -eq 1 ]; then
+            echo "FrankenPHP did not start: rolling back to nginx + php-fpm." >&2
+            # shellcheck disable=SC2153 # FP_SERVICE_NAME comes from lib/frankenphp.bash
+            systemctl disable --now "${FP_SERVICE_NAME}.service" || true
+            restore_nginx_backup "$snapshot"
+            nginx -t && systemctl restart nginx
+        fi
+        echo "Backend left on the previous setup. Check: journalctl -u ${FP_SERVICE_NAME}" >&2
+        return 0
+    fi
+    if [ "$migrated" -eq 1 ]; then
+        echo "Backend moved to FrankenPHP. php-fpm is no longer used by FeatherPanel;"
+        echo "disable it if nothing else needs it: systemctl disable --now 'php*-fpm'"
+    fi
+}
+
+restore_nginx_backup() {
+    local backup="$1"
+    [ -f "$backup" ] || return 0
+    cp -a "$backup" "$NGINX_SITE_FILE"
+    echo "Restored ${NGINX_SITE_FILE} from ${backup}"
+}
+
 restart_services() {
     step "Restarting services (runner, frontend, nginx)..."
     systemctl restart "$RUNNER_SERVICE_NAME" || true
     systemctl restart "$NEXT_SERVICE_NAME" || true
+    systemctl restart "$MCP_SERVICE_NAME" 2>/dev/null || true
     ensure_nginx_webmail_location
     ensure_nginx_proxy_buffers
     nginx -t && systemctl restart nginx
@@ -376,6 +474,7 @@ main() {
     chown -R root:root "$PANEL_DIR"
     set_runtime_permissions
     update_backend
+    setup_frankenphp_backend
     update_frontend
     update_runner
     restart_services

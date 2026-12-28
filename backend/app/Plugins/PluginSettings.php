@@ -42,59 +42,102 @@ class PluginSettings extends PluginDB
         self::validateInput($identifier, $key);
 
         $conn = Database::getPdoConnection();
-        $conn->beginTransaction();
+        $maxAttempts = 3;
 
-        try {
-            // Check if setting already exists
-            $stmt = $conn->prepare('
-					SELECT id 	
-					FROM featherpanel_addons_settings 
-					WHERE identifier = :identifier 
-					AND `key` = :key
-					LIMIT 1
-				');
+        for ($attempt = 1; $attempt <= $maxAttempts; ++$attempt) {
+            // Join a transaction the caller already opened instead of failing on it, and never
+            // roll it back or commit it here: that belongs to the caller.
+            $joinedTransaction = $conn->inTransaction();
 
-            $stmt->execute([
-                ':identifier' => self::sanitizeInput($identifier),
-                ':key' => self::sanitizeInput($key),
-            ]);
+            try {
+                if (!$joinedTransaction) {
+                    $conn->beginTransaction();
+                }
 
-            $exists = $stmt->fetch(\PDO::FETCH_ASSOC);
-            // Store raw string values: JSON and other structured settings must not pass through
-            // htmlspecialchars() (used by sanitizeInput), or quotes become entities and break decode.
-            // Identifier/key are still validated; PDO parameters prevent SQL injection on the value.
-            $value = $settings['value'] ?? '';
-            if (!is_string($value)) {
-                $value = (string) $value;
+                // Check if setting already exists. A concurrent transaction may update
+                // the row after this snapshot read, so MariaDB can reject the later UPDATE
+                // with ER_CHECKREAD (1020) when innodb_snapshot_isolation is enabled.
+                $stmt = $conn->prepare('
+                    SELECT id
+                    FROM featherpanel_addons_settings
+                    WHERE identifier = :identifier
+                    AND `key` = :key
+                    LIMIT 1
+                ');
+
+                $stmt->execute([
+                    ':identifier' => self::sanitizeInput($identifier),
+                    ':key' => self::sanitizeInput($key),
+                ]);
+
+                $exists = $stmt->fetch(\PDO::FETCH_ASSOC);
+                // Store raw string values: JSON and other structured settings must not pass through
+                // htmlspecialchars() (used by sanitizeInput), or quotes become entities and break decode.
+                // Identifier/key are still validated; PDO parameters prevent SQL injection on the value.
+                $value = $settings['value'] ?? '';
+                if (!is_string($value)) {
+                    $value = (string) $value;
+                }
+                if ($value === PluginSettingCrypto::MASK && PluginSettingCrypto::isSensitiveType(PluginSettingCrypto::fieldType($identifier, $key))) {
+                    if (!$joinedTransaction) {
+                        $conn->rollBack();
+                    }
+
+                    return;
+                }
+
+                $value = PluginSettingCrypto::encryptIfSensitive($identifier, $key, $value);
+
+                if ($exists) {
+                    $stmt = $conn->prepare("
+                        UPDATE featherpanel_addons_settings
+                        SET value = :value,
+                            date = CURRENT_TIMESTAMP,
+                            deleted = 'false'
+                        WHERE identifier = :identifier
+                        AND `key` = :key
+                    ");
+                } else {
+                    $stmt = $conn->prepare("
+                        INSERT INTO featherpanel_addons_settings
+                        (identifier, `key`, value, locked, deleted, date)
+                        VALUES (:identifier, :key, :value, 'false', 'false', CURRENT_TIMESTAMP)
+                    ");
+                }
+
+                $stmt->execute([
+                    ':identifier' => $identifier,
+                    ':key' => $key,
+                    ':value' => $value,
+                ]);
+
+                if (!$joinedTransaction) {
+                    $conn->commit();
+                }
+
+                return;
+            } catch (\PDOException $e) {
+                if (!$joinedTransaction && $conn->inTransaction()) {
+                    $conn->rollBack();
+                }
+
+                // MariaDB already rolled back the whole transaction on 1020, so inside a
+                // caller's transaction the error is passed on for the caller to retry.
+                if (!$joinedTransaction && $attempt < $maxAttempts && self::isRecordChangedError($e)) {
+                    // Start a fresh transaction so the next SELECT sees the latest committed row.
+                    usleep(10000 * $attempt);
+
+                    continue;
+                }
+
+                throw new \PDOException('Failed to set setting: ' . $e->getMessage(), (int) $e->getCode(), $e);
+            } catch (\Throwable $e) {
+                if (!$joinedTransaction && $conn->inTransaction()) {
+                    $conn->rollBack();
+                }
+
+                throw $e;
             }
-
-            if ($exists) {
-                $stmt = $conn->prepare("
-						UPDATE featherpanel_addons_settings 
-						SET value = :value, 
-							date = CURRENT_TIMESTAMP,
-							deleted = 'false'
-						WHERE identifier = :identifier 
-						AND `key` = :key
-					");
-            } else {
-                $stmt = $conn->prepare("
-						INSERT INTO featherpanel_addons_settings 
-						(identifier, `key`, value, locked, deleted, date) 
-						VALUES (:identifier, :key, :value, 'false', 'false', CURRENT_TIMESTAMP)
-					");
-            }
-
-            $stmt->execute([
-                ':identifier' => $identifier,
-                ':key' => $key,
-                ':value' => $value,
-            ]);
-
-            $conn->commit();
-        } catch (\PDOException $e) {
-            $conn->rollBack();
-            throw new \PDOException('Failed to set setting: ' . $e->getMessage());
         }
     }
 
@@ -117,26 +160,45 @@ class PluginSettings extends PluginDB
         self::validateInput($identifier, $key);
 
         $conn = Database::getPdoConnection();
-        $conn->beginTransaction();
+        $joinedTransaction = $conn->inTransaction();
 
         try {
+            if (!$joinedTransaction) {
+                $conn->beginTransaction();
+            }
+
             $stmt = $conn->prepare("
-					UPDATE featherpanel_addons_settings 
-					SET deleted = 'true',
-						date = CURRENT_TIMESTAMP
-					WHERE identifier = :identifier 
-					AND `key` = :key
-				");
+                UPDATE featherpanel_addons_settings
+                SET deleted = 'true',
+                    date = CURRENT_TIMESTAMP
+                WHERE identifier = :identifier
+                AND `key` = :key
+            ");
 
             $stmt->execute([
                 ':identifier' => self::sanitizeInput($identifier),
                 ':key' => self::sanitizeInput($key),
             ]);
 
-            $conn->commit();
+            if (!$joinedTransaction) {
+                $conn->commit();
+            }
         } catch (\PDOException $e) {
-            $conn->rollBack();
-            throw new \PDOException('Failed to delete setting: ' . $e->getMessage());
+            if (!$joinedTransaction && $conn->inTransaction()) {
+                $conn->rollBack();
+            }
+
+            throw new \PDOException(
+                'Failed to delete setting: ' . $e->getMessage(),
+                (int) $e->getCode(),
+                $e
+            );
+        } catch (\Throwable $e) {
+            if (!$joinedTransaction && $conn->inTransaction()) {
+                $conn->rollBack();
+            }
+
+            throw $e;
         }
     }
 
@@ -174,7 +236,7 @@ class PluginSettings extends PluginDB
 
             $result = $stmt->fetch(\PDO::FETCH_ASSOC);
 
-            return $result ? $result['value'] : null;
+            return $result ? PluginSettingCrypto::decryptValue((string) $result['value']) : null;
         } catch (\PDOException $e) {
             throw new \PDOException('Failed to get setting: ' . $e->getMessage());
         }
@@ -212,6 +274,78 @@ class PluginSettings extends PluginDB
         } catch (\PDOException $e) {
             throw new \PDOException('Failed to get settings: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Get the stored settings of a plugin as a key => value map.
+     *
+     * @param string $identifier The identifier of the plugin
+     *
+     * @throws \PDOException If database operation fails
+     *
+     * @return array<string, string>
+     */
+    public static function getSettingValues(string $identifier): array
+    {
+        $values = [];
+        foreach (self::getSettings($identifier) as $row) {
+            if (isset($row['key'])) {
+                $values[(string) $row['key']] = PluginSettingCrypto::decryptValue((string) ($row['value'] ?? ''));
+            }
+        }
+
+        return $values;
+    }
+
+    /**
+     * Save the `default` of every setting declared in conf.yml that is not stored yet.
+     *
+     * Existing values are never overwritten, so this is safe to call on install,
+     * on update and when the admin settings page is opened.
+     *
+     * @param string $identifier The identifier of the plugin
+     * @param array|null $schema The `config:` block of conf.yml (loaded from the plugin when null)
+     *
+     * @throws \PDOException If database operation fails
+     *
+     * @return array<string, string> The defaults that were saved
+     */
+    public static function applyDefaults(string $identifier, ?array $schema = null): array
+    {
+        if ($schema === null) {
+            $schema = PluginConfig::getPluginRequiredAdminConfig($identifier);
+        }
+
+        $missing = PluginSettingsSchema::missingDefaults($schema, array_keys(self::getSettingValues($identifier)));
+        foreach ($missing as $key => $value) {
+            self::setSettings($identifier, $key, ['value' => $value]);
+        }
+
+        return $missing;
+    }
+
+    /**
+     * Permanently remove every setting row for a plugin (used by clean uninstall).
+     */
+    public static function deleteAllSettings(string $identifier): int
+    {
+        self::validateInput($identifier);
+
+        $conn = Database::getPdoConnection();
+        $stmt = $conn->prepare('DELETE FROM featherpanel_addons_settings WHERE identifier = :identifier');
+        $stmt->execute([':identifier' => self::sanitizeInput($identifier)]);
+
+        return $stmt->rowCount();
+    }
+
+    /**
+     * Check whether a PDO error is MariaDB/MySQL ER_CHECKREAD (1020).
+     *
+     * @param \PDOException $exception The database exception
+     */
+    private static function isRecordChangedError(\PDOException $exception): bool
+    {
+        return isset($exception->errorInfo[1]) && (int) $exception->errorInfo[1] === 1020;
     }
 
     /**

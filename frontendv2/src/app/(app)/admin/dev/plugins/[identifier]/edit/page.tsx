@@ -32,8 +32,10 @@ import { EmptyState } from '@/components/featherui/EmptyState';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { useDeveloperMode } from '@/hooks/useDeveloperMode';
 import { toast } from 'sonner';
-import { Code, ArrowLeft, Save, Loader2, Lock } from 'lucide-react';
+import { Code, ArrowLeft, Save, Loader2, Lock, LayoutTemplate } from 'lucide-react';
 import { safeBack } from '@/lib/safe-back';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
 
 interface DependencyItem {
     type: 'php' | 'php-ext' | 'plugin';
@@ -76,6 +78,7 @@ export default function EditPluginPage() {
     const { isDeveloperModeEnabled, loading: developerModeLoading } = useDeveloperMode();
     const [loading, setLoading] = useState(false);
     const [loadingPlugin, setLoadingPlugin] = useState(true);
+    const [hasBuilder, setHasBuilder] = useState(false);
 
     const [form, setForm] = useState<EditPluginData>({
         identifier: '',
@@ -88,6 +91,7 @@ export default function EditPluginPage() {
         dependencies: [],
         requiredConfigs: [],
     });
+    const { dirty: unsaved, markClean, restore: restoreForm } = useFormBaseline(form);
 
     const pluginFlags = [
         'hasInstallScript',
@@ -148,6 +152,7 @@ export default function EditPluginPage() {
                     return { type: type as 'php' | 'php-ext' | 'plugin', value: value || '' };
                 });
 
+                setHasBuilder(Boolean(plugin.has_builder));
                 setForm({
                     identifier: plugin.identifier || identifier,
                     name: plugin.name || '',
@@ -170,6 +175,7 @@ export default function EditPluginPage() {
                               }))
                             : [],
                 });
+                markClean();
             } else {
                 toast.error(
                     getApiErrorMessageFromPayload(response.data, t, 'admin.dev.plugins.edit.messages.load_failed'),
@@ -183,7 +189,7 @@ export default function EditPluginPage() {
         } finally {
             setLoadingPlugin(false);
         }
-    }, [identifier, router, t]);
+    }, [identifier, router, t, markClean]);
 
     useEffect(() => {
         if (isDeveloperModeEnabled === true) {
@@ -248,7 +254,7 @@ export default function EditPluginPage() {
 
     if (isDeveloperModeEnabled === false) {
         return (
-            <div className='mx-auto max-w-4xl px-4 py-8'>
+            <div className='max-w-4xl pb-20'>
                 <EmptyState
                     title={t('admin.dev.developerModeRequired')}
                     description={t('admin.dev.developerModeDescription')}
@@ -274,16 +280,29 @@ export default function EditPluginPage() {
     return (
         <>
             <WidgetRenderer widgets={getWidgets('admin-dev-plugins-edit', 'top-of-page')} />
-            <div className='mx-auto max-w-4xl px-4 py-8'>
+            <div className='max-w-4xl pb-20'>
                 <PageHeader
                     title={t('admin.dev.plugins.edit.title')}
                     description={t('admin.dev.plugins.edit.description')}
                     icon={Code}
                     actions={
-                        <Button variant='outline' onClick={() => safeBack(router)}>
-                            <ArrowLeft className='mr-2 h-4 w-4' />
-                            {t('common.back')}
-                        </Button>
+                        <div className='flex gap-2'>
+                            {hasBuilder && (
+                                <Button
+                                    variant='outline'
+                                    onClick={() =>
+                                        router.push(`/admin/builder?plugin=${encodeURIComponent(identifier)}`)
+                                    }
+                                >
+                                    <LayoutTemplate className='mr-2 h-4 w-4' />
+                                    {t('admin.dev.plugin_builder.actions.open')}
+                                </Button>
+                            )}
+                            <Button variant='outline' onClick={() => safeBack(router)}>
+                                <ArrowLeft className='mr-2 h-4 w-4' />
+                                {t('common.back')}
+                            </Button>
+                        </div>
                     }
                 />
 
@@ -299,7 +318,7 @@ export default function EditPluginPage() {
                         <div className='space-y-6'>
                             <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
                                 <div>
-                                    <Label className='mb-2 block text-sm font-semibold'>
+                                    <Label className='mb-1.5 block text-sm font-medium'>
                                         {t('admin.dev.plugins.create.name')} *
                                     </Label>
                                     <Input
@@ -310,7 +329,7 @@ export default function EditPluginPage() {
                                     />
                                 </div>
                                 <div>
-                                    <Label className='mb-2 block text-sm font-semibold'>
+                                    <Label className='mb-1.5 block text-sm font-medium'>
                                         {t('admin.dev.plugins.create.identifier')}
                                     </Label>
                                     <Input value={form.identifier} disabled className='bg-muted lowercase' />
@@ -321,7 +340,7 @@ export default function EditPluginPage() {
                             </div>
 
                             <div>
-                                <Label className='mb-2 block text-sm font-semibold'>
+                                <Label className='mb-1.5 block text-sm font-medium'>
                                     {t('admin.dev.plugins.create.description')}
                                 </Label>
                                 <Textarea
@@ -334,7 +353,7 @@ export default function EditPluginPage() {
 
                             <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
                                 <div>
-                                    <Label className='mb-2 block text-sm font-semibold'>
+                                    <Label className='mb-1.5 block text-sm font-medium'>
                                         {t('admin.dev.plugins.create.version')}
                                     </Label>
                                     <Input
@@ -344,7 +363,7 @@ export default function EditPluginPage() {
                                     />
                                 </div>
                                 <div>
-                                    <Label className='mb-2 block text-sm font-semibold'>
+                                    <Label className='mb-1.5 block text-sm font-medium'>
                                         {t('admin.dev.plugins.create.target')}
                                     </Label>
                                     <Select
@@ -426,7 +445,7 @@ export default function EditPluginPage() {
                                             >
                                                 {availableFlag}
                                                 {flag !== availableFlag && form.flags.includes(availableFlag)
-                                                    ? ' (already selected)'
+                                                    ? t('ui.admin.dev.plugins.edit.alreadySelected')
                                                     : ''}
                                             </option>
                                         ))}
@@ -623,7 +642,7 @@ export default function EditPluginPage() {
 
                                     <div className='grid grid-cols-1 gap-3 md:grid-cols-2'>
                                         <div>
-                                            <Label className='mb-1 block text-xs font-medium'>
+                                            <Label className='mb-1.5 block text-sm font-medium'>
                                                 {t('admin.dev.plugins.create.field_name')} *
                                             </Label>
                                             <Input
@@ -638,7 +657,7 @@ export default function EditPluginPage() {
                                             />
                                         </div>
                                         <div>
-                                            <Label className='mb-1 block text-xs font-medium'>
+                                            <Label className='mb-1.5 block text-sm font-medium'>
                                                 {t('admin.dev.plugins.create.display_name')} *
                                             </Label>
                                             <Input
@@ -651,7 +670,7 @@ export default function EditPluginPage() {
                                                     };
                                                     setForm((prev) => ({ ...prev, requiredConfigs: newConfigs }));
                                                 }}
-                                                placeholder='API Key'
+                                                placeholder={t('ui.admin.dev.plugins.edit.aPIKey')}
                                                 className='text-sm'
                                             />
                                         </div>
@@ -659,7 +678,7 @@ export default function EditPluginPage() {
 
                                     <div className='grid grid-cols-1 gap-3 md:grid-cols-2'>
                                         <div>
-                                            <Label className='mb-1 block text-xs font-medium'>
+                                            <Label className='mb-1.5 block text-sm font-medium'>
                                                 {t('admin.dev.plugins.create.field_type')}
                                             </Label>
                                             <Select
@@ -682,7 +701,7 @@ export default function EditPluginPage() {
                                             </Select>
                                         </div>
                                         <div>
-                                            <Label className='mb-1 block text-xs font-medium'>
+                                            <Label className='mb-1.5 block text-sm font-medium'>
                                                 {t('admin.dev.plugins.create.default_value')}
                                             </Label>
                                             <Input
@@ -702,7 +721,7 @@ export default function EditPluginPage() {
                                     </div>
 
                                     <div>
-                                        <Label className='mb-1 block text-xs font-medium'>
+                                        <Label className='mb-1.5 block text-sm font-medium'>
                                             {t('admin.dev.plugins.create.description')}
                                         </Label>
                                         <Textarea
@@ -723,7 +742,7 @@ export default function EditPluginPage() {
 
                                     <div className='grid grid-cols-1 gap-3 md:grid-cols-2'>
                                         <div>
-                                            <Label className='mb-1 block text-xs font-medium'>
+                                            <Label className='mb-1.5 block text-sm font-medium'>
                                                 {t('admin.dev.plugins.create.validation_regex')}
                                             </Label>
                                             <Input
@@ -744,7 +763,7 @@ export default function EditPluginPage() {
                                             />
                                         </div>
                                         <div>
-                                            <Label className='mb-1 block text-xs font-medium'>
+                                            <Label className='mb-1.5 block text-sm font-medium'>
                                                 {t('admin.dev.plugins.create.validation_message')}
                                             </Label>
                                             <Input
@@ -827,6 +846,16 @@ export default function EditPluginPage() {
                 </form>
             </div>
             <WidgetRenderer widgets={getWidgets('admin-dev-plugins-edit', 'bottom-of-page')} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={loading}
+                onSave={() => void updatePlugin()}
+                onDiscard={() => {
+                    const saved = restoreForm();
+                    if (saved) setForm(saved);
+                }}
+            />
         </>
     );
 }

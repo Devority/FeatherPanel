@@ -24,11 +24,14 @@ use App\Chat\Activity;
 use App\Helpers\UUIDUtils;
 use App\Helpers\ApiResponse;
 use App\Config\ConfigInterface;
+use App\Helpers\OAuthStateCookie;
 use App\Helpers\PanelIpBlockGuard;
 use App\CloudFlare\CloudFlareRealIP;
 use App\Helpers\EmailDomainValidator;
+use App\Services\Webhooks\WebhookPayloads;
 use App\Helpers\AbuseIPDBRegistrationGuard;
 use App\Helpers\UserDeviceRegistrationGuard;
+use App\Services\Webhooks\WebhookDispatcher;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\RedirectResponse;
@@ -39,6 +42,9 @@ class DiscordController
      * Initiate Discord OAuth login.
      * GET /api/user/auth/discord/login.
      */
+    /** Binds Discord hand-off tokens to the browser that finished the callback. */
+    private const HANDOFF_COOKIE = 'fp_discord_handoff';
+
     public function login(Request $request): RedirectResponse
     {
         return $this->startDiscordFlow($request);
@@ -77,7 +83,7 @@ class DiscordController
 
         // Validate state
         $cachedState = $state ? Cache::get('discord_oauth_state_' . $state) : null;
-        if (!$state || $cachedState === null) {
+        if (!$state || $cachedState === null || !OAuthStateCookie::matches($request, $state)) {
             return new RedirectResponse('/auth/login?error=invalid_state');
         }
 
@@ -142,7 +148,8 @@ class DiscordController
         $discordUsername = $discordUser['username'] ?? '';
         $discordDiscriminator = $discordUser['discriminator'] ?? '0000';
         $discordName = $discordUsername . '#' . $discordDiscriminator;
-        $discordEmail = $discordUser['email'] ?? '';
+        // Only an address Discord has confirmed may be used to find or create panel accounts
+        $discordEmail = self::verifiedEmail($discordUser);
 
         if ($isLinkFlow) {
             return $this->completeAccountLink(
@@ -167,7 +174,7 @@ class DiscordController
             );
         }
 
-        // Discord OAuth proves email ownership auto-link and log in existing accounts
+        // Discord confirmed this address (see verifiedEmail) so it can sign in the matching account
         if (!empty($discordEmail) && filter_var($discordEmail, FILTER_VALIDATE_EMAIL)) {
             $emailUser = User::getUserByEmail($discordEmail);
             if ($emailUser !== null && ($emailUser['deleted'] ?? 'false') !== 'true') {
@@ -195,10 +202,11 @@ class DiscordController
                 'discord_username' => $discordUsername,
                 'discord_name' => $discordName,
                 'discord_email' => $discordEmail,
+                'discord_email_verified' => $discordEmail !== '',
                 'is_registration' => true,
             ], 10);
 
-            return new RedirectResponse('/auth/register?discord_link_token=' . $tempToken);
+            return $this->handoffRedirect('/auth/register?discord_link_token=' . $tempToken, $tempToken);
         }
 
         // Registration is disabled or a matching account already exists link to existing account
@@ -213,15 +221,18 @@ class DiscordController
             'discord_email' => $discordEmail,
         ], 10);
 
-        return new RedirectResponse('/auth/login?discord_link_token=' . $tempToken);
+        return $this->handoffRedirect('/auth/login?discord_link_token=' . $tempToken, $tempToken);
     }
 
     /**
      * Authenticate user with Discord token.
      * Called by LoginController to complete Discord login.
      */
-    public function authenticateWithToken(string $token): ?array
+    public function authenticateWithToken(string $token, ?Request $request = null): ?array
     {
+        if ($request !== null && !OAuthStateCookie::matches($request, $token, self::HANDOFF_COOKIE)) {
+            return null;
+        }
         $data = Cache::get('discord_login_token_' . $token);
         if (!$data) {
             return null;
@@ -265,12 +276,12 @@ class DiscordController
         $usernameOrEmail = $data['username_or_email'] ?? $data['email'] ?? '';
         $password = $data['password'] ?? '';
 
-        if (empty($token) || empty($usernameOrEmail) || empty($password)) {
+        if (empty($token) || empty($usernameOrEmail) || empty($password) || !is_string($token) || !is_string($usernameOrEmail) || !is_string($password)) {
             return ApiResponse::error('Missing required fields', 'MISSING_REQUIRED_FIELDS', 400);
         }
 
         // Get pending Discord data
-        $pendingData = Cache::get('discord_link_token_' . $token);
+        $pendingData = OAuthStateCookie::matches($request, $token, self::HANDOFF_COOKIE) ? Cache::get('discord_link_token_' . $token) : null;
         if (!$pendingData) {
             return ApiResponse::error('Invalid or expired link token', 'INVALID_TOKEN', 400);
         }
@@ -287,9 +298,10 @@ class DiscordController
             return ApiResponse::error('Invalid username/email or password', 'INVALID_CREDENTIALS', 401);
         }
 
-        if (!password_verify($password, $user['password'])) {
+        if (!\App\Helpers\PasswordHasher::verify($password, (string) $user['password'])) {
             return ApiResponse::error('Invalid username/email or password', 'INVALID_CREDENTIALS', 401);
         }
+        \App\Helpers\PasswordHasher::upgradeAfterLogin($user, $password);
 
         // Check if Discord ID is already linked to another account
         $existingLinkedUser = $this->findUserByDiscordId($pendingData['discord_id']);
@@ -328,6 +340,10 @@ class DiscordController
             return ApiResponse::error('Unauthorized', 'UNAUTHORIZED', 401);
         }
 
+        if (!empty($user['id']) && SsoController::isLastLoginMethod($user, 'discord')) {
+            return ApiResponse::error('Set a password or link another provider before removing your last sign-in method', 'SSO_LAST_LOGIN_METHOD', 409);
+        }
+
         // Unlink Discord account
         $updated = User::updateUser($user['uuid'], [
             'discord_oauth2_id' => null,
@@ -360,7 +376,7 @@ class DiscordController
             return ApiResponse::error('Missing registration token', 'MISSING_TOKEN', 400);
         }
 
-        $cached = Cache::get('discord_link_token_' . $token);
+        $cached = OAuthStateCookie::matches($request, $token, self::HANDOFF_COOKIE) ? Cache::get('discord_link_token_' . $token) : null;
         if (!$cached || !is_array($cached)) {
             return ApiResponse::error('Invalid or expired registration token', 'INVALID_TOKEN', 400);
         }
@@ -383,10 +399,10 @@ class DiscordController
         if ($existingUser !== null) {
             Cache::forget('discord_link_token_' . $token);
 
-            return (new LoginController())->completeLogin($existingUser);
+            return (new LoginController())->completeExternalLogin($existingUser);
         }
 
-        if (!empty($cached['discord_email']) && filter_var($cached['discord_email'], FILTER_VALIDATE_EMAIL)) {
+        if (($cached['discord_email_verified'] ?? false) === true && !empty($cached['discord_email']) && filter_var($cached['discord_email'], FILTER_VALIDATE_EMAIL)) {
             $emailUser = User::getUserByEmail($cached['discord_email']);
             if ($emailUser !== null && ($emailUser['deleted'] ?? 'false') !== 'true') {
                 $this->applyDiscordLink(
@@ -400,7 +416,7 @@ class DiscordController
                 Cache::forget('discord_link_token_' . $token);
                 $linkedUser = User::getUserByUuid($emailUser['uuid']);
 
-                return (new LoginController())->completeLogin($linkedUser ?? $emailUser);
+                return (new LoginController())->completeExternalLogin($linkedUser ?? $emailUser);
             }
         }
 
@@ -408,7 +424,7 @@ class DiscordController
             $cached['discord_id'],
             $cached['discord_username'],
             $cached['discord_name'],
-            $cached['discord_email'],
+            ($cached['discord_email_verified'] ?? false) === true ? (string) $cached['discord_email'] : '',
             $cached['discord_access_token']
         );
 
@@ -428,7 +444,26 @@ class DiscordController
 
         $loginController = new LoginController();
 
-        return $loginController->completeLogin($newUser);
+        return $loginController->completeExternalLogin($newUser);
+    }
+
+    /**
+     * The Discord account email, but only when Discord reports it as confirmed.
+     *
+     * @param array<string, mixed> $discordUser Response of GET /users/@me
+     */
+    public static function verifiedEmail(array $discordUser): string
+    {
+        if (($discordUser['verified'] ?? false) !== true) {
+            return '';
+        }
+        $email = $discordUser['email'] ?? '';
+        if (!is_string($email)) {
+            return '';
+        }
+        $email = trim($email);
+
+        return filter_var($email, FILTER_VALIDATE_EMAIL) ? $email : '';
     }
 
     /**
@@ -517,7 +552,7 @@ class DiscordController
 
         $uuid = UUIDUtils::generateV4();
         $password = bin2hex(random_bytes(32));
-        $hashedPassword = password_hash($password, PASSWORD_BCRYPT);
+        $hashedPassword = \App\Helpers\PasswordHasher::hash($password);
         $ip = CloudFlareRealIP::getRealIP();
 
         if (PanelIpBlockGuard::isBlocked($ip)) {
@@ -598,11 +633,16 @@ class DiscordController
             'context' => 'User registered via Discord OAuth',
             'ip_address' => $ip,
         ]);
+        WebhookDispatcher::dispatch('user.created', static fn (): array => [
+            'user' => WebhookPayloads::user(User::getUserByUuid($uuid)),
+            'source' => 'discord',
+            'actor' => null,
+        ]);
 
         // Send first-user role promotion if applicable
         $createdUser = User::getUserByUuid($uuid);
         if ($createdUser && (int) $userId === 1) {
-            User::updateUser($uuid, ['role_id' => 4]);
+            User::updateUser($uuid, ['role_id' => \App\Helpers\RoleSafeguards::rootRoleId() ?? 4]);
             $createdUser = User::getUserByUuid($uuid);
         }
 
@@ -641,8 +681,10 @@ class DiscordController
         $redirectUri = urlencode(rtrim($app->getConfig()->getSetting(ConfigInterface::APP_URL, ''), '/') . '/api/user/auth/discord/callback');
         $scopes = urlencode('identify email');
         $url = "https://discord.com/api/oauth2/authorize?client_id={$clientId}&redirect_uri={$redirectUri}&response_type=code&scope={$scopes}&state={$state}";
+        $response = new RedirectResponse($url);
+        OAuthStateCookie::attach($response, $state);
 
-        return new RedirectResponse($url);
+        return $response;
     }
 
     private function completeAccountLink(
@@ -706,6 +748,18 @@ class DiscordController
         return null;
     }
 
+    /**
+     * Redirect with a hand-off token that only works in this browser, so a link
+     * containing it cannot be used to sign someone else in or link an account.
+     */
+    private function handoffRedirect(string $url, string $token): RedirectResponse
+    {
+        $response = new RedirectResponse($url);
+        OAuthStateCookie::attach($response, $token, self::HANDOFF_COOKIE);
+
+        return $response;
+    }
+
     private function createDiscordLoginRedirect(
         array $user,
         string $discordId,
@@ -724,7 +778,7 @@ class DiscordController
             'discord_name' => $discordName,
         ], 5);
 
-        return new RedirectResponse('/auth/login?discord_token=' . $tempToken);
+        return $this->handoffRedirect('/auth/login?discord_token=' . $tempToken, $tempToken);
     }
 
     private function applyDiscordLink(

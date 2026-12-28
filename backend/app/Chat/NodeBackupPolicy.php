@@ -191,7 +191,7 @@ class NodeBackupPolicy
             $pdo->beginTransaction();
             $fields = array_keys($insert);
             $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-            $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+            $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
             $stmt = $pdo->prepare($sql);
             if (!$stmt->execute($insert)) {
                 $pdo->rollBack();
@@ -552,8 +552,12 @@ class NodeBackupPolicy
         try {
             $pdo->beginTransaction();
             if ($data !== []) {
+                $data = Database::filterColumns(self::$table, $data);
+                if ($data === []) {
+                    return false;
+                }
                 $fields = array_keys($data);
-                $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+                $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
                 $params = $data;
                 $params['id'] = $id;
                 $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id');
@@ -648,6 +652,7 @@ class NodeBackupPolicy
         string $search = '',
         string $sortBy = 'id',
         string $sortOrder = 'DESC',
+        ?array $allowedNodeIds = null,
     ): array {
         $allowedSort = ['id', 'name', 'scope_type', 'mode', 'is_active', 'next_run_at', 'last_run_at', 'created_at'];
         if (!in_array($sortBy, $allowedSort, true)) {
@@ -670,6 +675,22 @@ class NodeBackupPolicy
         if ($search !== '') {
             $where[] = 'name LIKE :search';
             $params['search'] = '%' . $search . '%';
+        }
+        if ($allowedNodeIds !== null) {
+            $allowedNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedNodeIds === []) {
+                $where[] = '1=0';
+            } else {
+                $where[] = self::$table . ".scope_type = 'nodes'";
+                $where[] = 'EXISTS (SELECT 1 FROM ' . self::$nodesTable . ' visible_nodes WHERE visible_nodes.policy_id = ' . self::$table . '.id)';
+                $holders = [];
+                foreach ($allowedNodeIds as $index => $nodeId) {
+                    $key = 'visible_policy_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $where[] = 'NOT EXISTS (SELECT 1 FROM ' . self::$nodesTable . ' hidden_nodes WHERE hidden_nodes.policy_id = ' . self::$table . '.id AND hidden_nodes.node_id NOT IN (' . implode(',', $holders) . '))';
+            }
         }
         $whereSql = $where === [] ? '' : ' WHERE ' . implode(' AND ', $where);
 

@@ -28,6 +28,7 @@ use App\Chat\VmInstance;
 use App\Chat\VmTemplate;
 use App\Chat\VmInstanceIp;
 use App\Helpers\VmGateway;
+use App\Helpers\TeamAccess;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
 use App\Chat\VmInstanceActivity;
@@ -41,6 +42,9 @@ use Symfony\Component\HttpFoundation\Response;
 #[OA\Tag(name: 'User - VM Instances', description: 'User VM instance list, detail, status, power, console')]
 class VmUserInstanceController
 {
+    /** Legacy unrestricted ISO upload/fetch endpoints, replaced by the ISO library policy. */
+    private const LEGACY_ISO_ENDPOINTS = false;
+
     #[OA\Get(
         path: '/api/user/vm-instances',
         summary: 'List user VM instances',
@@ -91,11 +95,17 @@ class VmUserInstanceController
 
         // Get instances where user is a subuser
         $subuserInstanceIds = VmSubuser::getVmInstancesByUser($userId);
+        // VDS shared with a team the user belongs to count like subuser access.
+        $teamGrants = TeamAccess::vdsGrantsForUser($userId);
         $subuserInstances = [];
-        foreach ($subuserInstanceIds as $instanceId) {
-            $instance = VmInstance::getById($instanceId);
-            if ($instance) {
+        foreach (array_values(array_unique(array_merge($subuserInstanceIds, array_keys($teamGrants)))) as $instanceId) {
+            $instance = VmInstance::getById((int) $instanceId);
+            // System VDS are never shared through teams; subuser access keeps working as before.
+            if ($instance && (in_array((int) $instanceId, array_map('intval', $subuserInstanceIds), true) || !VmInstance::isSystem($instance))) {
                 $instance['is_subuser'] = true;
+                if (isset($teamGrants[(int) $instanceId])) {
+                    $instance['team_access'] = $teamGrants[(int) $instanceId]['teams'];
+                }
                 $subuserInstances[] = $instance;
             }
         }
@@ -180,12 +190,17 @@ class VmUserInstanceController
         $vmInstance['is_owner'] = $hasDbOwner && $ownerUuid === $user['uuid'];
 
         $subuser = null;
+        $teamGrant = null;
         if (!$vmInstance['is_owner']) {
             $subuser = VmSubuser::getSubuserByUserAndVmInstance((int) $user['id'], (int) $vmInstance['id']);
+            $teamGrant = TeamAccess::vdsGrant((int) $user['id'], (int) $vmInstance['id']);
         }
-        $vmInstance['is_subuser'] = $subuser !== null;
+        $vmInstance['is_subuser'] = $subuser !== null || $teamGrant !== null;
+        if ($teamGrant !== null) {
+            $vmInstance['team_access'] = $teamGrant['teams'];
+        }
 
-        $fullPerms = ['power', 'console', 'backup', 'activity.read', 'reinstall', 'settings'];
+        $fullPerms = ['power', 'console', 'backup', 'activity.read', 'reinstall', 'settings', 'snapshot', 'iso.upload', 'firewall', 'schedules'];
         $isPanelVmAdmin = PermissionHelper::hasPermission($user['uuid'], Permissions::ADMIN_VM_INSTANCES_VIEW)
             || PermissionHelper::hasPermission($user['uuid'], Permissions::ADMIN_VM_INSTANCES_EDIT)
             || PermissionHelper::hasPermission($user['uuid'], Permissions::ADMIN_VM_INSTANCES_DELETE);
@@ -194,7 +209,7 @@ class VmUserInstanceController
             $vmInstance['permissions'] = $fullPerms;
         } elseif ($vmInstance['is_subuser']) {
             $decoded = $subuser ? json_decode($subuser['permissions'] ?? '[]', true) : [];
-            $vmInstance['permissions'] = is_array($decoded) ? $decoded : [];
+            $vmInstance['permissions'] = array_values(array_unique(array_merge(is_array($decoded) ? $decoded : [], $teamGrant['permissions'] ?? [])));
         } elseif ($isPanelVmAdmin) {
             // Staff accessing /vds/:id (e.g. orphaned instance with no owner) match VmGateway API access.
             $vmInstance['permissions'] = $fullPerms;
@@ -205,6 +220,15 @@ class VmUserInstanceController
         $vmInstance['access_password'] = $vmInstance['is_owner']
             ? self::resolveAccessPassword($vmInstance)
             : null;
+
+        // `notes` carries the cloud-init credentials ({notes, ci_user, ci_password}).
+        // Subusers must only see the free-text note, never the guest password.
+        if (empty($vmInstance['is_owner']) && isset($vmInstance['notes'])) {
+            $decodedNotes = json_decode((string) $vmInstance['notes'], true);
+            $vmInstance['notes'] = is_array($decodedNotes)
+                ? (string) ($decodedNotes['notes'] ?? '')
+                : (string) $vmInstance['notes'];
+        }
         $vmInstance['assigned_ips'] = VmInstanceIp::getByInstanceId((int) $vmInstance['id']);
 
         return ApiResponse::success([
@@ -1209,6 +1233,12 @@ class VmUserInstanceController
             return ApiResponse::error('You do not have permission to change settings for this VM', 'PERMISSION_DENIED', 403);
         }
 
+        if (!self::LEGACY_ISO_ENDPOINTS) {
+            // Superseded by the ISO library policy (/isos/upload, /isos/url), which enforces the admin
+            // ISO mode, user storage, size, quota, URL allowlist and approval.
+            return ApiResponse::error('Custom ISOs are managed through the ISO library (Console actions → Mount ISO).', 'ISO_LIBRARY_REQUIRED', 410);
+        }
+
         $vmType = ($vmInstance['vm_type'] ?? 'qemu') === 'qemu' ? 'qemu' : 'lxc';
         if ($vmType !== 'qemu') {
             return ApiResponse::error('ISO mounting is only supported for QEMU VMs', 'ISO_NOT_SUPPORTED', 400);
@@ -1401,6 +1431,12 @@ class VmUserInstanceController
         }
         if (!VmGateway::hasVmPermission($user['uuid'], $id, 'settings')) {
             return ApiResponse::error('You do not have permission to change settings for this VM', 'PERMISSION_DENIED', 403);
+        }
+
+        if (!self::LEGACY_ISO_ENDPOINTS) {
+            // Superseded by the ISO library policy (/isos/upload, /isos/url), which enforces the admin
+            // ISO mode, user storage, size, quota, URL allowlist and approval.
+            return ApiResponse::error('Custom ISOs are managed through the ISO library (Console actions → Mount ISO).', 'ISO_LIBRARY_REQUIRED', 410);
         }
 
         $vmType = ($vmInstance['vm_type'] ?? 'qemu') === 'qemu' ? 'qemu' : 'lxc';
@@ -1907,6 +1943,9 @@ class VmUserInstanceController
     )]
     public function reinstall(Request $request, int $id): Response
     {
+        if (($reauth = \App\Services\Vm\VdsReauth::check($request, 'reinstall')) !== null) {
+            return $reauth;
+        }
         $user = $request->attributes->get('user');
         $instance = $request->attributes->get('vmInstance');
 
@@ -2030,7 +2069,25 @@ class VmUserInstanceController
             $data = ['status' => 'completed'];
             if ($type === 'reinstall' || $type === 'create') {
                 $data['status'] = 'active'; // Compatibility with existing frontend
-                $data['instance'] = VmInstance::getById($instanceId);
+                $instance = VmInstance::getById($instanceId);
+                if (is_array($instance)) {
+                    $isOwner = isset($instance['user_uuid'])
+                        && is_string($instance['user_uuid'])
+                        && hash_equals($instance['user_uuid'], (string) $user['uuid']);
+
+                    // Task polling must not bypass the redaction applied by the VM detail endpoint.
+                    $instance['access_password'] = $isOwner
+                        ? self::resolveAccessPassword($instance)
+                        : null;
+
+                    if (!$isOwner && isset($instance['notes'])) {
+                        $decodedNotes = json_decode((string) $instance['notes'], true);
+                        $instance['notes'] = is_array($decodedNotes)
+                            ? (string) ($decodedNotes['notes'] ?? '')
+                            : (string) $instance['notes'];
+                    }
+                }
+                $data['instance'] = $instance;
             }
 
             return ApiResponse::success($data, 'Task completed successfully', 200);

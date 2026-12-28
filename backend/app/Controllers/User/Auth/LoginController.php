@@ -31,6 +31,7 @@ use App\CloudFlare\CloudFlareRealIP;
 use App\Helpers\SessionCookieHelper;
 use App\Helpers\AccountLockoutHelper;
 use App\Plugins\Events\Events\AuthEvent;
+use App\Helpers\PasswordResetTokenHelper;
 use App\Helpers\TwoFactorChallengeHelper;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -99,20 +100,43 @@ class LoginController
 
         // Handle Discord OAuth login
         $discordToken = $data['discord_token'] ?? null;
+        if ($discordToken !== null && !is_string($discordToken)) {
+            return ApiResponse::error('Invalid or expired Discord token', 'INVALID_DISCORD_TOKEN', 400);
+        }
         if ($discordToken) {
             $discordController = new DiscordController();
-            $userInfo = $discordController->authenticateWithToken($discordToken);
+            $userInfo = $discordController->authenticateWithToken($discordToken, $request);
 
             if (!$userInfo) {
                 return ApiResponse::error('Invalid or expired Discord token', 'INVALID_DISCORD_TOKEN', 400);
             }
 
-            // Use existing login flow to set session and return user data
+            // Same ban, deletion and 2FA rules as every other sign-in method
+            return $this->completeExternalLogin($userInfo);
+        }
+
+        // Handle Google / GitHub / OIDC sign-in handoff (same ban, deletion and 2FA rules as password login)
+        $ssoLoginToken = $data['sso_login_token'] ?? null;
+        if ($ssoLoginToken !== null) {
+            $handoff = is_string($ssoLoginToken) ? SsoController::consumeHandoff($ssoLoginToken, $request) : null;
+            $userInfo = $handoff !== null ? User::getUserByUuid((string) $handoff['user_uuid']) : null;
+            if ($userInfo === null) {
+                return ApiResponse::error('Invalid or expired sign-in token', 'INVALID_SSO_LOGIN_TOKEN', 400);
+            }
+            $gate = $this->externalLoginGate($userInfo);
+            if ($gate !== null) {
+                return $gate;
+            }
+            SsoController::audit($userInfo['uuid'], 'sso_login', 'Signed in with ' . SsoController::label((string) $handoff['provider']));
+
             return $this->completeLogin($userInfo);
         }
 
         // Handle SSO token login
         $ssoToken = $data['sso_token'] ?? null;
+        if ($ssoToken !== null && !is_string($ssoToken)) {
+            return ApiResponse::error('Invalid or expired SSO token', 'INVALID_SSO_TOKEN', 400);
+        }
         if ($ssoToken) {
             $record = SsoToken::getValidToken($ssoToken);
             if ($record === null || !isset($record['user_uuid'])) {
@@ -131,7 +155,7 @@ class LoginController
         }
 
         if ($config->getSetting(ConfigInterface::TURNSTILE_ENABLED, 'false') == 'true') {
-            if (!isset($data['turnstile_token']) || trim($data['turnstile_token']) === '') {
+            if (!isset($data['turnstile_token']) || !is_scalar($data['turnstile_token']) || trim((string) $data['turnstile_token']) === '') {
                 return ApiResponse::error('Captcha token is required', 'CAPTCHA_TOKEN_REQUIRED');
             }
             if (!\App\Helpers\CaptchaHelper::validate($data['turnstile_token'], CloudFlareRealIP::getRealIP())) {
@@ -208,11 +232,11 @@ class LoginController
                 );
             }
 
-            // Run a dummy password_verify against a fixed bcrypt hash so that the
+            // Run a dummy password check against a fixed hash so that the
             // response timing for "unknown user" is close to the "wrong password"
             // path below, and return the same generic error/code in both cases
             // to avoid leaking whether an account exists (account enumeration).
-            password_verify($data['password'], '$2y$12$hKs6swAiRf/kPjRDC6xEWun.GMew67fz3jytWTurlD/p4Ag7xyCf6');
+            \App\Helpers\PasswordHasher::verify((string) $data['password'], \App\Helpers\PasswordHasher::timingDummyHash());
 
             return ApiResponse::error('Invalid username, email address, or password', 'INVALID_CREDENTIALS');
         }
@@ -253,7 +277,7 @@ class LoginController
             }
         }
 
-        if (!password_verify($data['password'], $userInfo['password'])) {
+        if (!\App\Helpers\PasswordHasher::verify((string) $data['password'], (string) $userInfo['password'])) {
             // Emit login failed event
             global $eventManager;
             if (isset($eventManager) && $eventManager !== null) {
@@ -276,8 +300,13 @@ class LoginController
         // Successful password check: clear any prior failure count for this account.
         AccountLockoutHelper::clear($lockoutId);
 
+        // Older hashes (for example bcrypt) are upgraded to the current algorithm in place.
+        if (\App\Helpers\PasswordHasher::upgradeAfterLogin($userInfo, (string) $data['password'])) {
+            $userInfo = User::getUserByUuid((string) $userInfo['uuid']) ?? $userInfo;
+        }
+
         $requiresEmailVerification = $config->getSetting(ConfigInterface::REGISTRATION_REQUIRE_EMAIL_VERIFICATION, 'false') === 'true';
-        $isEmailVerified = !isset($userInfo['mail_verify']) || $userInfo['mail_verify'] === null || trim((string) $userInfo['mail_verify']) === '';
+        $isEmailVerified = PasswordResetTokenHelper::isEmailVerified($userInfo['mail_verify'] ?? null);
         if ($requiresEmailVerification && !$isEmailVerified) {
             return ApiResponse::error('Email verification is required before login. Please verify your email first.', 'EMAIL_NOT_VERIFIED', 403);
         }
@@ -305,6 +334,48 @@ class LoginController
     }
 
     /**
+     * Finish a sign-in that was proven by another system (Discord, LDAP, ...).
+     *
+     * Applies the same ban, deletion and two-factor rules as the password form
+     * before a session is created.
+     */
+    public function completeExternalLogin(array $userInfo, ?string $redirectTo = null): Response
+    {
+        $gate = $this->externalLoginGate($userInfo);
+        if ($gate !== null) {
+            return $gate;
+        }
+
+        return $this->completeLogin($userInfo, $redirectTo);
+    }
+
+    /**
+     * Return an error response when the account may not sign in yet, or null to continue.
+     */
+    public function externalLoginGate(array $userInfo): ?Response
+    {
+        if (($userInfo['banned'] ?? 'false') === 'true') {
+            return ApiResponse::error('User is banned', 'USER_BANNED');
+        }
+        if (($userInfo['deleted'] ?? 'false') === 'true') {
+            return ApiResponse::error('Account is deleted', 'ACCOUNT_DELETED', 403);
+        }
+        if (($userInfo['two_fa_enabled'] ?? 'false') === 'true') {
+            $challenge = TwoFactorChallengeHelper::issue((string) $userInfo['uuid']);
+            if ($challenge === null) {
+                return ApiResponse::error('Two-factor authentication is temporarily unavailable. Please try again shortly.', '2FA_UNAVAILABLE', 503);
+            }
+
+            return ApiResponse::error('2FA required', 'TWO_FACTOR_REQUIRED', 401, [
+                'email' => $userInfo['email'],
+                'challenge' => $challenge,
+            ]);
+        }
+
+        return null;
+    }
+
+    /**
      * Complete login process - set session, log activity, emit event, and return user data.
      *
      * This method is public so that other authentication flows (e.g. OAuth/OIDC)
@@ -322,13 +393,20 @@ class LoginController
             $userInfo['deletion_mode'] = null;
         }
 
+        // Security center: panel IP allow list, then a heads-up email for a new sign-in IP.
+        $loginIp = CloudFlareRealIP::getRealIP();
+        if (!\App\Services\Security\SecurityPolicy::ipAllowed($userInfo, $loginIp)) {
+            return ApiResponse::error('Signing in from this IP address is not allowed', 'IP_NOT_ALLOWED', 403);
+        }
+        \App\Services\Security\SecurityPolicy::maybeSendNewLoginAlert($userInfo, $loginIp, $_SERVER['HTTP_USER_AGENT'] ?? null);
+
         // Session cookie requires a non-empty remember_token; older rows may have NULL/empty.
         $token = User::ensureRememberToken($userInfo['uuid'], $userInfo['remember_token'] ?? null);
         if ($token === false) {
             return ApiResponse::error('Remember token not set', 'REMEMBER_TOKEN_NOT_SET');
         }
         $userInfo['remember_token'] = $token;
-        SessionCookieHelper::set($token, time() + 60 * 60 * 24 * 30);
+        SessionCookieHelper::startSession($userInfo, $token, time() + 60 * 60 * 24 * 30);
         User::updateUser($userInfo['uuid'], ['last_ip' => CloudFlareRealIP::getRealIP()]);
         UserDeviceTracker::trackFromGlobals($userInfo);
 
@@ -351,7 +429,7 @@ class LoginController
         }
 
         // Unset stuff thats dangerous
-        unset($userInfo['password']);
+        $userInfo = User::stripSensitiveFields($userInfo);
 
         if ($app->isDemoMode()) {
             $userInfo['first_ip'] = $app->getIPIntoFBIFormat();

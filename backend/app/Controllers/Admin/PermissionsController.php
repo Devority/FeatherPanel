@@ -19,9 +19,11 @@ namespace App\Controllers\Admin;
 
 use App\Permissions;
 use App\Chat\Activity;
+use App\Chat\Database;
 use App\Chat\Permission;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
+use App\Helpers\RoleSafeguards;
 use App\Helpers\PermissionHelper;
 use App\CloudFlare\CloudFlareRealIP;
 use Symfony\Component\HttpFoundation\Request;
@@ -245,7 +247,7 @@ class PermissionsController
     public function create(Request $request): Response
     {
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
         $requiredFields = ['role_id', 'permission'];
@@ -267,6 +269,33 @@ class PermissionsController
         if (strlen($data['permission']) < 2 || strlen($data['permission']) > 255) {
             return ApiResponse::error('Permission must be between 2 and 255 characters', 'INVALID_DATA_LENGTH');
         }
+
+        // Granting a root-level node (for example `admin.root`) to a role is a
+        // root-only decision, and staff may only grant nodes they hold themselves.
+        // Without this guard `admin.roles.permissions.create` alone was enough to
+        // lift your own role to (near) full administrator.
+        $grantDenied = $this->grantDenied($request, (string) $data['permission']);
+        if ($grantDenied !== null) {
+            return $grantDenied;
+        }
+        $roleDenied = $this->roleChangeDenied($request, (int) $data['role_id'], (string) $data['permission']);
+        if ($roleDenied !== null) {
+            return $roleDenied;
+        }
+
+        $unknownFields = Database::unknownColumns(Permission::getTableName(), $data);
+        if ($unknownFields !== []) {
+            return ApiResponse::error('Unknown field(s): ' . implode(', ', $unknownFields), 'UNKNOWN_FIELDS', 400);
+        }
+
+        // Granting an admin permission to a role needs a confirmed session.
+        if (\App\Helpers\StepUpAuth::isAdminPermission((string) $data['permission'])) {
+            $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ADMIN_ROLE);
+            if ($reauth !== null) {
+                return $reauth;
+            }
+        }
+
         $id = Permission::createPermission($data);
         if (!$id) {
             return ApiResponse::error('Failed to create permission', 'PERMISSION_CREATE_FAILED', 400);
@@ -339,7 +368,7 @@ class PermissionsController
             return ApiResponse::error('Permission not found', 'PERMISSION_NOT_FOUND', 404);
         }
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
         if (empty($data)) {
@@ -360,6 +389,40 @@ class PermissionsController
             }
         }
 
+        // Changing the node, or moving the row to another role, grants that node:
+        // the same rules as create apply to the resulting permission.
+        if (
+            isset($data['permission'])
+            || (isset($data['role_id']) && (int) $data['role_id'] !== (int) $permission['role_id'])
+        ) {
+            $grantDenied = $this->grantDenied($request, (string) ($data['permission'] ?? $permission['permission']));
+            if ($grantDenied !== null) {
+                return $grantDenied;
+            }
+        }
+
+        // Permission hierarchy: the role the row sits on now, and the role it ends
+        // up on, must both be roles the acting account may manage.
+        $sourceDenied = $this->roleChangeDenied($request, (int) $permission['role_id'], null);
+        if ($sourceDenied !== null) {
+            return $sourceDenied;
+        }
+        $resultingRoleId = isset($data['role_id']) ? (int) $data['role_id'] : (int) $permission['role_id'];
+        $resultingNode = (string) ($data['permission'] ?? $permission['permission']);
+        if ($resultingRoleId !== (int) $permission['role_id'] || $resultingNode !== (string) $permission['permission']) {
+            $targetDenied = $this->roleChangeDenied($request, $resultingRoleId, $resultingNode);
+            if ($targetDenied !== null) {
+                return $targetDenied;
+            }
+            if (
+                $permission['permission'] === Permissions::ADMIN_ROOT
+                && RoleSafeguards::removingRootFromRoleLocksOut((int) $permission['role_id'])
+                && !($resultingNode === Permissions::ADMIN_ROOT && RoleSafeguards::activeRootUserCount([(int) $permission['role_id']], [$resultingRoleId]) > 0)
+            ) {
+                return $this->safeguardError(RoleSafeguards::LAST_ROOT_ROLE);
+            }
+        }
+
         $admin = $request->attributes->get('user');
         if (
             $permission['permission'] === Permissions::ADMIN_ROOT
@@ -375,6 +438,28 @@ class PermissionsController
                 'CANNOT_REMOVE_OWN_ADMIN_ROOT',
                 403
             );
+        }
+
+        $unknownFields = Database::unknownColumns(Permission::getTableName(), $data);
+        if ($unknownFields !== []) {
+            return ApiResponse::error('Unknown field(s): ' . implode(', ', $unknownFields), 'UNKNOWN_FIELDS', 400);
+        }
+        if ($data === []) {
+            return ApiResponse::error('No data to update', 'NO_DATA', 400);
+        }
+
+        // Turning a row into an admin permission, or moving an admin permission to
+        // another role, hands out admin access: it needs a confirmed session.
+        $resultingPermission = (string) ($data['permission'] ?? $permission['permission']);
+        $grantsAdmin = \App\Helpers\StepUpAuth::isAdminPermission($resultingPermission) && (
+            $resultingPermission !== (string) $permission['permission']
+            || (isset($data['role_id']) && (int) $data['role_id'] !== (int) $permission['role_id'])
+        );
+        if ($grantsAdmin) {
+            $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ADMIN_ROLE);
+            if ($reauth !== null) {
+                return $reauth;
+            }
         }
 
         $success = Permission::updatePermission($id, $data);
@@ -462,6 +547,17 @@ class PermissionsController
             );
         }
 
+        $roleDenied = $this->roleChangeDenied($request, (int) $permission['role_id'], null);
+        if ($roleDenied !== null) {
+            return $roleDenied;
+        }
+        if (
+            $permission['permission'] === Permissions::ADMIN_ROOT
+            && RoleSafeguards::removingRootFromRoleLocksOut((int) $permission['role_id'])
+        ) {
+            return $this->safeguardError(RoleSafeguards::LAST_ROOT_ROLE);
+        }
+
         $success = Permission::deletePermission($id);
         if (!$success) {
             return ApiResponse::error('Failed to delete permission', 'PERMISSION_DELETE_FAILED', 400);
@@ -489,5 +585,57 @@ class PermissionsController
         }
 
         return ApiResponse::success([], 'Permission deleted successfully', 200);
+    }
+
+    /**
+     * Permission hierarchy and default-role checks for changing a role's permissions.
+     *
+     * @param string|null $grantedNode node being added to the role (null when only removing)
+     */
+    private function roleChangeDenied(Request $request, int $roleId, ?string $grantedNode): ?Response
+    {
+        $actor = $request->attributes->get('user');
+        if (!RoleSafeguards::actorMayManageRole(is_array($actor) ? $actor : null, $roleId)) {
+            return $this->safeguardError(RoleSafeguards::ROLE_OUTRANKS_ACTOR);
+        }
+        if (
+            $grantedNode !== null
+            && \App\Helpers\StepUpAuth::isAdminPermission($grantedNode)
+            && RoleSafeguards::isDefaultRegistrationRole($roleId)
+        ) {
+            return $this->safeguardError(RoleSafeguards::DEFAULT_ROLE_ADMIN_PERMISSION_FORBIDDEN);
+        }
+
+        return null;
+    }
+
+    private function safeguardError(string $code): Response
+    {
+        return ApiResponse::error(RoleSafeguards::message($code), $code, RoleSafeguards::status($code));
+    }
+
+    /**
+     * Refuse putting a permission node on a role when the acting account may not grant it.
+     */
+    private function grantDenied(Request $request, string $permission): ?Response
+    {
+        $actor = $request->attributes->get('user');
+        if (\App\Helpers\AdminRank::mayGrantPermission(is_array($actor) ? $actor : null, $permission)) {
+            return null;
+        }
+
+        if (\App\Helpers\AdminRank::isRootLevelPermission($permission)) {
+            return ApiResponse::error(
+                'Only a full administrator can grant ' . $permission,
+                'ROOT_PERMISSION_GRANT_FORBIDDEN',
+                403
+            );
+        }
+
+        return ApiResponse::error(
+            'You can only grant permissions you hold yourself: ' . $permission,
+            'PERMISSION_GRANT_FORBIDDEN',
+            403
+        );
     }
 }

@@ -15,27 +15,17 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { activateOnKey } from '@/lib/a11y';
+import { BlockedState } from '@/components/featherui/BlockedState';
 import * as React from 'react';
 import { validateEggVariable } from '@/lib/eggVariableRules';
 import { EggVariableInput } from '@/components/server/EggVariableInput';
 import { useParams, useRouter, usePathname } from 'next/navigation';
 import axios, { AxiosError } from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
 import { PageCard } from '@/components/featherui/PageCard';
-import {
-    Zap,
-    ChevronRight,
-    RefreshCw,
-    Save,
-    Terminal,
-    Container,
-    Settings,
-    Loader2,
-    Lock,
-    Plus,
-    Trash2,
-} from 'lucide-react';
+import { Zap, ChevronRight, RefreshCw, Save, Terminal, Container, Settings, Lock, Plus, Trash2 } from 'lucide-react';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Textarea } from '@/components/featherui/Textarea';
@@ -45,10 +35,13 @@ import { useServerPermissions } from '@/hooks/useServerPermissions';
 import { useSettings } from '@/contexts/SettingsContext';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import { ServerSpellNoticeBanner } from '@/components/server/ServerSpellNoticeBanner';
 import { cn, isEnabled } from '@/lib/utils';
 import { buildSpellDockerImageOptions, resolveSpellDefaultDockerImage } from '@/lib/spellDockerImages';
 import type { Variable, Server, CustomVariable } from '@/types/server';
 import { PageLoading } from '@/components/featherui/PageLoading';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
 
 interface ServerResponse {
@@ -71,6 +64,8 @@ export default function ServerStartupPage() {
 
     const canRead = hasPermission('startup.read');
     const canUpdateStartup = hasPermission('startup.update') && isEnabled(settings?.server_allow_startup_change);
+    // With custom startup commands off, users can still go back to the spell's startup command.
+    const canRestoreStartup = hasPermission('startup.update');
     const canUpdateDockerImage = hasPermission('startup.docker-image');
     const allowCustomDockerImage = isEnabled(settings?.server_allow_custom_docker_image);
     const canManageCustomVariables = hasPermission('startup.update');
@@ -78,6 +73,7 @@ export default function ServerStartupPage() {
 
     const [server, setServer] = React.useState<(Server & { variables: Variable[] }) | null>(null);
     const [loading, setLoading] = React.useState(true);
+    const [loadError, setLoadError] = React.useState<string | null>(null);
     const [saving, setSaving] = React.useState(false);
     const [variables, setVariables] = React.useState<Variable[]>([]);
     const [customVariables, setCustomVariables] = React.useState<CustomVariable[]>([]);
@@ -85,6 +81,9 @@ export default function ServerStartupPage() {
     const [availableDockerImages, setAvailableDockerImages] = React.useState<{ name: string; value: string }[]>([]);
     const [spellDefaultDockerImage, setSpellDefaultDockerImage] = React.useState('');
     const [defaultStartupCommand, setDefaultStartupCommand] = React.useState('');
+    // Image the form starts from after normalising to an allowed option, so loading alone never
+    // counts as an unsaved change.
+    const [imageBaseline, setImageBaseline] = React.useState('');
 
     const [form, setForm] = React.useState({
         startup: '',
@@ -140,6 +139,7 @@ export default function ServerStartupPage() {
             if (data.success) {
                 const s = data.data;
                 setServer(s);
+                setLoadError(null);
                 setForm({
                     startup: s.startup || '',
                     image: s.image || s.docker_image || '',
@@ -168,14 +168,18 @@ export default function ServerStartupPage() {
 
                     const allowedValues = imageOptions.map((img) => img.value);
 
+                    let initialImage = currentImage;
                     if (currentImage && allowedValues.includes(currentImage)) {
-                        setForm((prev) => ({ ...prev, image: currentImage }));
+                        initialImage = currentImage;
                     } else if (defaultImage) {
-                        setForm((prev) => ({ ...prev, image: defaultImage }));
+                        initialImage = defaultImage;
                     } else if (allowedValues.length > 0) {
-                        setForm((prev) => ({ ...prev, image: allowedValues[0] }));
+                        initialImage = allowedValues[0];
                     }
+                    setForm((prev) => ({ ...prev, image: initialImage }));
+                    setImageBaseline(initialImage);
                 } catch {
+                    setImageBaseline(s.image || s.docker_image || '');
                     setAvailableDockerImages([]);
                     setSpellDefaultDockerImage('');
                 }
@@ -183,11 +187,11 @@ export default function ServerStartupPage() {
         } catch (error) {
             console.error('Failed to fetch startup data:', error);
             if (axios.isAxiosError(error) && error.code === 'ECONNABORTED') {
-                toast.error(getApiErrorMessage(error, t, 'serverStartup.loadTimeout'));
+                setLoadError(getApiErrorMessage(error, t, 'serverStartup.loadTimeout'));
             } else if (error instanceof Error && error.message === 'Request timeout') {
-                toast.error(t('serverStartup.loadTimeout'));
+                setLoadError(t('serverStartup.loadTimeout'));
             } else {
-                toast.error(getApiErrorMessage(error, t, 'serverStartup.failedToFetchServer'));
+                setLoadError(getApiErrorMessage(error, t, 'serverStartup.failedToFetchServer'));
             }
         } finally {
             setLoading(false);
@@ -346,12 +350,14 @@ export default function ServerStartupPage() {
     const hasChanges = () => {
         if (!server) return false;
         const startupChanged = form.startup !== (server.startup || '');
-        const imageChanged = canUpdateDockerImage && form.image !== (server.image || server.docker_image || '');
+        const imageChanged = canUpdateDockerImage && form.image !== imageBaseline;
         const variablesChanged = variables
             .filter((v) => isEnabled(v.user_editable))
             .some((v) => variableValues[v.variable_id] !== (v.variable_value ?? ''));
         return startupChanged || imageChanged || variablesChanged;
     };
+    const unsaved = hasChanges();
+    const hasVariableErrors = Object.keys(variableErrors).length > 0;
 
     if (permissionsLoading || settingsLoading) {
         return <PageLoading />;
@@ -359,57 +365,46 @@ export default function ServerStartupPage() {
 
     if (!canRead) {
         return (
-            <div className='bg-card/40 border-border/5 flex flex-col items-center justify-center space-y-8 rounded-3xl border py-24 text-center backdrop-blur-3xl'>
-                <div className='relative'>
-                    <div className='absolute inset-0 scale-150 rounded-full bg-red-500/20 blur-3xl' />
-                    <div className='relative flex h-32 w-32 rotate-3 items-center justify-center rounded-3xl border-2 border-red-500/20 bg-red-500/10'>
-                        <Lock className='h-16 w-16 text-red-500' />
-                    </div>
-                </div>
-                <div className='max-w-md space-y-3 px-4'>
-                    <h2 className='text-3xl font-black tracking-tight uppercase'>
-                        {t('serverStartup.featureDisabled')}
-                    </h2>
-                    <p className='text-muted-foreground text-lg leading-relaxed font-medium'>
-                        {t('serverStartup.noStartupPermission')}
-                    </p>
-                </div>
-                <Button
-                    variant='outline'
-                    size='default'
-                    className='mt-8 h-14 rounded-2xl px-10'
-                    onClick={() => router.push(`/server/${uuidShort}`)}
-                >
-                    {t('common.goBack')}
-                </Button>
+            <div className='space-y-6'>
+                <ServerPageHeader title={t('serverStartup.title')} description={t('serverStartup.description')} />
+                <BlockedState
+                    title={t('common.accessDenied')}
+                    description={t('serverStartup.noStartupPermission')}
+                    actionLabel={t('common.goBack')}
+                    onAction={() => router.push(`/server/${uuidShort}`)}
+                />
             </div>
         );
     }
 
     if (loading && !server) {
+        return <PageLoading />;
+    }
+
+    if (!server && loadError) {
         return (
-            <div key={pathname} className='flex flex-col items-center justify-center py-24'>
-                <Loader2 className='text-primary h-12 w-12 animate-spin opacity-50' />
-                <p className='text-muted-foreground mt-4 font-medium'>{t('common.loading')}</p>
+            <div className='space-y-6'>
+                <ServerPageHeader title={t('serverStartup.title')} description={t('serverStartup.description')} />
+                <ErrorState message={loadError} onRetry={() => void fetchData()} />
             </div>
         );
     }
 
     return (
-        <div key={pathname} className='mx-auto max-w-6xl space-y-8 pb-16 font-sans'>
+        <div key={pathname} className='space-y-6 pb-12 font-sans'>
             <WidgetRenderer widgets={getWidgets('server-startup', 'top-of-page')} />
 
-            <PageHeader
+            <ServerPageHeader
                 title={t('serverStartup.title')}
                 description={t('serverStartup.description')}
                 actions={
-                    <div className='flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3'>
+                    <div className='flex w-full flex-wrap gap-2 sm:w-auto sm:flex-nowrap sm:items-center sm:gap-3'>
                         <Button
                             variant='plain'
                             size='default'
                             onClick={() => fetchData()}
                             disabled={loading || saving}
-                            className='order-2 border border-transparent bg-transparent text-[10px] hover:border-white/10 hover:bg-white/5 sm:order-1'
+                            className='hover:border-border hover:bg-muted/60 order-2 border border-transparent bg-transparent text-xs sm:order-1'
                             aria-label={t('common.refresh')}
                         >
                             <RefreshCw className={cn('h-3 w-3 sm:mr-2', loading && 'animate-spin')} />
@@ -419,10 +414,10 @@ export default function ServerStartupPage() {
                             variant='default'
                             size='default'
                             onClick={handleSave}
-                            disabled={saving || !hasChanges() || Object.keys(variableErrors).length > 0}
+                            disabled={saving || !unsaved || hasVariableErrors}
                             data-fp-save-shortcut
                             loading={saving}
-                            className='order-1 w-full sm:order-2 sm:w-auto'
+                            className='order-1 min-w-0 flex-1 sm:order-2 sm:flex-none'
                         >
                             {saving ? (
                                 t('common.saving')
@@ -438,6 +433,8 @@ export default function ServerStartupPage() {
             />
             <WidgetRenderer widgets={getWidgets('server-startup', 'after-header')} />
 
+            <ServerSpellNoticeBanner uuidShort={uuidShort} />
+
             <div className='grid grid-cols-1 gap-8 lg:grid-cols-12'>
                 <div className='space-y-8 lg:col-span-8'>
                     <PageCard
@@ -445,7 +442,7 @@ export default function ServerStartupPage() {
                         description={t('serverStartup.startupHelp')}
                         icon={Terminal}
                         action={
-                            canUpdateStartup && (
+                            canRestoreStartup && (
                                 <Button variant='outline' size='sm' onClick={handleRestoreDefault}>
                                     {t('serverStartup.restoreDefault')}
                                 </Button>
@@ -468,23 +465,26 @@ export default function ServerStartupPage() {
                         description={t('serverStartup.variablesHelp')}
                         icon={Settings}
                         action={
-                            <div className='bg-secondary/50 border-border/10 text-muted-foreground/60 rounded-2xl border px-5 py-2 text-[10px] font-black tracking-widest uppercase'>
-                                {variableCount}{' '}
-                                {variableCount === 1
-                                    ? t('serverStartup.variableSingular')
-                                    : t('serverStartup.variablePlural')}
-                            </div>
+                            variableCount > 0 ? (
+                                <span className='text-muted-foreground text-xs tabular-nums'>
+                                    {variableCount}{' '}
+                                    {(variableCount === 1
+                                        ? t('serverStartup.variableSingular')
+                                        : t('serverStartup.variablePlural')
+                                    ).toLowerCase()}
+                                </span>
+                            ) : undefined
                         }
                     >
                         {viewableVariables.length === 0 && customVariables.length === 0 ? (
-                            <div className='flex flex-col items-center justify-center space-y-4 py-16 text-center'>
-                                <Settings className='text-muted-foreground/10 h-16 w-16' />
-                                <p className='text-muted-foreground leading-none font-black uppercase'>
+                            <div className='flex flex-col items-center justify-center gap-2 py-12 text-center'>
+                                <Settings className='text-muted-foreground h-5 w-5 opacity-60' />
+                                <p className='text-muted-foreground text-sm'>
                                     {t('serverStartup.noVariablesConfigured')}
                                 </p>
                             </div>
                         ) : (
-                            <div className='grid grid-cols-1 gap-8 md:grid-cols-2'>
+                            <div className='grid grid-cols-1 gap-8 md:grid-cols-2 xl:grid-cols-3'>
                                 {viewableVariables.map((v) => (
                                     <div key={v.variable_id} className='group/var space-y-3'>
                                         <div className='ml-1 flex items-center justify-between'>
@@ -497,12 +497,12 @@ export default function ServerStartupPage() {
                                                             : 'bg-primary/50 group-hover/var:bg-primary',
                                                     )}
                                                 />
-                                                <label className='text-muted-foreground group-hover/var:text-foreground text-[9px] font-black tracking-[0.2em] uppercase transition-colors'>
+                                                <label className='text-muted-foreground group-hover/var:text-foreground text-xs font-semibold transition-colors'>
                                                     {v.name}
                                                 </label>
                                             </div>
                                             {!isEnabled(v.user_editable) && (
-                                                <span className='text-muted-foreground/40 bg-secondary/50 border-border/10 rounded-md border px-2 py-0.5 text-[8px] font-black tracking-widest uppercase'>
+                                                <span className='text-muted-foreground bg-secondary/50 border-border/10 rounded-md border px-2 py-0.5 text-xs font-semibold'>
                                                     {t('serverStartup.readOnly')}
                                                 </span>
                                             )}
@@ -522,18 +522,18 @@ export default function ServerStartupPage() {
                                                 className={cn(!isEnabled(v.user_editable) && 'opacity-50 grayscale')}
                                                 placeholder={v.default_value || t('serverStartup.enterValue')}
                                             />
-                                            <div className='text-muted-foreground/20 pointer-events-none absolute top-1/2 right-4 -translate-y-1/2 font-mono text-[10px] opacity-0 transition-opacity group-hover/var:opacity-100'>
+                                            <div className='text-muted-foreground/20 pointer-events-none absolute top-1/2 right-4 -translate-y-1/2 font-mono text-[11px] opacity-0 transition-opacity group-hover/var:opacity-100'>
                                                 {v.env_variable}
                                             </div>
                                         </div>
 
                                         {variableErrors[v.variable_id] ? (
-                                            <p className='animate-in slide-in-from-left-2 ml-2 text-[9px] font-black tracking-widest text-red-500 uppercase'>
+                                            <p className='animate-in slide-in-from-left-2 ml-2 text-xs font-semibold text-red-500'>
                                                 {variableErrors[v.variable_id]}
                                             </p>
                                         ) : (
                                             v.description && (
-                                                <p className='text-muted-foreground/40 ml-2 line-clamp-1 text-[9px] font-bold transition-all group-hover/var:line-clamp-none'>
+                                                <p className='text-muted-foreground ml-2 line-clamp-1 text-xs font-semibold transition-all group-hover/var:line-clamp-none'>
                                                     {v.description}
                                                 </p>
                                             )
@@ -543,30 +543,26 @@ export default function ServerStartupPage() {
                             </div>
                         )}
 
-                        <div className='mt-10 space-y-6 border-t border-white/5 pt-8'>
+                        <div className='border-border/50 mt-10 space-y-6 border-t pt-8'>
                             <div className='flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between'>
                                 <div>
-                                    <h3 className='text-sm font-black tracking-widest uppercase'>
-                                        {t('serverStartup.customEnv.title')}
-                                    </h3>
-                                    <p className='text-muted-foreground/50 mt-1 text-xs font-medium'>
+                                    <h3 className='text-sm font-medium'>{t('serverStartup.customEnv.title')}</h3>
+                                    <p className='text-muted-foreground mt-1 text-xs font-medium'>
                                         {t('serverStartup.customEnv.description')}
                                     </p>
                                 </div>
                             </div>
 
                             {customVariables.length > 0 && (
-                                <div className='grid grid-cols-1 gap-3 md:grid-cols-2'>
+                                <div className='grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'>
                                     {customVariables.map((variable) => (
                                         <div
                                             key={variable.id}
-                                            className='bg-card/50 border-border/10 flex items-center justify-between gap-3 rounded-2xl border p-4'
+                                            className='fp-surface-inset flex items-center justify-between gap-3 rounded-lg border p-4'
                                         >
                                             <div className='min-w-0'>
-                                                <p className='truncate text-xs font-black tracking-widest uppercase'>
-                                                    {variable.name}
-                                                </p>
-                                                <p className='text-muted-foreground/50 mt-1 truncate font-mono text-[10px]'>
+                                                <p className='truncate text-xs font-medium'>{variable.name}</p>
+                                                <p className='text-muted-foreground/50 mt-1 truncate font-mono text-xs'>
                                                     {variable.env_variable}={variable.variable_value}
                                                 </p>
                                             </div>
@@ -591,7 +587,7 @@ export default function ServerStartupPage() {
                             )}
 
                             {canManageCustomVariables && (
-                                <div className='bg-secondary/20 border-border/10 grid grid-cols-1 gap-3 rounded-3xl border p-4 md:grid-cols-3'>
+                                <div className='bg-secondary/20 border-border/10 grid grid-cols-1 gap-3 rounded-lg border p-4 md:grid-cols-3'>
                                     <Input
                                         value={customVariableForm.name}
                                         onChange={(e) =>
@@ -610,7 +606,7 @@ export default function ServerStartupPage() {
                                         }
                                         disabled={customVariableSaving}
                                         placeholder={t('serverStartup.customEnv.envPlaceholder')}
-                                        className='font-mono text-xs'
+                                        className='font-mono text-sm'
                                     />
                                     <div className='flex gap-3'>
                                         <Input
@@ -623,9 +619,10 @@ export default function ServerStartupPage() {
                                             }
                                             disabled={customVariableSaving}
                                             placeholder={t('serverStartup.customEnv.valuePlaceholder')}
-                                            className='font-mono text-xs'
+                                            className='font-mono text-sm'
                                         />
                                         <Button
+                                            aria-label={t('common.add')}
                                             variant='default'
                                             size='default'
                                             onClick={handleAddCustomVariable}
@@ -636,7 +633,7 @@ export default function ServerStartupPage() {
                                             <Plus className='h-4 w-4' />
                                         </Button>
                                     </div>
-                                    <label className='text-muted-foreground/70 flex items-start gap-2 text-xs md:col-span-3'>
+                                    <label className='text-muted-foreground flex items-start gap-2 text-xs md:col-span-3'>
                                         <input
                                             type='checkbox'
                                             checked={customVariableForm.is_encrypted}
@@ -647,7 +644,7 @@ export default function ServerStartupPage() {
                                                 }))
                                             }
                                             disabled={customVariableSaving}
-                                            className='mt-0.5 h-4 w-4 rounded border-white/20 bg-white/5'
+                                            className='bg-muted/40 mt-0.5 h-4 w-4 rounded border-white/20'
                                         />
                                         <span>{t('serverStartup.customEnv.encrypt')}</span>
                                     </label>
@@ -659,32 +656,32 @@ export default function ServerStartupPage() {
                 </div>
 
                 <div className='space-y-8 lg:col-span-4'>
-                    <PageCard title={t('serverStartup.dockerImage')} description='Containerization' icon={Container}>
+                    <PageCard
+                        title={t('serverStartup.dockerImage')}
+                        description={t('ui.server.startup.containerization')}
+                        icon={Container}
+                    >
                         <div className='space-y-6'>
                             {allowCustomDockerImage ? (
                                 <div className='space-y-2.5'>
-                                    <label className='text-muted-foreground ml-1 text-[9px] font-black tracking-[0.2em] uppercase'>
-                                        {t('serverStartup.dockerImage')}
-                                    </label>
+                                    <label className='text-sm font-medium'>{t('serverStartup.currentImage')}</label>
                                     <Input
                                         value={form.image}
                                         onChange={(e) => setForm((prev) => ({ ...prev, image: e.target.value }))}
                                         disabled={!canUpdateDockerImage || saving}
                                         placeholder='ghcr.io/...'
-                                        className='font-mono text-xs'
+                                        className='font-mono text-sm'
                                     />
                                 </div>
                             ) : (
                                 <div className='space-y-2.5'>
-                                    <label className='text-muted-foreground ml-1 text-[9px] font-black tracking-[0.2em] uppercase'>
-                                        {t('serverStartup.dockerImage')}
-                                    </label>
-                                    <div className='bg-muted/30 border-border/50 rounded-xl border px-3 py-2.5 text-xs'>
+                                    <label className='text-sm font-medium'>{t('serverStartup.currentImage')}</label>
+                                    <div className='fp-surface-inset rounded-lg border px-3 py-2.5 text-xs'>
                                         <p className='font-medium'>
                                             {selectedDockerImageLabel || t('serverStartup.noDockerImageSelected')}
                                         </p>
                                         {form.image && selectedDockerImageLabel !== form.image && (
-                                            <p className='text-muted-foreground mt-1 truncate font-mono text-[10px]'>
+                                            <p className='text-muted-foreground mt-1 truncate font-mono text-xs'>
                                                 {form.image}
                                             </p>
                                         )}
@@ -696,9 +693,7 @@ export default function ServerStartupPage() {
                             )}
 
                             <div className='space-y-3'>
-                                <label className='text-muted-foreground ml-1 text-[9px] font-black tracking-[0.2em] uppercase'>
-                                    {t('serverStartup.availableImages')}
-                                </label>
+                                <label className='text-sm font-medium'>{t('serverStartup.availableImages')}</label>
                                 {availableDockerImages.length === 0 ? (
                                     <p className='text-muted-foreground text-xs'>
                                         {t('serverStartup.noDockerImagesConfigured')}
@@ -707,6 +702,9 @@ export default function ServerStartupPage() {
                                     <div className='scrollbar-hide max-h-50 space-y-2 overflow-y-auto pr-2'>
                                         {availableDockerImages.map((image) => (
                                             <div
+                                                role='button'
+                                                tabIndex={0}
+                                                onKeyDown={activateOnKey}
                                                 key={image.value}
                                                 onClick={() =>
                                                     canUpdateDockerImage &&
@@ -714,12 +712,12 @@ export default function ServerStartupPage() {
                                                     setForm((prev) => ({ ...prev, image: image.value }))
                                                 }
                                                 className={cn(
-                                                    'group/img relative overflow-hidden rounded-xl border p-3 transition-all duration-300',
+                                                    'group/img relative overflow-hidden rounded-lg border p-3 transition-all duration-300',
                                                     canUpdateDockerImage
                                                         ? 'cursor-pointer'
                                                         : 'cursor-default opacity-80',
                                                     form.image === image.value
-                                                        ? 'border-blue-500/40 bg-blue-500/10'
+                                                        ? 'border-primary/40 bg-primary/10 ring-primary/20 ring-1 ring-inset'
                                                         : 'bg-card/50 border-border/5 hover:border-border/20',
                                                 )}
                                             >
@@ -729,7 +727,7 @@ export default function ServerStartupPage() {
                                                             className={cn(
                                                                 'truncate text-sm font-medium transition-colors',
                                                                 form.image === image.value
-                                                                    ? 'text-blue-500'
+                                                                    ? 'text-primary'
                                                                     : 'text-foreground group-hover/img:text-foreground',
                                                             )}
                                                         >
@@ -740,12 +738,12 @@ export default function ServerStartupPage() {
                                                                 </span>
                                                             )}
                                                         </p>
-                                                        <p className='text-muted-foreground truncate font-mono text-[10px]'>
+                                                        <p className='text-muted-foreground truncate font-mono text-xs'>
                                                             {image.value}
                                                         </p>
                                                     </div>
                                                     {form.image === image.value && (
-                                                        <div className='h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500' />
+                                                        <div className='bg-primary h-1.5 w-1.5 shrink-0 rounded-full' />
                                                     )}
                                                 </div>
                                             </div>
@@ -759,16 +757,15 @@ export default function ServerStartupPage() {
 
                     {canChangeSpell && (
                         <FormSection className='bg-primary/5 border-primary/10 group relative overflow-hidden'>
-                            <div className='bg-primary/10 group-hover:bg-primary/20 pointer-events-none absolute -right-12 -bottom-12 h-48 w-48 blur-3xl transition-all duration-1000' />
                             <div className='relative z-10 flex items-center gap-5'>
-                                <div className='bg-primary/10 border-primary/20 flex h-12 w-12 items-center justify-center rounded-2xl border transition-all duration-500 group-hover:scale-110 group-hover:rotate-3'>
-                                    <Zap className='text-primary fill-primary/20 h-6 w-6' />
+                                <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                                    <Zap className='h-4 w-4' />
                                 </div>
                                 <div className='space-y-1'>
-                                    <h3 className='text-xl font-black tracking-tight uppercase'>
+                                    <h3 className='text-base font-semibold tracking-tight'>
                                         {t('serverStartup.softwareEnvironment')}
                                     </h3>
-                                    <p className='text-muted-foreground/60 text-[10px] font-bold tracking-widest uppercase'>
+                                    <p className='text-muted-foreground text-xs font-semibold'>
                                         {t('navigation.items.transferSpell')}
                                     </p>
                                 </div>
@@ -779,7 +776,10 @@ export default function ServerStartupPage() {
                             </p>
 
                             <Button
-                                onClick={() => router.push(`/server/${uuidShort}/startup/transfer/spell`)}
+                                onClick={() => {
+                                    if (unsaved && !window.confirm(t('common.unsavedChanges.leaveConfirm'))) return;
+                                    router.push(`/server/${uuidShort}/startup/transfer/spell`);
+                                }}
                                 className='bg-primary/10 hover:bg-primary/20 border-primary/20 text-primary w-full border'
                                 size='default'
                                 variant='outline'
@@ -793,6 +793,18 @@ export default function ServerStartupPage() {
                 </div>
             </div>
             <WidgetRenderer widgets={getWidgets('server-startup', 'bottom-of-page')} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                onSave={() => void handleSave()}
+                onDiscard={() => {
+                    setVariableErrors({});
+                    void fetchData();
+                }}
+                saving={saving}
+                saveDisabled={hasVariableErrors}
+                description={hasVariableErrors ? t('common.unsavedChanges.invalidDescription') : undefined}
+            />
         </div>
     );
 }

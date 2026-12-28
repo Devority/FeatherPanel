@@ -27,7 +27,10 @@ const nextConfig: NextConfig = {
     experimental: {
         // Prefer webpack for next/dev + next/build (see package.json --webpack flags).
         // Turbopack in Next 16.3 fails next/font/google when many families load at once.
-        turbopackFileSystemCacheForDev: true,
+        turbopackFileSystemCacheForDev: false,
+        ...(process.env.NODE_ENV === 'development'
+            ? { serverComponentsHmrCache: false, staleTimes: { dynamic: 0, static: 30 } }
+            : {}),
         // TypeScript 7 has no programmatic compiler API; Next must shell out to `tsc`.
         useTypeScriptCli: true,
     },
@@ -47,9 +50,7 @@ const nextConfig: NextConfig = {
         if (dev) {
             // Keep dev compilation single-threaded to avoid spawning many hungry workers.
             config.parallelism = 1;
-            if (config.cache && typeof config.cache === 'object') {
-                config.cache = { ...config.cache, maxMemoryGenerations: 1 };
-            }
+            config.cache = false;
         }
         return config;
     },
@@ -57,10 +58,56 @@ const nextConfig: NextConfig = {
     // Enable standalone output for optimized Docker builds
     output: 'standalone',
 
+    // Do not advertise the framework in responses.
+    poweredByHeader: false,
+
     allowedDevOrigins: ['testingpanel.mythical.systems'],
 
     // Prevent caching of HTML so users always get fresh chunk references after deploys
     async headers() {
+        // Baseline response headers for panel pages. script-src stays permissive because
+        // plugins, admin custom_js and captcha providers load scripts from other hosts, and
+        // Next.js needs inline scripts for hydration. The status page sets its own
+        // frame-ancestors (src/proxy.ts).
+        const pageHeaders = [
+            {
+                key: 'Content-Security-Policy',
+                value: [
+                    "default-src 'self'",
+                    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https:",
+                    "style-src 'self' 'unsafe-inline' https:",
+                    "img-src 'self' data: blob: https: http:",
+                    "font-src 'self' data: https:",
+                    "connect-src 'self' https: http: wss: ws:",
+                    "media-src 'self' https:",
+                    "frame-src 'self' https:",
+                    "worker-src 'self' blob:",
+                    "manifest-src 'self'",
+                    "form-action 'self'",
+                    "frame-ancestors 'self'",
+                    "object-src 'none'",
+                    "base-uri 'self'",
+                ].join('; '),
+            },
+            { key: 'X-Content-Type-Options', value: 'nosniff' },
+            { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+            {
+                key: 'Permissions-Policy',
+                value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=(), display-capture=()',
+            },
+        ];
+        const pageSource =
+            '/((?!_next/static)(?!_next/image)(?!api)(?!mcp)(?!attachments)(?!addons)(?!components)(?!pma)(?!webmail)(?!status$)(?!status/).*)';
+
+        if (process.env.NODE_ENV === 'development') {
+            return [
+                {
+                    source: '/:path*',
+                    headers: [{ key: 'Cache-Control', value: 'no-store, no-cache, max-age=0, must-revalidate' }],
+                },
+                { source: pageSource, headers: pageHeaders },
+            ];
+        }
         return [
             {
                 // Skip API/MCP/static assets
@@ -72,10 +119,12 @@ const nextConfig: NextConfig = {
                     },
                 ],
             },
+            { source: pageSource, headers: pageHeaders },
         ];
     },
 
     images: {
+        unoptimized: process.env.FEATHERPANEL_UNOPTIMIZED_IMAGES === '1',
         remotePatterns: [
             {
                 protocol: 'https',
@@ -92,7 +141,15 @@ const nextConfig: NextConfig = {
     async rewrites() {
         const mcpOrigin = process.env.MCP_DEV_URL?.replace(/\/+$/, '') || 'http://127.0.0.1:3001';
 
+        // Prefer nginx/Caddy in front for /vnc-proxy (WebSocket upgrades).
+        // Rewrite helps plain HTTP probes; WS should hit async-runner :9100 via the edge proxy.
+        const vncProxyOrigin = process.env.VNC_PROXY_DEV_URL?.replace(/\/+$/, '') || 'http://127.0.0.1:9100';
+
         return [
+            {
+                source: '/vnc-proxy/:path*',
+                destination: `${vncProxyOrigin}/vnc-proxy/:path*`,
+            },
             {
                 source: '/api/:path*',
                 destination: 'http://localhost:8721/api/:path*',
@@ -112,6 +169,10 @@ const nextConfig: NextConfig = {
             {
                 source: '/pma/:path*',
                 destination: 'http://localhost:8721/pma/:path*',
+            },
+            {
+                source: '/webmail/:path*',
+                destination: 'http://localhost:8721/webmail/:path*',
             },
             {
                 source: '/mcp',

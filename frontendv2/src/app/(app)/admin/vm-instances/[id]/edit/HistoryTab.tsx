@@ -20,6 +20,7 @@ import axios from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { PageCard } from '@/components/featherui/PageCard';
 import { History, Loader2 } from 'lucide-react';
+import { formatActivityContext } from '@/lib/activity-labels';
 
 export interface VmActivity {
     id: number;
@@ -80,32 +81,32 @@ export function HistoryTab({ instanceId }: HistoryTabProps) {
 
     return (
         <PageCard
-            title={t('admin.vmInstances.edit_tabs.history') ?? 'Task history'}
+            title={t('admin.vmInstances.edit_tabs.history')}
             icon={History}
-            description={
-                t('admin.vmInstances.history_desc') ?? 'Recent create, update, and delete events for this instance'
-            }
+            description={t('admin.vmInstances.history_desc')}
         >
             {loading ? (
                 <div className='flex items-center justify-center py-12'>
                     <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
                 </div>
             ) : activities.length === 0 ? (
-                <p className='text-muted-foreground py-6 text-center'>
-                    {t('admin.vmInstances.no_task_history') ?? 'No activity recorded yet.'}
-                </p>
+                <p className='text-muted-foreground py-6 text-center'>{t('admin.vmInstances.no_task_history')}</p>
             ) : (
                 <ul className='space-y-3'>
                     {activities.map((a) => (
                         <li
                             key={a.id}
-                            className='border-border/50 bg-muted/20 flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-xl border px-4 py-3'
+                            className='fp-surface-inset flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-lg border px-4 py-3'
                         >
                             <span className='text-foreground font-medium tabular-nums'>{formatDate(a.created_at)}</span>
                             <span className='bg-primary/10 text-primary rounded-md px-2 py-0.5 text-sm font-medium'>
                                 {formatActivityName(a.name)}
                             </span>
-                            {a.context && <span className='text-muted-foreground text-sm'>{a.context}</span>}
+                            {a.context && (
+                                <span className='text-muted-foreground text-sm'>
+                                    {formatActivityContext(a.context)}
+                                </span>
+                            )}
                         </li>
                     ))}
                 </ul>

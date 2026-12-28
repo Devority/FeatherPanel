@@ -25,6 +25,7 @@ import { useTheme } from '@/contexts/ThemeContext';
 import { backgroundFitToCssSize } from '@/lib/backgroundImageFit';
 import ThemeCustomizer from '@/components/layout/ThemeCustomizer';
 import { Home, RefreshCw, AlertTriangle } from 'lucide-react';
+import { safeCssUrl } from '@/lib/safe-css-url';
 
 /** Detect errors caused by stale cached assets after a new deploy (chunk load failures). */
 function isStaleVersionError(error: Error): boolean {
@@ -86,22 +87,12 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
                     );
                 }
                 return null;
-            case 'pattern':
-                return (
-                    <div
-                        className='pointer-events-none absolute inset-0 opacity-[0.03]'
-                        style={{
-                            backgroundImage: `radial-gradient(circle, currentColor 1px, transparent 1px)`,
-                            backgroundSize: '24px 24px',
-                        }}
-                    />
-                );
             case 'image':
                 return backgroundImage ? (
                     <div
                         className='absolute inset-0 bg-center bg-no-repeat'
                         style={{
-                            backgroundImage: `url(${backgroundImage})`,
+                            backgroundImage: safeCssUrl(backgroundImage),
                             backgroundSize: backgroundFitToCssSize(backgroundImageFit),
                         }}
                     />
@@ -132,16 +123,16 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
                     </div>
 
                     <div className='relative z-10 w-full max-w-md'>
-                        <div className='bg-card/90 rounded-3xl border border-white/15 p-8 backdrop-blur-2xl sm:p-10'>
+                        <div className='fp-surface rounded-lg border p-8'>
                             <div className='flex flex-col items-center text-center'>
-                                <div className='bg-destructive/10 text-destructive border-destructive/20 mb-6 flex h-14 w-14 items-center justify-center rounded-2xl border'>
-                                    <AlertTriangle className='h-7 w-7' strokeWidth={1.5} />
+                                <div className='bg-destructive/10 text-destructive border-destructive/20 mb-6 flex h-10 w-10 items-center justify-center rounded-lg border'>
+                                    <AlertTriangle className='h-5 w-5' strokeWidth={1.5} />
                                 </div>
 
-                                <p className='text-muted-foreground mb-2 font-mono text-xs tracking-[0.25em] uppercase'>
+                                <p className='text-muted-foreground mb-1 font-mono text-xs'>
                                     {staleVersion ? 'Update' : '500'}
                                 </p>
-                                <h1 className='text-foreground mb-3 text-2xl font-bold tracking-tight sm:text-3xl'>
+                                <h1 className='text-foreground mb-2 text-xl font-semibold tracking-tight'>
                                     {staleVersion ? 'New Version Available' : 'Critical Error'}
                                 </h1>
                                 <p className='text-muted-foreground mb-6 max-w-sm text-sm leading-relaxed'>
@@ -151,7 +142,7 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
                                 </p>
 
                                 {!staleVersion && error.digest && (
-                                    <p className='text-muted-foreground bg-muted/50 border-border/50 mb-6 rounded-lg border px-3 py-1.5 font-mono text-xs'>
+                                    <p className='fp-surface-inset text-muted-foreground mb-6 rounded-lg border px-3 py-1.5 font-mono text-xs'>
                                         Error ID: {error.digest}
                                     </p>
                                 )}

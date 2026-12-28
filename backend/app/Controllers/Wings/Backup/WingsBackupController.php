@@ -17,13 +17,19 @@
 
 namespace App\Controllers\Wings\Backup;
 
+use App\App;
 use App\Chat\Node;
 use App\Chat\Backup;
 use App\Chat\Server;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
 use App\Plugins\Events\Events\WingsEvent;
+use App\Services\Storage\StorageException;
+use App\Services\Webhooks\WebhookPayloads;
+use App\Services\Webhooks\WebhookDispatcher;
+use App\Services\Notifications\InboxNotifier;
 use Symfony\Component\HttpFoundation\Request;
+use App\Services\Storage\BackupStorageService;
 use Symfony\Component\HttpFoundation\Response;
 
 #[OA\Schema(
@@ -32,6 +38,7 @@ use Symfony\Component\HttpFoundation\Response;
     properties: [
         new OA\Property(property: 'parts', type: 'array', items: new OA\Items(type: 'string'), description: 'Array of upload URLs for each part'),
         new OA\Property(property: 'part_size', type: 'integer', description: 'Size of each part in bytes'),
+        new OA\Property(property: 'max_concurrent_uploads', type: 'integer', description: 'How many parts Wings may upload in parallel'),
     ]
 )]
 #[OA\Schema(
@@ -123,20 +130,27 @@ class WingsBackupController
         }
 
         // Get size from query parameter
-        $size = $request->query->get('size');
-        if (!$size || !is_numeric($size)) {
+        $sizeRaw = $request->query->get('size');
+        if (!self::isValidUploadSize($sizeRaw)) {
             return ApiResponse::error('Invalid size parameter', 'INVALID_SIZE_PARAMETER', 400);
         }
 
-        // For now, return a simple response with mock data
-        // In a real implementation, you would generate presigned URLs for S3
-        $partSize = 5 * 1024 * 1024; // 5MB parts
-        $totalParts = ceil((int) $size / $partSize);
-
-        $parts = [];
-        for ($i = 1; $i <= $totalParts; ++$i) {
-            $parts[] = "https://example.com/upload/part{$i}"; // Mock URLs
+        $size = (int) $sizeRaw;
+        if (!BackupStorageService::isRemote($backup)) {
+            return ApiResponse::error('This backup is not stored on remote object storage', 'BACKUP_NOT_REMOTE', 400);
         }
+
+        try {
+            $info = BackupStorageService::uploadInfo($backup, $server, $size);
+        } catch (StorageException $e) {
+            return ApiResponse::error($e->getMessage(), $e->errorCode(), $e->status());
+        } catch (\Throwable $e) {
+            App::getInstance(true)->getLogger()->error('Backup upload presign failed for ' . $backupUuid . ': ' . $e->getMessage());
+
+            return ApiResponse::error('Failed to prepare remote backup upload: ' . $e->getMessage(), 'BACKUP_PRESIGN_FAILED', 502);
+        }
+        $parts = $info['parts'] ?? [];
+        $partSize = $info['part_size'] ?? ($info['chunk_size'] ?? 0);
 
         // Emit event
         global $eventManager;
@@ -148,6 +162,7 @@ class WingsBackupController
                 'server' => $server,
                 'node' => $node,
                 'upload_info' => [
+                    'adapter' => $info['adapter'] ?? 's3',
                     'parts' => $parts,
                     'part_size' => $partSize,
                     'total_size' => $size,
@@ -155,10 +170,7 @@ class WingsBackupController
             ]
         );
 
-        return ApiResponse::success([
-            'parts' => $parts,
-            'part_size' => $partSize,
-        ]);
+        return ApiResponse::success($info);
     }
 
     #[OA\Post(
@@ -234,14 +246,27 @@ class WingsBackupController
             return ApiResponse::error('Invalid backup completion payload', 'INVALID_REQUEST_BODY', 400);
         }
 
-        // Add upload_id if provided
-        if (!empty($body['upload_id'])) {
-            $updateData['upload_id'] = $body['upload_id'];
+        // Remote (S3) backups: complete or abort the multipart upload before marking the backup.
+        if (BackupStorageService::isRemote($backup) && empty($backup['completed_at'])) {
+            try {
+                BackupStorageService::finalize($backup, $server, $body);
+            } catch (\Throwable $e) {
+                App::getInstance(true)->getLogger()->error('Finalizing remote backup ' . $backupUuid . ' failed: ' . $e->getMessage());
+                $updateData['is_successful'] = 0;
+                unset($updateData['checksum'], $updateData['bytes']);
+            }
         }
 
         // Update the backup
         if (!Backup::updateBackup($backup['id'], $updateData)) {
             return ApiResponse::error('Failed to update backup', 'UPDATE_FAILED', 500);
+        }
+
+        // Only the first report notifies; Wings may retry the callback.
+        if (empty($backup['completed_at'])) {
+            InboxNotifier::backupFinished($backup, $server, (int) ($updateData['is_successful'] ?? 0) === 1);
+            $successful = (int) ($updateData['is_successful'] ?? 0) === 1;
+            WebhookDispatcher::dispatch($successful ? 'backup.completed' : 'backup.failed', static fn (): array => WebhookPayloads::backup(array_merge($backup, $updateData), $server));
         }
 
         // Emit event
@@ -306,22 +331,6 @@ class WingsBackupController
             return ApiResponse::error('Invalid Wings authentication', 'INVALID_WINGS_AUTH', 403);
         }
 
-        // Get backup info
-        $backup = Backup::getBackupByUuid($backupUuid);
-        if (!$backup) {
-            return ApiResponse::error('Backup not found', 'BACKUP_NOT_FOUND', 404);
-        }
-
-        // Get server info to verify it belongs to this node
-        $server = Server::getServerById($backup['server_id']);
-        if (!$server) {
-            return ApiResponse::error('Server not found', 'SERVER_NOT_FOUND', 404);
-        }
-
-        if ($server['node_id'] != $node['id']) {
-            return ApiResponse::error('Server not found on this node', 'SERVER_NOT_FOUND', 404);
-        }
-
         // Parse request body
         $body = json_decode($request->getContent(), true);
         if (!$body) {
@@ -332,6 +341,38 @@ class WingsBackupController
         if (!isset($body['successful'])) {
             return ApiResponse::error('Missing required field: successful', 'MISSING_REQUIRED_FIELD', 400);
         }
+
+        // A restore the panel recorded (a server created from a backup, or a kept backup restored
+        // onto another server) is matched by that record, so it still finishes when the backup was
+        // deleted in the meantime.
+        try {
+            $server = \App\Services\Backup\ServerFromBackupService::onRestoreReported($node, $backupUuid, $body);
+        } catch (\App\Services\Backup\ServerFromBackupException $e) {
+            return ApiResponse::error($e->getMessage(), $e->errorCode(), $e->status());
+        }
+
+        $backup = Backup::getBackupByUuid($backupUuid);
+        if ($server === null) {
+            // An ordinary restore of a server's own backup.
+            if (!$backup) {
+                return ApiResponse::error('Backup not found', 'BACKUP_NOT_FOUND', 404);
+            }
+            $server = !empty($backup['server_id']) ? Server::getServerById((int) $backup['server_id']) : null;
+            if (!$server) {
+                return ApiResponse::error('Server not found', 'SERVER_NOT_FOUND', 404);
+            }
+
+            if ($server['node_id'] != $node['id']) {
+                return ApiResponse::error('Server not found on this node', 'SERVER_NOT_FOUND', 404);
+            }
+
+            // A report for another server is only accepted when the panel recorded that restore.
+            $reportedUuid = self::normalizeReportedServerUuid($body['server_uuid'] ?? null);
+            if ($reportedUuid !== '' && $reportedUuid !== strtolower((string) $server['uuid'])) {
+                return ApiResponse::error('Server not found on this node', 'SERVER_NOT_FOUND', 404);
+            }
+        }
+        $backup ??= ['uuid' => $backupUuid];
 
         // Log the restoration completion
         // In a real implementation, you might want to update the backup record
@@ -351,5 +392,19 @@ class WingsBackupController
         );
 
         return ApiResponse::success(null, 'Backup restoration reported successfully', 204);
+    }
+
+    public static function isValidUploadSize(mixed $size): bool
+    {
+        if ($size === null || $size === '' || !is_numeric($size)) {
+            return false;
+        }
+
+        return (int) $size >= 0;
+    }
+
+    public static function normalizeReportedServerUuid(mixed $value): string
+    {
+        return is_string($value) ? strtolower(trim($value)) : '';
     }
 }

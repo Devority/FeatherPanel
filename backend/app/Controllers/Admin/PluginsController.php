@@ -21,16 +21,25 @@ use App\App;
 use App\Chat\Activity;
 use App\Helpers\DemoGuard;
 use App\Helpers\ApiResponse;
+use App\Plugins\PluginState;
 use App\Chat\InstalledPlugin;
 use App\Plugins\PluginConfig;
+use App\Plugins\PluginHealth;
 use OpenApi\Attributes as OA;
 use App\Helpers\PanelAssetUrl;
 use App\Config\ConfigInterface;
+use App\Helpers\SafeUrlFetcher;
 use App\Plugins\PluginSettings;
+use App\Plugins\PluginIsolation;
+use App\Plugins\PluginMigrations;
+use App\Plugins\PluginPermissions;
 use App\Helpers\AddonPackageHelper;
 use App\Plugins\PluginDependencies;
 use App\CloudFlare\CloudFlareRealIP;
+use App\Plugins\PluginSettingCrypto;
+use App\Plugins\PluginSettingsSchema;
 use App\Plugins\PluginFrontendScanner;
+use App\Plugins\PluginRequiredConfigs;
 use App\Plugins\PluginFrontendVisibility;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -54,6 +63,7 @@ use App\Plugins\Events\Events\PluginsSettingsEvent;
             new OA\Property(property: 'loaded', type: 'boolean', description: 'Whether plugin is loaded in memory'),
             new OA\Property(property: 'unmetDependencies', type: 'array', items: new OA\Items(type: 'string'), description: 'List of unmet dependencies'),
             new OA\Property(property: 'missingConfigs', type: 'array', items: new OA\Items(type: 'string'), description: 'List of missing required configurations'),
+            new OA\Property(property: 'configured', type: 'boolean', description: 'False when required settings are missing or empty. The plugin stays loaded.'),
         ]),
         new OA\Property(property: 'configSchema', type: 'array', items: new OA\Items(type: 'object'), description: 'Plugin configuration schema'),
     ]
@@ -114,6 +124,21 @@ class PluginsController
                 ? $pluginManager->getPluginsWithoutLoader()
                 : $loaded;
 
+            if (!DemoGuard::isDemo()) {
+                try {
+                    PluginMigrations::runAllPending($allInstalled);
+                } catch (\Throwable $e) {
+                    App::getInstance(true)->getLogger()->warning('Failed to auto-run pending plugin migrations: ' . $e->getMessage());
+                }
+            }
+
+            $pendingByPlugin = [];
+            try {
+                $pendingByPlugin = PluginMigrations::pendingByPlugin($allInstalled);
+            } catch (\Throwable $e) {
+                App::getInstance(true)->getLogger()->warning('Failed to list pending plugin migrations: ' . $e->getMessage());
+            }
+
             $pluginsList = [];
             foreach ($allInstalled as $identifier) {
                 // Read config even if not loaded
@@ -127,7 +152,7 @@ class PluginsController
                 $configSchema = PluginConfig::getPluginRequiredAdminConfig($identifier);
 
                 // Augment plugin info for frontend consumption
-                $info = $this->addRuntimeStatus($identifier, $info, $loaded);
+                $info = $this->addRuntimeStatus($identifier, $info, $loaded, $pendingByPlugin[$identifier] ?? []);
                 $info['configSchema'] = $configSchema;
                 if (isset($info['plugin']['icon']) && is_string($info['plugin']['icon'])) {
                     $rewritten = PanelAssetUrl::rewriteCloudStorageIcon($info['plugin']['icon']);
@@ -138,9 +163,12 @@ class PluginsController
                 $pluginsList[$identifier] = $info;
             }
 
-            return ApiResponse::success(['plugins' => $pluginsList], 'Successfully fetched plugins overview', 200);
+            return ApiResponse::success([
+                'plugins' => $pluginsList,
+                'safeMode' => PluginIsolation::isSafeMode(),
+            ], 'Successfully fetched plugins overview', 200);
         } catch (\Exception $e) {
-            return ApiResponse::error('Failed to fetch plugins statistics: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to fetch plugins statistics: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
@@ -189,14 +217,19 @@ class PluginsController
                 ]);
             }
 
+            // Save conf.yml defaults for settings that were never stored (plugins installed before defaults were applied).
+            try {
+                PluginSettings::applyDefaults($identifier, PluginConfig::getPluginRequiredAdminConfig($identifier));
+            } catch (\Throwable $e) {
+                App::getInstance(true)->getLogger()->warning(
+                    'Failed to apply default settings for plugin ' . $identifier . ': ' . $e->getMessage()
+                );
+            }
+
             global $pluginManager;
             $info = $this->addRuntimeStatus($identifier, $info, $pluginManager->getLoadedMemoryPlugins());
 
-            $settings = PluginSettings::getSettings($identifier);
-            $settingsList = [];
-            foreach ($settings as $setting) {
-                $settingsList[$setting['key']] = $setting['value'];
-            }
+            $settingsList = PluginSettingCrypto::maskSettings($identifier, PluginSettings::getSettingValues($identifier));
 
             // Get enhanced config schema if available
             $configSchema = PluginConfig::getPluginRequiredAdminConfig($identifier);
@@ -219,7 +252,7 @@ class PluginsController
                 'allowedOnlyOnSpells' => $allowedSpellIds,
             ], 'Plugin config fetched successfully', 200);
         } catch (\Exception $e) {
-            return ApiResponse::error('Failed to fetch plugin config: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to fetch plugin config: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
@@ -260,7 +293,7 @@ class PluginsController
                 'visibility' => $this->buildVisibilityPayload($identifier, $settingsList),
             ], 'Plugin visibility controls fetched successfully', 200);
         } catch (\Exception $e) {
-            return ApiResponse::error('Failed to fetch plugin visibility controls: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to fetch plugin visibility controls: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
@@ -294,7 +327,7 @@ class PluginsController
                     ]
                 )
             ),
-            new OA\Response(response: 400, description: 'Bad request - Invalid JSON, missing key/value, or invalid plugin identifier'),
+            new OA\Response(response: 400, description: 'Bad request - Invalid JSON, missing key/value, invalid plugin identifier, or a value that fails the conf.yml required/validation rules (PLUGIN_SETTING_INVALID)'),
             new OA\Response(response: 401, description: 'Unauthorized'),
             new OA\Response(response: 403, description: 'Forbidden - Insufficient permissions'),
             new OA\Response(response: 404, description: 'Plugin not found'),
@@ -311,22 +344,47 @@ class PluginsController
             }
 
             $data = json_decode($request->getContent(), true);
-            if (json_last_error() !== JSON_ERROR_NONE) {
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
                 return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
             }
 
-            if (!isset($data['key']) || empty($data['key'])) {
+            if (!isset($data['key']) || !is_string($data['key']) || $data['key'] === '') {
                 return ApiResponse::error('Missing key parameter', 'MISSING_KEY', 400);
             }
 
-            if (!isset($data['value']) || empty($data['value'])) {
+            // '' and '0' are valid values (cleared field, numeric zero); only a missing value is an error.
+            if (!array_key_exists('value', $data) || !is_scalar($data['value'])) {
                 return ApiResponse::error('Missing value parameter', 'MISSING_VALUE', 400);
             }
 
             $key = $data['key'];
-            $value = $data['value'];
+            $value = is_bool($data['value']) ? ($data['value'] ? 'true' : 'false') : (string) $data['value'];
 
-            PluginSettings::setSettings($identifier, $key, ['value' => $value]);
+            $field = PluginSettingsSchema::field(PluginConfig::getPluginRequiredAdminConfig($identifier), $key);
+            if ($value === PluginSettingCrypto::MASK && $field !== null && PluginSettingCrypto::isSensitiveType($field['type'] ?? null)) {
+                return ApiResponse::success([
+                    'identifier' => $identifier,
+                    'key' => $key,
+                    'value' => PluginSettingCrypto::MASK,
+                ], 'Setting unchanged', 200);
+            }
+
+            // Enforce `required` and `validation` from the conf.yml `config:` block for declared settings.
+            if ($field !== null) {
+                $errors = PluginSettingsSchema::validateValue($field, $value);
+                if ($errors !== []) {
+                    return ApiResponse::error(implode(' ', $errors), 'PLUGIN_SETTING_INVALID', 400, [
+                        'key' => $key,
+                        'errors' => $errors,
+                    ]);
+                }
+            }
+
+            try {
+                PluginSettings::setSettings($identifier, $key, ['value' => $value]);
+            } catch (\Throwable $e) {
+                return ApiResponse::error('Could not store this setting', 'PLUGIN_SETTING_INVALID', 400);
+            }
 
             // Log activity
             $admin = $request->attributes->get('user');
@@ -348,10 +406,14 @@ class PluginsController
                 ]);
             }
 
+            $responseValue = PluginSettingCrypto::isSensitiveType(PluginSettingCrypto::fieldType($identifier, $key))
+                ? PluginSettingCrypto::MASK
+                : $value;
+
             return ApiResponse::success([
                 'identifier' => $identifier,
                 'key' => $key,
-                'value' => $value,
+                'value' => $responseValue,
             ], 'Setting updated successfully', 200);
         } catch (\Exception $e) {
             return ApiResponse::error('Failed to update setting: ' . $e->getMessage(), 'SETTING_UPDATE_FAILED', 500);
@@ -404,7 +466,7 @@ class PluginsController
             }
 
             $data = json_decode($request->getContent(), true);
-            if (json_last_error() !== JSON_ERROR_NONE) {
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
                 return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
             }
 
@@ -494,7 +556,7 @@ class PluginsController
             }
 
             $data = json_decode($request->getContent(), true);
-            if (json_last_error() !== JSON_ERROR_NONE) {
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
                 return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
             }
 
@@ -573,6 +635,10 @@ class PluginsController
             return $demoDeny;
         }
 
+        if (!preg_match('/^[a-zA-Z0-9_\-]+$/', $identifier)) {
+            return ApiResponse::error('Invalid addon identifier', 'INVALID_IDENTIFIER', 400);
+        }
+
         try {
             if (!defined('APP_ADDONS_DIR')) {
                 define('APP_ADDONS_DIR', dirname(__DIR__, 3) . '/storage/addons');
@@ -580,6 +646,13 @@ class PluginsController
             $pluginDir = APP_ADDONS_DIR . '/' . $identifier;
             if (!file_exists($pluginDir)) {
                 return ApiResponse::error('Addon not found', 'ADDON_NOT_FOUND', 404);
+            }
+
+            $payload = json_decode($request->getContent() ?: '{}', true);
+            $cleanupRequested = is_array($payload) && filter_var($payload['cleanup'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $cleanupResult = null;
+            if ($cleanupRequested) {
+                $cleanupResult = PluginMigrations::cleanup($identifier);
             }
 
             $phpFiles = glob($pluginDir . '/*.php') ?: [];
@@ -618,14 +691,23 @@ class PluginsController
                 App::getInstance(true)->getLogger()->warning('Failed to track plugin uninstallation: ' . $e->getMessage());
             }
 
-            return ApiResponse::success([], 'Addon uninstalled successfully', 200);
+            PluginState::resetCache();
+            PluginPermissions::resetCache();
+
+            return ApiResponse::success([
+                'cleanup' => $cleanupResult,
+            ], 'Addon uninstalled successfully', 200);
         } catch (\Exception $e) {
-            return ApiResponse::error('Failed to uninstall addon: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to uninstall addon: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
     public function export(Request $request, string $identifier): Response
     {
+        if (!preg_match('/^[a-zA-Z0-9_\-]+$/', $identifier)) {
+            return ApiResponse::error('Invalid addon identifier', 'INVALID_IDENTIFIER', 400);
+        }
+
         try {
             // Restrict export to developer mode only.
             $config = App::getInstance(true)->getConfig();
@@ -698,7 +780,7 @@ class PluginsController
                 ]
             );
         } catch (\Exception $e) {
-            return ApiResponse::error('Failed to export addon: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to export addon: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
@@ -782,7 +864,7 @@ class PluginsController
 
             return CloudPluginsController::getInstance()->performAddonInstall($tempDir, null);
         } catch (\Exception $e) {
-            return ApiResponse::error('Failed to upload install addon: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to upload install addon: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
@@ -833,13 +915,7 @@ class PluginsController
                 return ApiResponse::error('Failed to prepare addons directory', 'ADDONS_DIR_CREATE_FAILED', 500);
             }
 
-            $context = stream_context_create([
-                'http' => [
-                    'timeout' => 30,
-                    'ignore_errors' => true,
-                ],
-            ]);
-            $fileContent = @file_get_contents($url, false, $context);
+            $fileContent = SafeUrlFetcher::fetch($url);
             if ($fileContent === false) {
                 return ApiResponse::error('Failed to download file from URL', 'DOWNLOAD_FAILED', 500);
             }
@@ -857,7 +933,7 @@ class PluginsController
 
             return CloudPluginsController::getInstance()->performAddonInstall($tempDir, null);
         } catch (\Exception $e) {
-            return ApiResponse::error('Failed to install from URL: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to install from URL: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
@@ -896,6 +972,10 @@ class PluginsController
     )]
     public function resyncSymlinks(Request $request, string $identifier): Response
     {
+        if (!preg_match('/^[a-zA-Z0-9_\-]+$/', $identifier)) {
+            return ApiResponse::error('Invalid plugin identifier', 'INVALID_IDENTIFIER', 400);
+        }
+
         try {
             if (!defined('APP_ADDONS_DIR')) {
                 define('APP_ADDONS_DIR', dirname(__DIR__, 3) . '/storage/addons');
@@ -963,11 +1043,155 @@ class PluginsController
         } catch (\Exception $e) {
             App::getInstance(true)->getLogger()->error('Failed to resync symlinks for ' . $identifier . ': ' . $e->getMessage());
 
-            return ApiResponse::error('Failed to resync symlinks: ' . $e->getMessage(), 500);
+            return ApiResponse::error('Failed to resync symlinks: ' . $e->getMessage(), 'INTERNAL_SERVER_ERROR', 500);
         }
     }
 
-    private function addRuntimeStatus(string $identifier, array $info, array $loaded): array
+    public function setEnabled(Request $request, string $identifier): Response
+    {
+        if (($demoDeny = DemoGuard::denyIfDemo()) !== null) {
+            return $demoDeny;
+        }
+
+        if (!preg_match('/^[a-zA-Z0-9_\-]+$/', $identifier)) {
+            return ApiResponse::error('Invalid addon identifier', 'INVALID_IDENTIFIER', 400);
+        }
+
+        $payload = json_decode($request->getContent() ?: '{}', true);
+        if (!is_array($payload) || !array_key_exists('enabled', $payload)) {
+            return ApiResponse::error('Missing enabled flag', 'INVALID_PAYLOAD', 400);
+        }
+
+        $enabled = $payload['enabled'];
+        if (is_string($enabled)) {
+            $enabled = in_array(strtolower($enabled), ['1', 'true', 'yes', 'on'], true);
+        } elseif (is_int($enabled)) {
+            $enabled = $enabled === 1;
+        } elseif (!is_bool($enabled)) {
+            return ApiResponse::error('Invalid enabled flag', 'INVALID_PAYLOAD', 400);
+        }
+
+        $result = PluginState::setEnabled($identifier, (bool) $enabled);
+        if (!$result['ok']) {
+            $code = str_contains(strtolower($result['message']), 'not found') ? 404 : 400;
+
+            return ApiResponse::error($result['message'], 'PLUGIN_STATE_FAILED', $code);
+        }
+
+        PluginPermissions::resetCache();
+        $this->logPluginActivity($request, $identifier, $enabled ? 'plugin_enabled' : 'plugin_disabled');
+
+        return ApiResponse::success([
+            'identifier' => $identifier,
+            'enabled' => $result['enabled'],
+        ], $result['message'], 200);
+    }
+
+    public function retry(Request $request, string $identifier): Response
+    {
+        if (($demoDeny = DemoGuard::denyIfDemo()) !== null) {
+            return $demoDeny;
+        }
+
+        if (!preg_match('/^[a-zA-Z0-9_\-]+$/', $identifier)) {
+            return ApiResponse::error('Invalid addon identifier', 'INVALID_IDENTIFIER', 400);
+        }
+
+        $info = PluginConfig::getConfig($identifier);
+        if (empty($info) || !isset($info['plugin'])) {
+            return ApiResponse::error('Plugin not found', 'PLUGIN_NOT_FOUND', 404);
+        }
+
+        PluginIsolation::clearFailures($identifier);
+        $result = PluginState::setEnabled($identifier, true);
+        if (!$result['ok']) {
+            $code = str_contains(strtolower($result['message']), 'not found') ? 404 : 400;
+
+            return ApiResponse::error($result['message'], 'PLUGIN_STATE_FAILED', $code);
+        }
+
+        PluginPermissions::resetCache();
+        $this->logPluginActivity($request, $identifier, 'plugin_retry');
+
+        return ApiResponse::success([
+            'identifier' => $identifier,
+            'enabled' => true,
+            'diagnostics' => PluginHealth::diagnostics($identifier),
+        ], 'Plugin is ready to load again', 200);
+    }
+
+    public function runMigrations(Request $request, string $identifier): Response
+    {
+        if (($demoDeny = DemoGuard::denyIfDemo()) !== null) {
+            return $demoDeny;
+        }
+
+        if (!preg_match('/^[a-zA-Z0-9_\-]+$/', $identifier)) {
+            return ApiResponse::error('Invalid addon identifier', 'INVALID_IDENTIFIER', 400);
+        }
+
+        $info = PluginConfig::getConfig($identifier);
+        if (empty($info) || !isset($info['plugin'])) {
+            return ApiResponse::error('Plugin not found', 'PLUGIN_NOT_FOUND', 404);
+        }
+
+        $result = PluginMigrations::run($identifier);
+        $this->logPluginActivity($request, $identifier, 'plugin_migrations_run', [
+            'executed' => $result['executed'],
+            'failed' => $result['failed'],
+        ]);
+
+        $status = $result['failed'] > 0 ? 207 : 200;
+
+        return ApiResponse::success([
+            'identifier' => $identifier,
+            'pendingMigrations' => PluginMigrations::pending($identifier),
+            'result' => $result,
+        ], $result['failed'] > 0 ? 'Some plugin migrations failed' : 'Plugin migrations finished', $status);
+    }
+
+    public function runAllMigrations(Request $request): Response
+    {
+        if (($demoDeny = DemoGuard::denyIfDemo()) !== null) {
+            return $demoDeny;
+        }
+
+        $result = PluginMigrations::runAllPending();
+
+        return ApiResponse::success($result, 'Pending plugin migrations finished', $result['failed'] > 0 ? 207 : 200);
+    }
+
+    public function permissionCatalog(Request $request): Response
+    {
+        return ApiResponse::success([
+            'admin' => PluginPermissions::adminCatalog(),
+            'subuser' => PluginPermissions::subuserCatalog(),
+        ], 'Plugin permission catalog fetched successfully', 200);
+    }
+
+    public function diagnostics(Request $request, string $identifier): Response
+    {
+        $info = PluginConfig::getConfig($identifier);
+        if (empty($info) || !isset($info['plugin'])) {
+            return ApiResponse::error('Plugin not found', 'PLUGIN_NOT_FOUND', 404);
+        }
+
+        return ApiResponse::success(PluginHealth::diagnostics($identifier), 'Plugin diagnostics fetched successfully', 200);
+    }
+
+    public function logs(Request $request, string $identifier): Response
+    {
+        $info = PluginConfig::getConfig($identifier);
+        if (empty($info) || !isset($info['plugin'])) {
+            return ApiResponse::error('Plugin not found', 'PLUGIN_NOT_FOUND', 404);
+        }
+
+        return ApiResponse::success([
+            'lines' => PluginHealth::logTail($identifier),
+        ], 'Plugin logs fetched successfully', 200);
+    }
+
+    private function addRuntimeStatus(string $identifier, array $info, array $loaded, ?array $pendingMigrations = null): array
     {
         $unmetDependencies = [];
         try {
@@ -980,16 +1204,7 @@ class PluginsController
 
         $missingConfigs = [];
         try {
-            $required = $info['plugin']['requiredConfigs'] ?? [];
-            if (is_array($required) && $required !== []) {
-                $settings = PluginSettings::getSettings($identifier);
-                $configuredKeys = array_column($settings, 'key');
-                foreach ($required as $requiredKey) {
-                    if (!in_array($requiredKey, $configuredKeys, true)) {
-                        $missingConfigs[] = $requiredKey;
-                    }
-                }
-            }
+            $missingConfigs = PluginRequiredConfigs::getMissingConfigs($identifier, $info);
         } catch (\Throwable $e) {
             App::getInstance(true)->getLogger()->warning(
                 'Failed to check required configuration for plugin ' . $identifier . ': ' . $e->getMessage()
@@ -999,6 +1214,30 @@ class PluginsController
         $info['plugin']['loaded'] = in_array($identifier, $loaded, true);
         $info['plugin']['unmetDependencies'] = $unmetDependencies;
         $info['plugin']['missingConfigs'] = $missingConfigs;
+        // The plugin stays loaded when settings are missing; the admin UI shows it as not configured.
+        $info['plugin']['configured'] = $missingConfigs === [];
+        $info['plugin']['enabled'] = PluginState::isEnabled($identifier);
+        $pendingFiles = $pendingMigrations ?? PluginMigrations::pending($identifier);
+        $info['plugin']['pendingMigrations'] = $pendingFiles;
+        $info['plugin']['pendingMigrationCount'] = count($pendingFiles);
+        $declared = PluginPermissions::fromConfig($identifier, $info);
+        $info['plugin']['permissions'] = $declared['admin'];
+        $info['plugin']['subuserPermissions'] = $declared['subuser'];
+        $info['plugin']['cleanupTables'] = PluginMigrations::declaredTables($identifier);
+        try {
+            $health = PluginHealth::diagnostics($identifier);
+            $info['plugin']['autoDisabled'] = !empty($health['autoDisabled']);
+            $info['plugin']['autoDisabledReason'] = (string) ($health['autoDisabledReason'] ?? '');
+            $info['plugin']['failureCount'] = (int) ($health['failureCount'] ?? 0);
+            $info['plugin']['quarantined'] = !empty($health['quarantined']);
+            $info['plugin']['lastError'] = $health['lastError'] ?? null;
+        } catch (\Throwable $e) {
+            $info['plugin']['autoDisabled'] = false;
+            $info['plugin']['autoDisabledReason'] = '';
+            $info['plugin']['failureCount'] = 0;
+            $info['plugin']['quarantined'] = false;
+            $info['plugin']['lastError'] = null;
+        }
 
         return $info;
     }
@@ -1324,5 +1563,56 @@ class PluginsController
         }
 
         return $patterns;
+    }
+
+    /**
+     * Plain sentence for the activity feed, in the same style as the other admin activity logs.
+     *
+     * @param array<string, mixed> $context
+     */
+    private function describePluginActivity(string $identifier, string $action, array $context = []): string
+    {
+        switch ($action) {
+            case 'plugin_enabled':
+                return "Enabled plugin {$identifier}";
+            case 'plugin_disabled':
+                return "Disabled plugin {$identifier}";
+            case 'plugin_retry':
+                return "Retried plugin {$identifier}";
+            case 'plugin_migrations_run':
+                $text = "Ran migrations for plugin {$identifier}";
+                if (isset($context['executed']) || isset($context['failed'])) {
+                    $executed = (int) ($context['executed'] ?? 0);
+                    $failed = (int) ($context['failed'] ?? 0);
+                    $text .= " ({$executed} executed, {$failed} failed)";
+                }
+
+                return $text;
+            default:
+                $label = trim((string) preg_replace('/[_\s]+/', ' ', $action));
+                if (str_starts_with($label, 'plugin ')) {
+                    $label = substr($label, 7);
+                }
+
+                return ucfirst($label !== '' ? $label : 'Changed') . " plugin {$identifier}";
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $context
+     */
+    private function logPluginActivity(Request $request, string $identifier, string $action, array $context = []): void
+    {
+        try {
+            $user = $request->attributes->get('user');
+            Activity::createActivity([
+                'user_uuid' => is_array($user) ? (string) ($user['uuid'] ?? '') : '',
+                'name' => $action,
+                'context' => $this->describePluginActivity($identifier, $action, $context),
+                'ip_address' => CloudFlareRealIP::getRealIP(),
+            ]);
+        } catch (\Throwable $e) {
+            App::getInstance(true)->getLogger()->warning('Failed to log plugin activity: ' . $e->getMessage());
+        }
     }
 }

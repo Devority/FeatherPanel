@@ -15,22 +15,24 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import axios from 'axios';
-import { Plus, Search, Pencil, Trash2, Ticket as TicketIcon, Tags, Info, HelpCircle } from 'lucide-react';
+import { Plus, Pencil, Trash2, Ticket as TicketIcon, Tags, Info, HelpCircle } from 'lucide-react';
 import Image from 'next/image';
 import { PageHeader } from '@/components/featherui/PageHeader';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { TicketSettingsTabs } from '@/components/admin/TicketSettingsTabs';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
-import { EmptyState } from '@/components/featherui/EmptyState';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Sheet, SheetDescription, SheetHeader, SheetTitle, SheetFooter } from '@/components/ui/sheet';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
-import { PageCard } from '@/components/featherui/PageCard';
 import { cn, resolveAttachmentUrl } from '@/lib/utils';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 
@@ -228,28 +230,21 @@ export default function TicketCategoriesPage() {
                         </Button>
                     }
                 />
+                <TicketSettingsTabs />
 
-                <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                    <div className='group relative w-full flex-1'>
-                        <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                        <Input
-                            placeholder={t('admin.tickets.categories.search_placeholder')}
-                            value={search}
-                            onChange={(e) => setSearch(e.target.value)}
-                            className='h-11 w-full pl-10'
-                        />
-                    </div>
-                </div>
+                <AdminListToolbar
+                    searchPlaceholder={t('admin.tickets.categories.search_placeholder')}
+                    searchValue={search}
+                    onSearchChange={(value) => setSearch(value)}
+                />
 
                 {loading ? (
                     <TableSkeleton count={5} />
                 ) : filteredCategories.length === 0 ? (
-                    <EmptyState
+                    <ListEmptyState
                         icon={Tags}
-                        title={t('admin.tickets.categories.no_results') || t('admin.tickets.no_results')}
-                        description={
-                            t('admin.tickets.categories.search_placeholder') || t('admin.tickets.search_placeholder')
-                        }
+                        title={t('emptyStates.ticketCategories.title')}
+                        description={t('emptyStates.ticketCategories.description')}
                         action={
                             <Button
                                 onClick={() => {
@@ -260,16 +255,18 @@ export default function TicketCategoriesPage() {
                                 {t('admin.tickets.categories.create')}
                             </Button>
                         }
+                        filtered={Boolean(search.trim())}
+                        onClearFilters={() => setSearch('')}
                     />
                 ) : (
-                    <div className='grid grid-cols-1 gap-4'>
+                    <ResourceTable>
                         {filteredCategories.map((category) => (
                             <ResourceCard
                                 key={category.id}
                                 icon={({ className }: { className?: string }) => (
                                     <div
                                         className={cn(
-                                            'bg-primary/10 relative flex items-center justify-center overflow-hidden rounded-xl',
+                                            'relative flex items-center justify-center overflow-hidden rounded-lg',
                                             className,
                                         )}
                                     >
@@ -282,7 +279,7 @@ export default function TicketCategoriesPage() {
                                                 unoptimized
                                             />
                                         ) : (
-                                            <div className='bg-primary/10 text-primary flex h-8 w-8 items-center justify-center rounded-lg'>
+                                            <div className='fp-icon-tile flex h-8 w-8 items-center justify-center rounded-lg'>
                                                 <TicketIcon className='h-4 w-4' />
                                             </div>
                                         )}
@@ -290,24 +287,40 @@ export default function TicketCategoriesPage() {
                                 )}
                                 title={category.name}
                                 subtitle={category.support_email}
-                                style={{ borderLeft: `4px solid ${category.color}` }}
                                 description={
-                                    <div className='text-muted-foreground flex items-center gap-4 text-sm'>
-                                        <span>
-                                            {t('admin.tickets.categories.form.open_hours')}:{' '}
-                                            {category.open_hours || 'N/A'}
-                                        </span>
+                                    <div className='text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-sm'>
+                                        {category.color && (
+                                            <span className='inline-flex items-center gap-1.5'>
+                                                <span
+                                                    aria-hidden
+                                                    className='h-2 w-2 rounded-full'
+                                                    style={{ backgroundColor: category.color }}
+                                                />
+                                                <span className='font-mono text-xs'>{category.color}</span>
+                                            </span>
+                                        )}
+                                        {category.open_hours && (
+                                            <span>
+                                                {t('admin.tickets.categories.form.open_hours')}: {category.open_hours}
+                                            </span>
+                                        )}
                                     </div>
                                 }
                                 actions={
                                     <div className='flex items-center gap-2'>
-                                        <Button size='sm' variant='ghost' onClick={() => openEdit(category)}>
+                                        <Button
+                                            aria-label={t('common.edit')}
+                                            size='sm'
+                                            variant='ghost'
+                                            onClick={() => openEdit(category)}
+                                        >
                                             <Pencil className='h-4 w-4' />
                                         </Button>
                                         <Button
+                                            aria-label={t('common.delete')}
                                             size='sm'
                                             variant='ghost'
-                                            className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                            className='hover:text-destructive hover:bg-destructive/10'
                                             onClick={() => handleDelete(category.id)}
                                         >
                                             <Trash2 className='h-4 w-4' />
@@ -316,7 +329,7 @@ export default function TicketCategoriesPage() {
                                 }
                             />
                         ))}
-                    </div>
+                    </ResourceTable>
                 )}
 
                 <Sheet open={createOpen} onOpenChange={setCreateOpen}>
@@ -359,7 +372,7 @@ export default function TicketCategoriesPage() {
                                         type='color'
                                         value={formData.color}
                                         onChange={(e) => setFormData({ ...formData, color: e.target.value })}
-                                        className='h-11 w-12 p-1'
+                                        className='w-12 p-1'
                                     />
                                     <Input
                                         value={formData.color}
@@ -382,7 +395,7 @@ export default function TicketCategoriesPage() {
                                 <Input
                                     value={formData.open_hours}
                                     onChange={(e) => setFormData({ ...formData, open_hours: e.target.value })}
-                                    placeholder='Mon-Fri 9AM-5PM'
+                                    placeholder={t('ui.admin.tickets.categories.monFri9AM5PM')}
                                 />
                             </div>
                             <SheetFooter>
@@ -434,7 +447,7 @@ export default function TicketCategoriesPage() {
                                         type='color'
                                         value={formData.color}
                                         onChange={(e) => setFormData({ ...formData, color: e.target.value })}
-                                        className='h-11 w-12 p-1'
+                                        className='w-12 p-1'
                                     />
                                     <Input
                                         value={formData.color}
@@ -457,7 +470,7 @@ export default function TicketCategoriesPage() {
                                 <Input
                                     value={formData.open_hours}
                                     onChange={(e) => setFormData({ ...formData, open_hours: e.target.value })}
-                                    placeholder='Mon-Fri 9AM-5PM'
+                                    placeholder={t('ui.admin.tickets.categories.monFri9AM5PM')}
                                 />
                             </div>
                             <SheetFooter>
@@ -469,27 +482,23 @@ export default function TicketCategoriesPage() {
                     </div>
                 </Sheet>
 
-                <div className='grid grid-cols-1 gap-6 pt-10 md:grid-cols-3'>
-                    <PageCard title={t('admin.tickets.categories.help.managing.title')} icon={Tags}>
+                <TipGrid>
+                    <TipCard title={t('admin.tickets.categories.help.managing.title')} icon={Tags}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.tickets.categories.help.managing.description')}
                         </p>
-                    </PageCard>
-                    <PageCard title={t('admin.tickets.categories.help.emails.title')} icon={Info}>
+                    </TipCard>
+                    <TipCard title={t('admin.tickets.categories.help.emails.title')} icon={Info}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.tickets.categories.help.emails.description')}
                         </p>
-                    </PageCard>
-                    <PageCard
-                        title={t('admin.tickets.categories.help.icons.title')}
-                        icon={HelpCircle}
-                        variant='warning'
-                    >
+                    </TipCard>
+                    <TipCard title={t('admin.tickets.categories.help.icons.title')} icon={HelpCircle} variant='warning'>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.tickets.categories.help.icons.description')}
                         </p>
-                    </PageCard>
-                </div>
+                    </TipCard>
+                </TipGrid>
             </div>
             <WidgetRenderer widgets={getWidgets('admin-tickets-categories', 'bottom-of-page')} />
         </>

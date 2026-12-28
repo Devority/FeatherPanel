@@ -154,17 +154,17 @@ export function useServersWebSocket() {
                 state.statsInterval = null;
             }
 
-            // Only request stats if server is running/starting
-            const liveData = serverLiveData[serverUuid];
-            if (liveData?.status === 'running' || liveData?.status === 'starting') {
-                state.statsInterval = setInterval(() => {
-                    if (isServerConnected(serverUuid)) {
-                        requestServerStats(serverUuid);
-                    }
-                }, STATS_REQUEST_INTERVAL);
-            }
+            // Stats are only pushed by Wings while the container is running. For every other
+            // state (offline, crashed, installing) the client has to ask for them, so keep
+            // polling for as long as the socket is connected instead of stopping whenever the
+            // server leaves the running state - otherwise the charts freeze until reload.
+            state.statsInterval = setInterval(() => {
+                if (isServerConnected(serverUuid)) {
+                    requestServerStats(serverUuid);
+                }
+            }, STATS_REQUEST_INTERVAL);
         },
-        [serverLiveData, isServerConnected, requestServerStats],
+        [isServerConnected, requestServerStats],
     );
 
     // Declare all functions first, then define them
@@ -232,6 +232,9 @@ export function useServersWebSocket() {
 
                 // Get new JWT token
                 const tokenData = await serversApi.getWebSocketToken(serverUuid);
+                // disconnectServer() (or unmount) clears isRefreshingToken while the request is in
+                // flight; do not reopen a socket for a server that is no longer wanted.
+                if (!state.isRefreshingToken) return;
                 state.jwtToken = tokenData.token;
                 state.jwtExpiresAt = tokenData.expires_at;
 
@@ -244,10 +247,17 @@ export function useServersWebSocket() {
                 }
                 state.isRefreshingToken = false;
             } catch (error) {
+                // Stale failure after disconnectServer()/unmount: must not revive the connection.
+                if (!state.isRefreshingToken) return;
                 console.error(`Token refresh error for server ${serverUuid}:`, error);
                 state.connectionStatus = 'disconnected';
                 state.wingsStatus = 'error';
                 state.isRefreshingToken = false;
+                // One failed refresh must not kill the stream until the page is reloaded:
+                // schedule a reconnect so the charts recover on their own.
+                if (scheduleReconnectRef.current) {
+                    scheduleReconnectRef.current(serverUuid);
+                }
             }
         },
         [setupTokenExpirationTimer],
@@ -264,6 +274,17 @@ export function useServersWebSocket() {
             return new Promise<void>((resolve, reject) => {
                 const ws = new WebSocket(connectionString);
                 state.websocket = ws;
+                let settled = false;
+                const settleOk = () => {
+                    if (settled) return;
+                    settled = true;
+                    resolve();
+                };
+                const settleErr = (err: Error) => {
+                    if (settled) return;
+                    settled = true;
+                    reject(err);
+                };
 
                 ws.onopen = () => {
                     ws.send(
@@ -284,12 +305,12 @@ export function useServersWebSocket() {
                             state.wingsStatus = 'healthy';
                             requestServerStats(serverUuid);
                             setupStatsInterval(serverUuid);
-                            resolve();
+                            settleOk();
                         } else if (data.event === 'auth_error') {
                             state.connectionStatus = 'disconnected';
                             state.wingsStatus = 'error';
                             ws.close();
-                            reject(new Error('Authentication failed'));
+                            settleErr(new Error('Authentication failed'));
                         } else if (data.event === 'status') {
                             const newStatus = data.args?.[0] || null;
                             updateServerLiveData(serverUuid, { status: newStatus });
@@ -352,7 +373,8 @@ export function useServersWebSocket() {
                         state.statsInterval = null;
                     }
 
-                    reject(new Error('WebSocket error'));
+                    // Wings/node down is common; reconnect loop handles it without console spam.
+                    settleErr(new Error('WebSocket error'));
                 };
             });
         },
@@ -448,7 +470,9 @@ export function useServersWebSocket() {
                     return;
                 }
 
-                console.error(`Connection error for server ${serverUuid}:`, error);
+                if (state.reconnectAttempts === 0) {
+                    console.debug(`Wings unreachable for server ${serverUuid}:`, error);
+                }
 
                 if (state.reconnectAttempts < MAX_RECONNECT_ATTEMPTS && scheduleReconnectRef.current) {
                     scheduleReconnectRef.current(serverUuid);

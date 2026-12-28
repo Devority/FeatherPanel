@@ -170,7 +170,7 @@ function consentPageHtml(opts: {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
-  <title>AI Connector — Authorize</title>
+  <title>AI Connector - Authorize</title>
   <style>${classicShellCss()}</style>
 </head>
 <body>
@@ -181,7 +181,7 @@ function consentPageHtml(opts: {
       <p class="muted">Allow this app to manage your servers. Pick one option below.</p>
 
       <div class="block">
-        <p class="block-title">1 — Sign in (recommended)</p>
+        <p class="block-title">1 - Sign in (recommended)</p>
         <p class="muted">Log in to your panel account and approve access.</p>
         <div class="actions">
           <a class="btn btn-primary" href="${panelUrl}">Continue</a>
@@ -189,7 +189,7 @@ function consentPageHtml(opts: {
       </div>
 
       <div class="block">
-        <p class="block-title">2 — Paste an API key</p>
+        <p class="block-title">2 - Paste an API key</p>
         <form method="post" action="/oauth/consent/complete">
           <input type="hidden" name="txn" value="${txn}" />
           <label class="field" for="api_key">API key</label>
@@ -214,7 +214,7 @@ function panelCallbackHtml(txn: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
-  <title>AI Connector — Completing</title>
+  <title>AI Connector - Completing</title>
   <style>${classicShellCss()}</style>
 </head>
 <body>
@@ -238,8 +238,8 @@ function panelCallbackHtml(txn: string): string {
         sub.textContent = hash.get('error_description') || err;
         return;
       }
-      const publicKey = hash.get('public_key');
-      if (!publicKey) {
+      const privateKey = hash.get('private_key');
+      if (!privateKey) {
         msg.className = 'err';
         msg.textContent = 'Missing API key';
         sub.textContent = 'Close this tab and click Connect again in Claude.';
@@ -251,7 +251,7 @@ function panelCallbackHtml(txn: string): string {
           'Content-Type': 'application/x-www-form-urlencoded',
           'Accept': 'application/json',
         },
-        body: new URLSearchParams({ txn, api_key: publicKey }),
+        body: new URLSearchParams({ txn, api_key: privateKey }),
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data && data.redirect_url) {
@@ -280,7 +280,7 @@ async function handleConsentComplete(
   res: Response,
 ): Promise<void> {
   const txn = String(req.body?.txn || req.query.txn || "").trim();
-  const apiKey = String(req.body?.api_key || req.body?.public_key || "").trim();
+  const apiKey = String(req.body?.api_key || "").trim();
   const wantsJson =
     String(req.headers.accept || "").includes("application/json") ||
     String(req.query.format || "") === "json";
@@ -316,7 +316,7 @@ async function handleConsentComplete(
         .json({ error: "invalid_grant", error_description: message });
       return;
     }
-    res.status(401).send(`Invalid API key: ${message}`);
+    res.status(401).type("text/plain").send("Invalid API key");
     return;
   }
 
@@ -335,7 +335,7 @@ async function handleConsentComplete(
         .json({ error: "server_error", error_description: message });
       return;
     }
-    res.status(400).send(message);
+    res.status(400).type("text/plain").send("Consent failed");
   }
 }
 

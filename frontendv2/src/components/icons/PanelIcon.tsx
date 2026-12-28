@@ -18,8 +18,9 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 import { useEffect, useMemo, useState } from 'react';
 import { Icon, iconLoaded, loadIcon } from '@iconify/react';
 import { CircleHelp } from 'lucide-react';
-import { DynamicIcon } from 'lucide-react/dynamic';
 import type { IconLibrary } from '@/lib/iconLibrary';
+import { isKnownLucideName } from '@/lib/iconLibrary';
+import { LazyDynamicIcon, hasLucideIcon } from '@/lib/lucideDynamic';
 import { type PanelIconSource, type PanelIconSpec, resolvePanelIconFallbacks } from '@/lib/panelIcon';
 import { useSidebarPreferences } from '@/hooks/useSidebarPreferences';
 import { cn } from '@/lib/utils';
@@ -45,6 +46,7 @@ function isSyncSpec(spec: PanelIconSpec): boolean {
 }
 
 async function canRenderSpec(spec: PanelIconSpec): Promise<boolean> {
+    if (spec.type === 'lucide') return hasLucideIcon(spec.name);
     if (isSyncSpec(spec)) return true;
     const iconId = iconifyIdForSpec(spec);
     if (!iconId) return false;
@@ -110,8 +112,18 @@ function RenderPanelIconSpec({
 
     switch (spec.type) {
         case 'lucide':
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            return <DynamicIcon name={spec.name as any} className={cn('shrink-0', className)} style={dimensionStyle} />;
+            if (!isKnownLucideName(spec.name)) {
+                return (
+                    <CircleHelp className={cn('shrink-0 opacity-70', className)} style={dimensionStyle} aria-hidden />
+                );
+            }
+            return (
+                <LazyDynamicIcon
+                    name={spec.name as never}
+                    className={cn('shrink-0', className)}
+                    style={dimensionStyle}
+                />
+            );
         case 'iconify':
             return <Icon icon={spec.icon} className={cn('shrink-0', className)} width={size} height={size} />;
         case 'emoji':

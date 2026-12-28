@@ -28,6 +28,7 @@ use App\Chat\Location;
 use App\Chat\Subdomain;
 use App\Chat\Allocation;
 use App\Chat\SpellVariable;
+use App\Helpers\TeamAccess;
 use App\SubuserPermissions;
 use App\Chat\ServerActivity;
 use App\Chat\ServerDatabase;
@@ -35,21 +36,29 @@ use App\Chat\ServerVariable;
 use App\Helpers\ApiResponse;
 use App\Chat\SubdomainDomain;
 use App\Helpers\AppUrlHelper;
+use App\Helpers\FeatureFlags;
+use App\Services\Wings\Wings;
 use OpenApi\Attributes as OA;
 use App\Chat\DatabaseInstance;
 use App\Config\ConfigInterface;
 use App\Helpers\WingsUrlHelper;
 use App\Helpers\PermissionHelper;
+use App\Helpers\UserIgnoredFiles;
 use App\Chat\ServerCustomVariable;
 use App\Helpers\DaemonCapabilities;
+use App\Helpers\DaemonFeatureProbe;
 use App\CloudFlare\CloudFlareRealIP;
 use App\Mail\templates\ServerDeleted;
 use App\Plugins\Events\Events\ServerEvent;
+use App\Services\Webhooks\WebhookPayloads;
 use App\Services\Backup\BackupFifoEviction;
 use App\Services\Wings\Services\JwtService;
+use App\Services\Webhooks\WebhookDispatcher;
 use Symfony\Component\HttpFoundation\Request;
 use App\Plugins\Events\Events\ServerUserEvent;
 use Symfony\Component\HttpFoundation\Response;
+use App\Helpers\ServerSubdomainRequirementHelper;
+use App\Services\FeatherNest\FeatherNestInstances;
 use App\Services\Subdomain\SubdomainCleanupService;
 
 #[OA\Schema(
@@ -293,15 +302,12 @@ class ServerUserController
                 return ApiResponse::error('You do not have permission to view all servers', 'PERMISSION_DENIED', 403);
             }
 
-            // Use admin search to get all servers (fetch all then paginate)
-            // First get total count for pagination
             $total = Server::getCount($search, status: $statusFilter);
 
-            // Get all servers matching the search (we'll paginate in memory)
-            // Fetch a large batch to handle all cases
-            $allServers = Server::searchServers(
-                page: 1,
-                limit: 10000, // Get all servers (high limit to bypass pagination)
+            // Paginate in SQL: loading every server to slice one page cost O(total servers) per request.
+            $servers = Server::searchServers(
+                page: $page,
+                limit: $limit,
                 search: $search,
                 fields: [],
                 sortBy: 'id',
@@ -309,12 +315,9 @@ class ServerUserController
                 status: $statusFilter,
             );
 
-            // Apply pagination to all servers
-            $offset = ($page - 1) * $limit;
-            $servers = array_slice($allServers, $offset, $limit);
-
             // No subuser map for admin view (all servers are shown as owned by their actual owners)
             $subuserMap = [];
+            $teamGrants = [];
         } else {
             // Dashboard mode: Only return servers owned by this user OR where user is a subuser
             // This applies to ALL users including admins - admins should use Admin Area to see all servers
@@ -347,7 +350,9 @@ class ServerUserController
                 $serversById = Server::getServersByIds($subuserServerIds);
                 foreach ($subuserServerIds as $serverId) {
                     $server = $serversById[$serverId] ?? null;
-                    if ($server) {
+                    // A stale subuser row on a server the user now owns (e.g. after an ownership
+                    // transfer) must not list the server twice.
+                    if ($server && (int) ($server['owner_id'] ?? 0) !== (int) $user['id']) {
                         if (
                             empty($search)
                             || stripos($server['name'], $search) !== false
@@ -359,8 +364,37 @@ class ServerUserController
                 }
             }
 
-            // Combine owned and subuser servers
-            $allServers = array_merge($ownedServers, $subuserServers);
+            // Servers shared with a team the user belongs to (owned and subuser servers are already listed)
+            $teamGrants = TeamAccess::serverGrantsForUser((int) $user['id']);
+            $listedIds = [];
+            foreach (array_merge($ownedServers, $subuserServers) as $listed) {
+                $listedIds[(int) $listed['id']] = true;
+            }
+            foreach ($subuserServerIds as $subuserServerId) {
+                $listedIds[$subuserServerId] = true;
+            }
+            $teamOnlyIds = array_values(array_filter(
+                array_keys($teamGrants),
+                static fn (int $id): bool => !isset($listedIds[$id])
+            ));
+            $teamServers = [];
+            if ($teamOnlyIds !== []) {
+                foreach (Server::getServersByIds($teamOnlyIds) as $teamServer) {
+                    if (Server::isSystem($teamServer) || (int) ($teamServer['owner_id'] ?? 0) === (int) $user['id']) {
+                        continue;
+                    }
+                    if (
+                        empty($search)
+                        || stripos($teamServer['name'], $search) !== false
+                        || stripos($teamServer['description'] ?? '', $search) !== false
+                    ) {
+                        $teamServers[] = $teamServer;
+                    }
+                }
+            }
+
+            // Combine owned, subuser and team servers
+            $allServers = array_merge($ownedServers, $subuserServers, $teamServers);
 
             if ($statusFilter !== null) {
                 $allServers = array_values(array_filter(
@@ -414,14 +448,14 @@ class ServerUserController
         $realmsById = \App\Chat\Realm::getByIds(array_keys($realmIds));
         $spellsById = Spell::getSpellsByIds(array_keys($spellIds));
         $allocationsById = Allocation::getAllocationsByIds(array_keys($allocationIds));
-        $ownersById = [];
-        if ($ownerIds !== []) {
-            foreach (array_keys($ownerIds) as $ownerId) {
-                $owner = \App\Chat\User::getUserById($ownerId);
-                if ($owner) {
-                    $ownersById[$ownerId] = $owner;
-                }
-            }
+        $ownersById = $ownerIds !== [] ? \App\Chat\User::getUsersByIds(array_keys($ownerIds)) : [];
+
+        $subdomainRequired = ServerSubdomainRequirementHelper::isRequired();
+        $subdomainBypass = $subdomainRequired && ServerSubdomainRequirementHelper::userBypasses($user);
+        $compliantServerIds = [];
+        if ($subdomainRequired) {
+            $pageServerIds = array_map(static fn ($s) => (int) ($s['id'] ?? 0), $servers);
+            $compliantServerIds = array_flip(Subdomain::getServerIdsHavingSubdomains($pageServerIds));
         }
 
         // Add related data to each server.
@@ -441,15 +475,20 @@ class ServerUserController
                     'avatar' => $owner['avatar'] ?? null,
                 ] : null;
             } else {
-                // Check if user is a subuser of this server
-                $isSubuser = isset($subuserMap[(int) $server['id']]);
+                // Check if user is a subuser of this server (or reaches it through a team)
+                $serverIdKey = (int) $server['id'];
+                $isOwnerRow = (int) ($server['owner_id'] ?? 0) === (int) $user['id'];
+                $teamGrant = $isOwnerRow ? null : ($teamGrants[$serverIdKey] ?? null);
+                $isSubuser = !$isOwnerRow && (isset($subuserMap[$serverIdKey]) || $teamGrant !== null);
                 $server['is_subuser'] = $isSubuser;
+                $server['team_access'] = $teamGrant['teams'] ?? [];
 
                 // Add subuser permissions if applicable
                 if ($isSubuser) {
-                    $subuserData = $subuserMap[(int) $server['id']];
-                    $server['subuser_permissions'] = json_decode($subuserData['permissions'] ?? '[]', true) ?: [];
-                    $server['subuser_id'] = (int) $subuserData['id'];
+                    $subuserData = $subuserMap[$serverIdKey] ?? null;
+                    $merged = TeamAccess::merge($subuserData, $teamGrant, (int) $user['id'], $serverIdKey);
+                    $server['subuser_permissions'] = json_decode((string) ($merged['permissions'] ?? '[]'), true) ?: [];
+                    $server['subuser_id'] = $subuserData !== null ? (int) $subuserData['id'] : null;
                 } else {
                     $server['subuser_permissions'] = [];
                     $server['subuser_id'] = null;
@@ -500,6 +539,19 @@ class ServerUserController
                 'port' => $allocation['port'] ?? null,
                 'ip_alias' => $allocation['ip_alias'] ?? null,
             ];
+
+            $serverId = (int) $server['id'];
+            $compliant = isset($compliantServerIds[$serverId]);
+            $enforced = $subdomainRequired && !$subdomainBypass && !$compliant;
+            $server['subdomain_requirement'] = [
+                'required' => $subdomainRequired,
+                'compliant' => $compliant,
+                'bypassed' => $subdomainBypass,
+                'enforced' => $enforced,
+            ];
+            if ($enforced) {
+                $server['allocation'] = ServerSubdomainRequirementHelper::redactAllocation($server['allocation']);
+            }
 
             unset(
                 $server['external_id'],
@@ -584,11 +636,17 @@ class ServerUserController
             status: $statusFilter,
         );
 
+        $owners = \App\Chat\User::getUsersByIds(array_column($servers, 'owner_id'));
+        $nodes = Node::getNodesByIds(array_column($servers, 'node_id'));
+        $locations = Location::getByIds(array_column($nodes, 'location_id'));
+        $realms = \App\Chat\Realm::getByIds(array_column($servers, 'realms_id'));
+        $spells = Spell::getSpellsByIds(array_column($servers, 'spell_id'));
+        $allocations = Allocation::getAllocationsByIds(array_column($servers, 'allocation_id'));
         foreach ($servers as &$server) {
             $server['is_subuser'] = false;
             $server['subuser_permissions'] = [];
             $server['subuser_id'] = null;
-            $owner = \App\Chat\User::getUserById($server['owner_id']);
+            $owner = $owners[(int) $server['owner_id']] ?? null;
             $server['owner'] = $owner ? [
                 'id' => $owner['id'],
                 'username' => $owner['username'],
@@ -596,7 +654,7 @@ class ServerUserController
                 'avatar' => $owner['avatar'] ?? null,
             ] : null;
 
-            $node = Node::getNodeById($server['node_id']);
+            $node = $nodes[(int) $server['node_id']] ?? null;
             $caps = DaemonCapabilities::fromNode($node ?? []);
             $server['node'] = [
                 'name' => $node['name'] ?? null,
@@ -609,7 +667,7 @@ class ServerUserController
 
             $location = null;
             if (isset($node['location_id']) && $node['location_id'] > 0) {
-                $locationData = Location::getById((int) $node['location_id']);
+                $locationData = $locations[(int) $node['location_id']] ?? null;
                 if ($locationData) {
                     $location = [
                         'id' => $locationData['id'] ?? null,
@@ -621,19 +679,19 @@ class ServerUserController
             }
             $server['location'] = $location;
 
-            $server['realm'] = \App\Chat\Realm::getById($server['realms_id']);
+            $server['realm'] = $realms[(int) $server['realms_id']] ?? null;
             $server['realm'] = [
                 'name' => $server['realm']['name'] ?? null,
                 'description' => $server['realm']['description'] ?? null,
                 'logo' => $server['realm']['logo'] ?? null,
             ];
-            $server['spell'] = Spell::getSpellById($server['spell_id']);
+            $server['spell'] = $spells[(int) $server['spell_id']] ?? null;
             $server['spell'] = [
                 'name' => $server['spell']['name'] ?? null,
                 'description' => $server['spell']['description'] ?? null,
                 'banner' => $server['spell']['banner'] ?? null,
             ];
-            $server['allocation'] = Allocation::getAllocationById($server['allocation_id']);
+            $server['allocation'] = $allocations[(int) $server['allocation_id']] ?? null;
             $server['allocation'] = [
                 'ip' => $server['allocation']['ip'] ?? null,
                 'port' => $server['allocation']['port'] ?? null,
@@ -680,6 +738,63 @@ class ServerUserController
     }
 
     #[OA\Get(
+        path: '/api/user/servers/{uuidShort}/resources',
+        summary: 'Get current resource usage',
+        description: 'Returns the daemon-reported utilization (disk, memory, CPU) for a server, including while it is offline, together with the configured limits from the panel.',
+        tags: ['User - Servers'],
+        parameters: [
+            new OA\Parameter(name: 'uuidShort', in: 'path', required: true, schema: new OA\Schema(type: 'string')),
+        ],
+        responses: [
+            new OA\Response(response: 200, description: 'Resource usage'),
+            new OA\Response(response: 404, description: 'Server or node not found'),
+            new OA\Response(response: 502, description: 'Daemon unreachable'),
+        ]
+    )]
+    public function getServerResources(Request $request, string $uuidShort): Response
+    {
+        $server = Server::getServerByUuidShort($uuidShort);
+        if (!$server) {
+            return ApiResponse::error('Server not found', 'NOT_FOUND', 404);
+        }
+
+        // Limits always come from the panel database (MiB); the daemon only reports usage.
+        $limits = [
+            'memory_mb' => (int) ($server['memory'] ?? 0),
+            'disk_mb' => (int) ($server['disk'] ?? 0),
+            'cpu' => (int) ($server['cpu'] ?? 0),
+        ];
+
+        $node = Node::getNodeById((int) $server['node_id']);
+        if (!$node) {
+            return ApiResponse::error('Node not found', 'NODE_NOT_FOUND', 404);
+        }
+
+        try {
+            $response = Wings::fromNode($node, 10)->getServer()->getServer($server['uuid']);
+        } catch (\Throwable $e) {
+            App::getInstance(true)->getLogger()->warning('Failed to fetch server resources from daemon: ' . $e->getMessage());
+
+            return ApiResponse::error('Failed to reach the node', 'DAEMON_UNREACHABLE', 502);
+        }
+
+        if (!$response->isSuccessful()) {
+            return ApiResponse::error('Failed to fetch resources from the node', 'DAEMON_ERROR', 502);
+        }
+
+        $data = $response->getData();
+        $utilization = is_array($data) && is_array($data['utilization'] ?? null) ? $data['utilization'] : [];
+
+        return ApiResponse::success([
+            'state' => is_array($data) ? ($data['state'] ?? $utilization['state'] ?? null) : null,
+            'disk_bytes' => isset($utilization['disk_bytes']) ? (int) $utilization['disk_bytes'] : null,
+            'memory_bytes' => isset($utilization['memory_bytes']) ? (int) $utilization['memory_bytes'] : null,
+            'cpu_absolute' => isset($utilization['cpu_absolute']) ? (float) $utilization['cpu_absolute'] : null,
+            'limits' => $limits,
+        ], 'Server resources fetched successfully', 200);
+    }
+
+    #[OA\Get(
         path: '/api/user/servers/{uuidShort}',
         summary: 'Get server details',
         description: 'Retrieve detailed information about a specific server including node, realm, spell, allocation, location, SFTP details, and variables.',
@@ -721,20 +836,25 @@ class ServerUserController
             return ApiResponse::error('Server not found', 'NOT_FOUND', 404);
         }
 
-        // Check if user is subuser
-        $subuser = Subuser::getSubuserByUserAndServer((int) $user['id'], (int) $server['id']);
+        // Check if user is subuser (a team the server is shared with counts as a subuser entry)
+        $subuser = (int) ($server['owner_id'] ?? 0) === (int) $user['id']
+            ? null
+            : TeamAccess::effectiveSubuserRow((int) $user['id'], (int) $server['id']);
         if ($subuser) {
             $server['is_subuser'] = true;
             $server['subuser_permissions'] = json_decode($subuser['permissions'], true) ?: [];
-            $server['subuser_id'] = (int) $subuser['id'];
+            $server['subuser_id'] = $subuser['id'] !== null ? (int) $subuser['id'] : null;
         } else {
             $server['is_subuser'] = false;
             $server['subuser_permissions'] = [];
             $server['subuser_id'] = null;
         }
+        $server['team_access'] = $subuser['teams'] ?? [];
 
         $server['node'] = Node::getNodeById($server['node_id']);
         if (is_array($server['node'])) {
+            // Learn what the daemon reports on /api/system (cached; short timeout on a cold cache).
+            DaemonFeatureProbe::ensureFresh($server['node'], 2);
             $caps = DaemonCapabilities::fromNode($server['node']);
             $server['node']['daemon_type'] = $caps->getType();
             $server['node']['capabilities'] = $caps->toArray();
@@ -771,6 +891,8 @@ class ServerUserController
         }
         $server['spell'] = $spellData ? [
             'id' => $spellData['id'] ?? null,
+            // Command snippets in the console are scoped to spells by uuid.
+            'uuid' => $spellData['uuid'] ?? null,
             'name' => $spellData['name'] ?? null,
             'description' => $spellData['description'] ?? null,
             'banner' => $spellData['banner'] ?? null,
@@ -836,6 +958,41 @@ class ServerUserController
         $server['variables'] = SpellVariable::filterUserViewable($mergedVariables);
         $server['custom_variables'] = ServerCustomVariable::getCustomVariablesByServerId((int) $server['id']);
 
+        // Server details are also used by pages unrelated to startup. Keep the general
+        // response available, but never disclose startup configuration to subusers
+        // who do not have the dedicated startup.read permission.
+        $permissionNodes = PermissionHelper::effectiveNodesForUser($user);
+        $isServerAdmin = in_array('admin.root', $permissionNodes, true)
+            || in_array(Permissions::ADMIN_SERVERS_VIEW, $permissionNodes, true)
+            || in_array(Permissions::ADMIN_SERVERS_EDIT, $permissionNodes, true)
+            || in_array(Permissions::ADMIN_SERVERS_DELETE, $permissionNodes, true);
+        // Ownership takes precedence over a stale subuser membership left behind
+        // by a server transfer. The new owner must never inherit the old subuser ACL.
+        $isServerOwner = (int) ($server['owner_id'] ?? 0) === (int) $user['id'];
+        $canReadStartup = self::canReadStartupConfiguration(
+            $isServerOwner,
+            (bool) $subuser,
+            $isServerAdmin,
+            $server['subuser_permissions']
+        );
+
+        if (!$canReadStartup) {
+            if (is_array($server['spell'])) {
+                $server['spell']['startup'] = null;
+                $server['spell']['docker_images'] = null;
+                $server['spell']['default_docker_image'] = null;
+                $server['spell']['config_startup'] = null;
+            }
+            $server['variables'] = [];
+            $server['custom_variables'] = [];
+            // The server row itself carries the startup command and Docker image in use.
+            foreach (['startup', 'image'] as $field) {
+                if (array_key_exists($field, $server)) {
+                    $server[$field] = null;
+                }
+            }
+        }
+
         // Start flatten specific fields if they are valid JSON, else leave as is (do not json_decode, just keep string if not)
         $spell = &$server['spell'];
         $fieldsToMaybeJsonDecode = [
@@ -886,6 +1043,13 @@ class ServerUserController
                 'domain' => null,
                 'subdomain' => null,
             ];
+        }
+
+        $server['subdomain_requirement'] = ServerSubdomainRequirementHelper::requirementMeta($user, (int) $server['id']);
+        if ($server['subdomain_requirement']['enforced']) {
+            $server['allocation'] = ServerSubdomainRequirementHelper::redactAllocation(
+                is_array($server['allocation'] ?? null) ? $server['allocation'] : null
+            );
         }
 
         unset(
@@ -991,10 +1155,18 @@ class ServerUserController
             $permissions = $this->getUserServerPermissions($user['id'], $server['id'], $user['uuid']);
 
             // Generate JWT token for WebSocket authentication
+            // ignored_files of a subuser travel with the token for the console file features.
+            $ignoredFiles = UserIgnoredFiles::forUser((int) $user['id'], (int) $server['id']);
             $token = $jwtService->generateWebSocketToken(
                 $server['uuid'],
                 $user['uuid'],
-                $permissions
+                $permissions,
+                // The display name and avatar are only sent while live collaborative editing is switched on.
+                (FeatureFlags::isEnabled(FeatureFlags::FILE_COLLABORATION) ? [
+                    // Shown to other editors in collaborative file editing.
+                    'user_name' => (string) ($user['username'] ?? $user['uuid'] ?? ''),
+                    'user_avatar' => $user['avatar'] ?? null,
+                ] : []) + ($ignoredFiles !== [] ? ['ignored_files' => $ignoredFiles] : [])
             );
 
             return ApiResponse::success([
@@ -1144,6 +1316,12 @@ class ServerUserController
         }
 
         // Validate and sanitize input
+        foreach (['name', 'description', 'startup', 'image'] as $field) {
+            if (isset($data[$field]) && !is_scalar($data[$field])) {
+                return ApiResponse::error("Field {$field} must be a string", 'INVALID_DATA_TYPE', 400);
+            }
+        }
+
         $updateData = [];
         $spellChanged = false;
         $oldSpellId = (int) $server['spell_id'];
@@ -1223,18 +1401,21 @@ class ServerUserController
             $updateData['description'] = $description;
         }
 
-        // Check if startup command has actually changed (only block if it changed AND changes are disabled)
-        // Skip this check if spell is changing - allow startup/image changes during spell change
-        if (isset($data['startup']) && !$isSpellChanging) {
-            $newStartup = (string) $data['startup'];
-            $currentStartup = (string) ($server['startup'] ?? '');
+        // A changed startup command is only accepted when custom startup commands are allowed; otherwise
+        // the only change allowed is back to the spell's own startup command (the new spell's on a spell change).
+        if (isset($data['startup'])) {
+            $newStartup = trim((string) $data['startup']);
+            $currentStartup = trim((string) ($server['startup'] ?? ''));
 
-            // Only check permission if startup actually changed
-            if (trim($newStartup) !== trim($currentStartup)) {
+            if ($newStartup !== $currentStartup || $isSpellChanging) {
                 $app = App::getInstance(true);
-                $allowStartupChange = $app->getConfig()->getSetting(ConfigInterface::SERVER_ALLOW_STARTUP_CHANGE, 'true');
-                if ($allowStartupChange !== 'true' && $allowStartupChange !== true && $allowStartupChange !== '1' && $allowStartupChange !== 1) {
-                    return ApiResponse::error('Startup changes are currently disabled by the administrator', 'STARTUP_CHANGE_DISABLED', 403);
+                $allowStartupChange = $app->getConfig()->getSetting(ConfigInterface::SERVER_ALLOW_STARTUP_CHANGE, 'false');
+                if (!self::isStartupChangeAllowed($allowStartupChange)) {
+                    $spellForStartup = Spell::getSpellById($isSpellChanging ? (int) $data['spell_id'] : (int) $server['spell_id']);
+                    $spellStartup = trim((string) ($spellForStartup['startup'] ?? ''));
+                    if ($spellStartup === '' || $newStartup !== $spellStartup) {
+                        return ApiResponse::error('Startup changes are currently disabled by the administrator', 'STARTUP_CHANGE_DISABLED', 403);
+                    }
                 }
             }
         }
@@ -1544,7 +1725,7 @@ class ServerUserController
         $updatedServer = Server::getServerById($server['id']);
         $timeout = (int) 30;
         try {
-            $wings = \App\Services\Wings\Wings::fromNode($node, $timeout);
+            $wings = Wings::fromNode($node, $timeout);
 
             // If spell changed, trigger reinstall instead of just sync
             if ($spellChanged) {
@@ -1557,6 +1738,7 @@ class ServerUserController
                     $this->wipeServerFiles($wings, $server['uuid']);
                 }
 
+                $reinstallRequestedAt = new \DateTimeImmutable();
                 $response = $wings->getServer()->reinstallServer($server['uuid']);
             } else {
                 $response = $wings->getServer()->syncServer($server['uuid']);
@@ -1579,6 +1761,8 @@ class ServerUserController
 
             // Emit event if spell changed (reinstall)
             if ($spellChanged) {
+                Server::markInstalling((int) $server['id'], $reinstallRequestedAt);
+
                 global $eventManager;
                 if (isset($eventManager) && $eventManager !== null) {
                     $eventManager->emit(
@@ -1589,6 +1773,10 @@ class ServerUserController
                         ]
                     );
                 }
+                WebhookDispatcher::dispatch('server.reinstalled', static fn (): array => [
+                    'server' => WebhookPayloads::server(Server::getServerById((int) $server['id']) ?? $server),
+                    'actor' => WebhookPayloads::actor($user),
+                ]);
             }
         } catch (\Exception $e) {
             App::getInstance(true)->getLogger()->error('Failed to send power action to Wings: ' . $e->getMessage());
@@ -1652,6 +1840,12 @@ class ServerUserController
             return ApiResponse::error('Invalid request data', 'INVALID_REQUEST', 400);
         }
 
+        foreach (['name', 'env_variable', 'variable_value'] as $field) {
+            if (isset($data[$field]) && !is_scalar($data[$field])) {
+                return ApiResponse::error("Field {$field} must be a string", 'INVALID_DATA_TYPE', 400);
+            }
+        }
+
         $name = trim((string) ($data['name'] ?? ''));
         $envVariable = strtoupper(trim((string) ($data['env_variable'] ?? '')));
         $value = (string) ($data['variable_value'] ?? '');
@@ -1677,6 +1871,10 @@ class ServerUserController
         ];
         if (in_array($envVariable, $reservedVariables, true) || str_starts_with($envVariable, 'P_SERVER_')) {
             return ApiResponse::error('This environment variable name is reserved', 'RESERVED_ENV_VARIABLE', 400);
+        }
+
+        if (ServerCustomVariable::clashesWithSpellVariable((int) $server['spell_id'], $envVariable)) {
+            return ApiResponse::error('This environment variable name is used by the server spell', 'RESERVED_ENV_VARIABLE', 400);
         }
 
         if (ServerCustomVariable::envVariableExists((int) $server['id'], $envVariable)) {
@@ -1845,13 +2043,14 @@ class ServerUserController
         $updatedServer = Server::getServerById($server['id']);
         $timeout = (int) 30;
         try {
-            $wings = \App\Services\Wings\Wings::fromNode($node, $timeout);
+            $wings = Wings::fromNode($node, $timeout);
 
             // Wipe files if requested
             if ($wipeFiles) {
                 $this->wipeServerFiles($wings, $server['uuid']);
             }
 
+            $reinstallRequestedAt = new \DateTimeImmutable();
             $response = $wings->getServer()->reinstallServer($server['uuid']);
 
             if (!$response->isSuccessful()) {
@@ -1868,6 +2067,9 @@ class ServerUserController
 
                 return ApiResponse::error('Failed to send power action to Wings: ' . $error, 'WINGS_ERROR', $response->getStatusCode());
             }
+
+            // Track the reinstall so a daemon restart mid-install ends up as install_failed.
+            Server::markInstalling((int) $server['id'], $reinstallRequestedAt);
         } catch (\Exception $e) {
             App::getInstance(true)->getLogger()->error('Failed to send power action to Wings: ' . $e->getMessage());
 
@@ -1885,6 +2087,11 @@ class ServerUserController
                 ]
             );
         }
+
+        WebhookDispatcher::dispatch('server.reinstalled', static fn (): array => [
+            'server' => WebhookPayloads::server(Server::getServerById((int) $server['id']) ?? $server),
+            'actor' => WebhookPayloads::actor($user),
+        ]);
 
         // Log activity
         $this->logActivity($server, $node, 'server_reinstalled', [
@@ -1964,7 +2171,7 @@ class ServerUserController
         }
 
         try {
-            $wings = \App\Services\Wings\Wings::fromNode($node, 30);
+            $wings = Wings::fromNode($node, 30);
             $response = $wings->getServer()->abortInstall($server['uuid']);
 
             if (!$response->isSuccessful()) {
@@ -2066,7 +2273,7 @@ class ServerUserController
         ];
 
         try {
-            $wings = \App\Services\Wings\Wings::fromNode($node, 120);
+            $wings = Wings::fromNode($node, 120);
             $response = $wings->getServer()->runServerScript($server['uuid'], $payload);
             if (!$response->isSuccessful()) {
                 return ApiResponse::error('Failed to run script: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode() ?: 500);
@@ -2107,7 +2314,7 @@ class ServerUserController
         }
 
         try {
-            $wings = \App\Services\Wings\Wings::fromNode($node, 30);
+            $wings = Wings::fromNode($node, 30);
             $response = $wings->getServer()->getServerVersion($server['uuid']);
             if (!$response->isSuccessful()) {
                 return ApiResponse::error('Failed to get version: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode() ?: 500);
@@ -2172,7 +2379,7 @@ class ServerUserController
         ];
 
         try {
-            $wings = \App\Services\Wings\Wings::fromNode($node, 30);
+            $wings = Wings::fromNode($node, 30);
             $response = $wings->getServer()->broadcastWsMessage($server['uuid'], $payload);
             if (!$response->isSuccessful()) {
                 return ApiResponse::error('Failed to broadcast: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode() ?: 500);
@@ -2282,7 +2489,7 @@ class ServerUserController
 
         try {
             $timeout = (int) 30;
-            $wings = \App\Services\Wings\Wings::fromNode($node, $timeout);
+            $wings = Wings::fromNode($node, $timeout);
 
             // Send command to Wings daemon
             $response = $wings->getServer()->sendCommands($server['uuid'], [$command]);
@@ -2371,7 +2578,9 @@ class ServerUserController
         }
 
         $config = $app->getConfig();
-        if (!$config->getSetting(ConfigInterface::SERVER_ALLOW_USER_SERVER_DELETION, 'false')) {
+        // The setting is stored as the string 'true' / 'false'; the string 'false' is truthy in PHP.
+        $allowDeletion = $config->getSetting(ConfigInterface::SERVER_ALLOW_USER_SERVER_DELETION, 'false');
+        if (!in_array($allowDeletion, ['true', '1'], true)) {
             return ApiResponse::error('Server deletion is not allowed', 'SERVER_DELETION_NOT_ALLOWED', 403);
         }
 
@@ -2391,6 +2600,19 @@ class ServerUserController
         $isOwner = (int) $server['owner_id'] === (int) $user['id'];
         if (!$isOwner) {
             return ApiResponse::error('Only server owners can delete servers', 'PERMISSION_DENIED', 403);
+        }
+
+        // keep_backups=1 keeps the finished backups; the owner can download them later and an
+        // administrator can create a new server from them. Decided before anything is removed:
+        // when the node cannot be asked, the server is not deleted.
+        $keepBackups = filter_var($request->query->get('keep_backups', false), FILTER_VALIDATE_BOOLEAN);
+        $keepPlan = null;
+        if ($keepBackups) {
+            try {
+                $keepPlan = \App\Services\Backup\ServerFromBackupService::planKeepOnDelete($server, Node::getNodeById((int) $server['node_id']));
+            } catch (\App\Services\Backup\ServerFromBackupException $e) {
+                return ApiResponse::error($e->getMessage(), $e->errorCode(), $e->status());
+            }
         }
 
         // Clean up subdomains
@@ -2460,19 +2682,32 @@ class ServerUserController
             App::getInstance(true)->getLogger()->error('Failed to send server deleted email: ' . $e->getMessage());
         }
 
-        // Hard delete from database (must be done AFTER logging/events/email since they need server_id)
-        $deleted = Server::hardDeleteServer((int) $server['id']);
+        $keptBackups = 0;
+        $nodeKeepsBackups = $keepPlan !== null && $keepPlan['node_keeps'];
+        // Hard delete from database (must be done AFTER logging/events/email since they need server_id).
+        // Kept backups are detached in the same transaction.
+        $deleted = Server::hardDeleteServer((int) $server['id'], $keepPlan === null ? null : static function (\PDO $pdo) use ($server, $keepPlan, &$keptBackups): bool {
+            $keptBackups = \App\Services\Backup\ServerFromBackupService::applyKeepOnDelete($server, $keepPlan, $pdo);
+
+            return true;
+        });
         if (!$deleted) {
             return ApiResponse::error('Failed to delete server', 'FAILED_TO_DELETE_SERVER', 500);
         }
+
+        WebhookDispatcher::dispatch('server.deleted', static fn (): array => [
+            'server' => WebhookPayloads::server($server),
+            'hard_delete' => false,
+            'actor' => WebhookPayloads::actor($user),
+        ]);
 
         // Delete from Wings daemon (after database deletion)
         if ($nodeInfo) {
             $timeout = (int) 30;
             try {
-                $wings = \App\Services\Wings\Wings::fromNode($nodeInfo, $timeout);
+                $wings = Wings::fromNode($nodeInfo, $timeout);
 
-                $response = $wings->getServer()->deleteServer($server['uuid']);
+                $response = $wings->getServer()->deleteServer($server['uuid'], $keepBackups && $nodeKeepsBackups);
                 if (!$response->isSuccessful()) {
                     $error = $response->getError();
                     App::getInstance(true)->getLogger()->warning('Failed to delete server from Wings: ' . $error);
@@ -2484,7 +2719,28 @@ class ServerUserController
             }
         }
 
-        return ApiResponse::success([], 'Server deleted successfully', 200);
+        return ApiResponse::success(['kept_backups' => $keptBackups], 'Server deleted successfully', 200);
+    }
+
+    /**
+     * Whether the server_allow_startup_change setting allows custom startup commands.
+     * Unset means not allowed: users can still go back to the spell's startup command.
+     */
+    public static function isStartupChangeAllowed(mixed $value): bool
+    {
+        return $value === 'true' || $value === true || $value === '1' || $value === 1;
+    }
+
+    /**
+     * Whether the current user may receive startup configuration in server details.
+     * A server owner always takes precedence over any stale subuser membership.
+     */
+    public static function canReadStartupConfiguration(bool $isOwner, bool $isSubuser, bool $isAdmin, array $subuserPermissions): bool
+    {
+        return $isOwner
+            || !$isSubuser
+            || $isAdmin
+            || in_array(SubuserPermissions::STARTUP_READ, $subuserPermissions, true);
     }
 
     /**
@@ -2571,15 +2827,15 @@ class ServerUserController
             return $fullPermissions;
         }
 
-        // Check if user is a subuser
-        $subuser = Subuser::getSubuserByUserAndServer($userId, $serverId);
+        // Check if user is a subuser (or reaches the server through a team)
+        $subuser = TeamAccess::effectiveSubuserRow($userId, $serverId);
         if ($subuser) {
             $subuserPerms = json_decode($subuser['permissions'] ?? '[]', true) ?: [];
             if (!is_array($subuserPerms)) {
                 $subuserPerms = [];
             }
 
-            // Always include websocket.connect — required for Wings JWT/WebSocket access.
+            // Always include websocket.connect - required for Wings JWT/WebSocket access.
             // generateServerJwt already gates on this permission before minting.
             if (!in_array(SubuserPermissions::WEBSOCKET_CONNECT, $subuserPerms, true) && !in_array('*', $subuserPerms, true)) {
                 $subuserPerms[] = SubuserPermissions::WEBSOCKET_CONNECT;
@@ -2596,7 +2852,7 @@ class ServerUserController
      * Helper method to wipe all server files before reinstall.
      * Lists all files in root directory and deletes them.
      */
-    private function wipeServerFiles(\App\Services\Wings\Wings $wings, string $serverUuid): void
+    private function wipeServerFiles(Wings $wings, string $serverUuid): void
     {
         try {
             // List all files in root directory
@@ -2684,7 +2940,7 @@ class ServerUserController
         }
 
         try {
-            $wings = \App\Services\Wings\Wings::fromNode($node, 30);
+            $wings = Wings::fromNode($node, 30);
             $response = $wings->getServer()->syncServer($server['uuid']);
             if (!$response->isSuccessful()) {
                 return ApiResponse::error('Failed to sync server configuration: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode());
@@ -2733,6 +2989,12 @@ class ServerUserController
 
             App::getInstance(true)->getLogger()->info('Cleaning up ' . count($databases) . ' databases for server ID: ' . $serverId);
 
+            // FeatherNest instances are removed on their node (with a sweep per node).
+            $server = Server::getServerById($serverId);
+            if ($server) {
+                FeatherNestInstances::cleanupServer($server);
+            }
+
             foreach ($databases as $database) {
                 try {
                     // Get database host info
@@ -2743,7 +3005,9 @@ class ServerUserController
                     }
 
                     // Delete database and user from the database host
-                    $this->deleteDatabaseFromHost($databaseHost, $database['database'], $database['username']);
+                    if (!FeatherNestInstances::isNestRow($database)) {
+                        $this->deleteDatabaseFromHost($databaseHost, $database['database'], $database['username']);
+                    }
 
                     // Delete server database record
                     if (!ServerDatabase::deleteServerDatabase($database['id'])) {
@@ -2790,7 +3054,7 @@ class ServerUserController
                     $pdo = new \PDO($dsn, $databaseHost['database_username'], $databaseHost['database_password'], $options);
 
                     // Revoke privileges from the user
-                    $pdo->exec("REVOKE ALL PRIVILEGES ON {$safeDbName}.* FROM {$safeUser}@'%'");
+                    \App\Helpers\RemoteDatabaseProvisioner::revokeMySQLDatabaseGrants($pdo, $databaseName, $safeUser, "'%'");
 
                     // Drop the user
                     $pdo->exec("DROP USER IF EXISTS {$safeUser}@'%'");

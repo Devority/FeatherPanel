@@ -22,22 +22,29 @@ use App\Chat\Node;
 use App\Cache\Cache;
 use App\Chat\Server;
 use App\Chat\Activity;
+use App\Chat\Database;
 use App\Chat\Location;
 use GuzzleHttp\Client;
 use App\Chat\Allocation;
 use App\Helpers\DemoGuard;
 use App\Chat\ServerTransfer;
 use App\Helpers\ApiResponse;
+use App\Helpers\FeatureFlags;
 use App\Services\Wings\Wings;
 use OpenApi\Attributes as OA;
 use App\Helpers\WingsUrlHelper;
+use App\Chat\NodeMetricsSetting;
 use App\Helpers\DaemonCapabilities;
 use App\CloudFlare\CloudFlareRealIP;
+use App\Services\NodeVisibilityService;
 use App\Plugins\Events\Events\NodesEvent;
 use App\Helpers\FeatherWingsConfigBuilder;
 use Symfony\Component\HttpFoundation\Request;
+use App\Observability\NodeDaemonObservability;
+use App\Services\Wings\AllocationFirewallSync;
 use Symfony\Component\HttpFoundation\Response;
 use App\Services\Servers\ServerTransferInitiator;
+use App\Services\Wings\Exceptions\WingsConnectionException;
 
 #[OA\Schema(
     schema: 'Node',
@@ -256,8 +263,9 @@ class NodesController
         }
 
         $offset = ($page - 1) * $limit;
-        $nodes = Node::searchNodes(page: $page, limit: $limit, search: $search, locationId: $locationId, excludeNodeId: $excludeNodeId);
-        $total = Node::getNodesCount(search: $search, locationId: $locationId, excludeNodeId: $excludeNodeId);
+        $allowedNodeIds = NodeVisibilityService::getEffectiveAllowedNodeIds($request->attributes->get('user'), 'wings');
+        $nodes = Node::searchNodes(page: $page, limit: $limit, search: $search, locationId: $locationId, excludeNodeId: $excludeNodeId, allowedNodeIds: $allowedNodeIds);
+        $total = Node::getNodesCount(search: $search, locationId: $locationId, excludeNodeId: $excludeNodeId, allowedNodeIds: $allowedNodeIds);
 
         // See enrichNode() for why the daemon token must not appear in list
         // responses (it grants full API access to the node).
@@ -359,7 +367,7 @@ class NodesController
         $logger = App::getInstance(true)->getLogger();
         $admin = $request->attributes->get('user');
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
         $requiredFields = ['name', 'fqdn', 'location_id'];
@@ -517,7 +525,7 @@ class NodesController
             return ApiResponse::error('Node not found', 'NODE_NOT_FOUND', 404);
         }
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
         if (empty($data)) {
@@ -600,11 +608,31 @@ class NodesController
             unset($data['daemon_type']);
         }
 
+        $unknownFields = Database::unknownColumns(Node::getTableName(), $data);
+        if ($unknownFields !== []) {
+            return ApiResponse::error('Unknown field(s): ' . implode(', ', $unknownFields), 'UNKNOWN_FIELDS', 400);
+        }
+        if ($data === []) {
+            return ApiResponse::error('No data to update', 'NO_DATA', 400);
+        }
+
+        $previousNode = $node;
         $success = Node::updateNodeById($id, $data);
         if (!$success) {
             return ApiResponse::error('Failed to update node', 'NODE_UPDATE_FAILED', 400);
         }
         $node = Node::getNodeById($id);
+
+        // Wings reads the allocation firewall toggle from its config; push it
+        // right away so turning it on or off does not wait for a restart.
+        $allocationFirewallSync = null;
+        if (
+            AllocationFirewallSync::settingsChanged($previousNode, $node)
+            && DaemonCapabilities::fromNode($node)->supports(DaemonCapabilities::FEATURE_ALLOC_FIREWALL)
+        ) {
+            $allocationFirewallSync = AllocationFirewallSync::pushSettings($node);
+        }
+
         Activity::createActivity([
             'user_uuid' => $admin['uuid'] ?? null,
             'name' => 'update_node',
@@ -625,7 +653,12 @@ class NodesController
             );
         }
 
-        return ApiResponse::success(['node' => $this->enrichNode($node)], 'Node updated successfully', 200);
+        $payload = ['node' => $this->enrichNode($node)];
+        if ($allocationFirewallSync !== null) {
+            $payload['allocation_firewall_sync'] = $allocationFirewallSync;
+        }
+
+        return ApiResponse::success($payload, 'Node updated successfully', 200);
     }
 
     #[OA\Delete(
@@ -679,6 +712,9 @@ class NodesController
         if (!$success) {
             return ApiResponse::error('Failed to delete node', 'NODE_DELETE_FAILED', 400);
         }
+        NodeVisibilityService::removeNodeFromPolicies('wings', $id);
+        NodeMetricsSetting::deleteForNode(NodeMetricsSetting::KIND_WINGS, $id);
+        NodeDaemonObservability::forget(NodeDaemonObservability::KIND_WINGS, $id);
         Activity::createActivity([
             'user_uuid' => $admin['uuid'] ?? null,
             'name' => 'delete_node',
@@ -780,6 +816,11 @@ class NodesController
     )]
     public function diagnostics(Request $request, int $id): Response
     {
+        $disabled = FeatureFlags::check(FeatureFlags::NODE_DIAGNOSTICS);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
         $node = Node::getNodeById($id);
         if (!$node) {
             return ApiResponse::error('Node not found', 'NODE_NOT_FOUND', 404);
@@ -880,6 +921,11 @@ class NodesController
     )]
     public function listSystemLogs(Request $request, int $id): Response
     {
+        $disabled = FeatureFlags::check(FeatureFlags::NODE_SYSTEM_LOGS);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
         $node = Node::getNodeById($id);
         if (!$node) {
             return ApiResponse::error('Node not found', 'NODE_NOT_FOUND', 404);
@@ -935,6 +981,11 @@ class NodesController
     )]
     public function getSystemLogFile(Request $request, int $id, string $file): Response
     {
+        $disabled = FeatureFlags::check(FeatureFlags::NODE_SYSTEM_LOGS);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
         $node = Node::getNodeById($id);
         if (!$node) {
             return ApiResponse::error('Node not found', 'NODE_NOT_FOUND', 404);
@@ -1173,6 +1224,30 @@ class NodesController
             'daemon_token' => Node::generateDaemonToken(),
         ];
 
+        // Optionally push the new credentials to the daemon (still authenticated with the old
+        // ones) before saving them, so the node keeps talking to the panel. When the push fails
+        // nothing is rotated, which avoids locking the node out.
+        $body = json_decode((string) $request->getContent(), true);
+        $propagate = is_array($body) && !empty($body['propagate']);
+        $propagated = false;
+        if ($propagate) {
+            if (!DaemonCapabilities::fromNode($node)->supports(DaemonCapabilities::FEATURE_CREDENTIAL_PROPAGATION)) {
+                return ApiResponse::error('This daemon does not support credential propagation', 'DAEMON_FEATURE_UNSUPPORTED', 400);
+            }
+            try {
+                $result = Wings::fromNode($node, 15)->getConfig()->pushPanelConfiguration(Node::buildPanelConfigurationPayload(array_merge($node, $data)));
+                // FeatherWings answers applied=false when ignore_panel_config_updates is set.
+                if (($result['applied'] ?? true) === false) {
+                    return ApiResponse::error('The node ignores panel config updates (ignore_panel_config_updates); tokens were not rotated', 'NODE_CREDENTIAL_PROPAGATION_IGNORED', 409);
+                }
+                $propagated = true;
+            } catch (\Throwable $e) {
+                App::getInstance(true)->getLogger()->error('Failed to propagate new daemon credentials to node ' . $id . ': ' . $e->getMessage());
+
+                return ApiResponse::error('Could not push the new credentials to the node; tokens were not rotated', 'NODE_CREDENTIAL_PROPAGATION_FAILED', 502);
+            }
+        }
+
         $success = Node::updateNodeById($id, $data);
         if (!$success) {
             return ApiResponse::error('Failed to update node tokens', 'NODE_UPDATE_FAILED', 400);
@@ -1188,7 +1263,7 @@ class NodesController
             'ip_address' => CloudFlareRealIP::getRealIP(),
         ]);
 
-        return ApiResponse::success(['node' => $this->enrichNode($updatedNode)], 'Master daemon reset key generated successfully', 200);
+        return ApiResponse::success(['node' => $this->enrichNode($updatedNode), 'propagated' => $propagated], 'Master daemon reset key generated successfully', 200);
     }
 
     #[OA\Get(
@@ -1250,6 +1325,9 @@ class NodesController
             'install_command' => $commands['install_command'],
             'setup_command' => $commands['setup_command'],
             'config_path_hint' => $commands['config_path_hint'],
+            // Full config.yml with the daemon token, for manual setup. Only
+            // exposed here (the explicit reveal endpoint), never in show().
+            'config_yaml' => $configYaml,
             'daemon_type' => $caps->getType(),
             'daemon_display_name' => $defaults['display_name'],
             'systemd_unit' => $defaults['systemd_unit'],
@@ -1535,7 +1613,7 @@ class NodesController
         }
 
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
 
@@ -1657,7 +1735,7 @@ class NodesController
         }
 
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
 
@@ -1818,6 +1896,7 @@ class NodesController
 
             // Get current Wings version
             $systemInfo = $wings->getSystem()->getSystemInfo();
+            \App\Helpers\DaemonFeatureProbe::remember((int) $node['id'], $systemInfo['features'] ?? null);
             $currentVersion = $systemInfo['version'] ?? '';
 
             if (empty($currentVersion)) {
@@ -1891,6 +1970,10 @@ class NodesController
                 'github_owner' => $githubOwner,
                 'github_repo' => $githubRepo,
             ], 'Version status retrieved successfully', 200);
+        } catch (WingsConnectionException $e) {
+            App::getInstance(true)->getLogger()->warning('Version check: node ' . $id . ' unreachable: ' . $e->getMessage());
+
+            return ApiResponse::error('Failed to reach the node', 'DAEMON_UNREACHABLE', 502);
         } catch (\Throwable $e) {
             App::getInstance(true)->getLogger()->error('Failed to check version status for node ' . $id . ': ' . $e->getMessage());
 
@@ -1923,6 +2006,9 @@ class NodesController
         $destinationNodeId = (int) $request->query->get('destination_node_id', 0);
         if ($destinationNodeId <= 0) {
             return ApiResponse::error('Invalid or missing destination_node_id', 'INVALID_DESTINATION_NODE', 400);
+        }
+        if (!NodeVisibilityService::canViewNode($request->attributes->get('user'), 'wings', $destinationNodeId)) {
+            return ApiResponse::error('Destination node not found', 'DESTINATION_NODE_NOT_FOUND', 404);
         }
 
         if ($id === $destinationNodeId) {
@@ -2018,7 +2104,7 @@ class NodesController
         }
 
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
 
@@ -2027,6 +2113,9 @@ class NodesController
         }
 
         $destinationNodeId = (int) $data['destination_node_id'];
+        if (!NodeVisibilityService::canViewNode($request->attributes->get('user'), 'wings', $destinationNodeId)) {
+            return ApiResponse::error('Destination node not found', 'DESTINATION_NODE_NOT_FOUND', 404);
+        }
         $moveAll = !empty($data['move_all']);
         $serverIds = isset($data['server_ids']) && is_array($data['server_ids'])
             ? array_map('intval', $data['server_ids'])
@@ -2050,7 +2139,9 @@ class NodesController
             $destinationNodeId,
             $serverIds,
             $moveAll,
-            $request->attributes->get('user')
+            $request->attributes->get('user'),
+            100,
+            !array_key_exists('restore_power_state', $data) || $data['restore_power_state'] !== false
         );
 
         Activity::createActivity([

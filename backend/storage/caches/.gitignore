@@ -2,3 +2,6 @@ cron/
 pterodactyl/
 telemetry/
 licenses/
+runtime/
+routes/
+plugin-lint/

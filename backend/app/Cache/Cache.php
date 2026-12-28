@@ -29,17 +29,21 @@ use App\Config\ConfigInterface;
  */
 class Cache
 {
+    private const DRIVER_TTL = 30.0;
     protected static $cacheDir = \APP_CACHE_DIR . '/other';
     protected static $cacheExt = '.fpc';
     protected static $driver;
     protected static $redisInstance;
+
+    /** When the driver was resolved; re-resolved after DRIVER_TTL seconds in long-running workers. */
+    protected static float $driverResolvedAt = 0.0;
 
     /**
      * Stores a value in the cache with a specified expiration time.
      *
      * @param string $key the cache key used to reference the data
      * @param mixed $value the data to be cached
-     * @param int $minutes number of minutes before the data expires
+     * @param int|float $minutes number of minutes before the data expires (fractions allowed)
      *
      * @return void
      */
@@ -81,13 +85,13 @@ class Cache
      */
     public static function forget($key)
     {
-        $driver = self::getDriver();
-
-        if ($driver === 'redis') {
+        if (self::getDriver() === 'redis') {
             self::forgetRedis($key);
-        } else {
-            self::forgetFile($key);
         }
+
+        // Always drop the file entry too: a thread that fell back to the file
+        // cache during a Redis outage must not keep serving a stale value.
+        self::forgetFile($key);
     }
 
     /**
@@ -151,6 +155,18 @@ class Cache
     }
 
     /**
+     * Re-resolve the cache driver now and then, so a long-running FrankenPHP
+     * worker picks up a changed cache_driver setting or a Redis that came back.
+     */
+    public static function resetForRequest(): void
+    {
+        if (self::$driver !== null && microtime(true) - self::$driverResolvedAt >= self::DRIVER_TTL) {
+            self::$driver = null;
+            self::$redisInstance = null;
+        }
+    }
+
+    /**
      * Gets the cache driver (file or redis) based on configuration.
      *
      * @return string the cache driver ('file' or 'redis')
@@ -173,7 +189,7 @@ class Cache
 
             // If Redis is requested, verify it's available
             if ($driver === 'redis') {
-                if (!defined('REDIS_ENABLED') || !REDIS_ENABLED) {
+                if (!$app->isRedisEnabled()) {
                     $app->getLogger()->warning('Redis cache requested but Redis is not enabled, falling back to file cache');
                     $driver = 'file';
                 } else {
@@ -195,6 +211,7 @@ class Cache
             }
 
             self::$driver = $driver;
+            self::$driverResolvedAt = microtime(true);
 
             return $driver;
         } catch (\Exception $e) {
@@ -215,11 +232,11 @@ class Cache
     protected static function putFile($key, $value, $minutes = 60)
     {
         if (!is_dir(self::$cacheDir)) {
-            mkdir(self::$cacheDir, 0777, true);
+            @mkdir(self::$cacheDir, 0777, true); // may race with a concurrent request
         }
         $filename = self::$cacheDir . '/' . md5($key) . self::$cacheExt;
         $data = [
-            'expires' => time() + ($minutes * 60),
+            'expires' => time() + max(1, (int) round($minutes * 60)),
             'value' => $value,
         ];
         file_put_contents($filename, serialize($data));
@@ -239,7 +256,8 @@ class Cache
         try {
             $redis = self::$redisInstance->getRedis();
             $serialized = serialize($value);
-            $ttl = $minutes * 60; // Convert minutes to seconds
+            // Fractions of a minute are allowed (5 / 60 = five seconds); SETEX needs a whole number.
+            $ttl = max(1, (int) round($minutes * 60));
             $redis->setex('cache:' . $key, $ttl, $serialized);
         } catch (\Exception $e) {
             App::getInstance(true)->getLogger()->error('Failed to store cache in Redis: ' . $e->getMessage());

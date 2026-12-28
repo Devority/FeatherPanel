@@ -27,6 +27,9 @@ import { formatRelativeTime } from '@/lib/dateUtils';
 import { useDateFormatOptions } from '@/contexts/PreferencesContext';
 import { cn } from '@/lib/utils';
 import { useAdminWidgetList } from '@/hooks/useAdminWidgetList';
+import { useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { realtimeTopics } from '@/lib/realtime';
+import { FallbackImg } from '@/components/ui/fallback-img';
 
 interface ActivityItem {
     id: number;
@@ -68,22 +71,39 @@ export function RecentActivityWidget() {
         items: activities,
         state,
         retry: retryFetchActivities,
+        refreshSilent,
     } = useAdminWidgetList(fetchActivities, extractActivities);
+
+    const liveStatus = useLiveRefresh({
+        topics: [realtimeTopics.adminActivity],
+        types: ['activity.updated'],
+        refresh: refreshSilent,
+        pollMs: 60_000,
+        enabled: state !== 'forbidden',
+    });
 
     return (
         <PageCard
             title={t('admin.activity.title')}
-            description={t('admin.activity.description')}
+            description={liveStatus === 'open' ? t('admin.activity.description_live') : t('admin.activity.description')}
             icon={Activity}
             className='space-y-4 p-4 sm:p-5 [&>div:first-child]:flex-wrap [&>div:first-child]:gap-3 [&>div:first-child]:pb-4'
             action={
                 state !== 'forbidden' ? (
-                    <Link
-                        href='/admin/analytics/activity'
-                        className='text-muted-foreground hover:text-foreground hover:bg-accent inline-flex min-h-11 items-center rounded-lg px-2 text-xs font-medium transition-colors'
-                    >
-                        {t('admin.activity.view_all')}
-                    </Link>
+                    <div className='flex items-center gap-2'>
+                        {liveStatus === 'open' && (
+                            <span className='inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400'>
+                                <span className='h-1.5 w-1.5 rounded-full bg-emerald-500' aria-hidden />
+                                {t('admin.activity.live')}
+                            </span>
+                        )}
+                        <Link
+                            href='/admin/analytics/activity'
+                            className='text-muted-foreground hover:text-foreground hover:bg-accent inline-flex min-h-11 items-center rounded-lg px-2 text-xs font-medium transition-colors'
+                        >
+                            {t('admin.activity.view_all')}
+                        </Link>
+                    </div>
                 ) : undefined
             }
         >
@@ -91,10 +111,10 @@ export function RecentActivityWidget() {
 
             {state === 'forbidden' && (
                 <div className='flex flex-col items-center justify-center gap-3 py-3 text-center'>
-                    <div className='bg-muted/30 text-muted-foreground flex h-12 w-12 items-center justify-center rounded-2xl'>
+                    <div className='bg-muted/30 text-muted-foreground flex h-10 w-10 items-center justify-center rounded-lg'>
                         <Lock className='h-5 w-5' />
                     </div>
-                    <p className='text-sm font-bold'>{t('admin.activity.no_permission_title')}</p>
+                    <p className='text-sm font-semibold'>{t('admin.activity.no_permission_title')}</p>
                     <p className='text-muted-foreground max-w-xs text-xs font-medium'>
                         {t('admin.activity.no_permission_desc')}
                     </p>
@@ -103,10 +123,10 @@ export function RecentActivityWidget() {
 
             {(state === 'empty' || state === 'error') && (
                 <div className='flex flex-col items-center justify-center gap-3 py-3 text-center'>
-                    <div className='bg-muted/30 text-muted-foreground flex h-12 w-12 items-center justify-center rounded-2xl'>
+                    <div className='bg-muted/30 text-muted-foreground flex h-10 w-10 items-center justify-center rounded-lg'>
                         <User className='h-5 w-5' />
                     </div>
-                    <p className='text-sm font-bold'>
+                    <p className='text-sm font-semibold'>
                         {state === 'error' ? t('admin.activity.error_title') : t('admin.activity.empty_title')}
                     </p>
                     <p className='text-muted-foreground max-w-xs text-xs font-medium'>
@@ -133,12 +153,11 @@ export function RecentActivityWidget() {
                                     'bg-muted text-foreground flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full text-xs font-medium',
                                 )}
                             >
-                                {item.avatar ? (
-                                    // eslint-disable-next-line @next/next/no-img-element
-                                    <img src={item.avatar} alt='' className='h-full w-full object-cover' />
-                                ) : (
-                                    initials(item.username)
-                                )}
+                                <FallbackImg
+                                    src={item.avatar}
+                                    className='h-full w-full object-cover'
+                                    fallback={initials(item.username)}
+                                />
                             </div>
                             <div className='min-w-0 flex-1 space-y-0.5'>
                                 <p className='text-sm font-medium wrap-break-word'>

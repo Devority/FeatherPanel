@@ -25,7 +25,8 @@ import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Textarea } from '@/components/featherui/Textarea';
 import { Select } from '@/components/ui/select-native';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsContent, TabsTrigger } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { toast } from 'sonner';
@@ -37,6 +38,15 @@ import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { SpellInheritanceField } from '@/components/admin/SpellInheritanceField';
 import { SpellConfigField } from '@/components/admin/SpellConfigField';
 import { spellConfigPayload } from '@/lib/spellConfig';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import {
+    EMPTY_SPELL_CRASH_POLICY,
+    SpellCrashPolicyCard,
+    spellCrashPolicyPayload,
+    spellCrashPolicyValid,
+    type SpellCrashPolicyForm,
+} from '@/components/admin/spells/SpellCrashPolicyCard';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
 
 interface Realm {
     id: number;
@@ -76,11 +86,13 @@ export default function CreateSpellPage() {
         script_is_privileged: false,
         startup: '',
     });
+    const { dirty: unsaved, restore: restoreForm } = useFormBaseline(form, { trackFromStart: true });
 
     const [dockerImages, setDockerImages] = useState<{ name: string; value: string }[]>([]);
     const [defaultDockerImage, setDefaultDockerImage] = useState('');
     const [features, setFeatures] = useState<string[]>([]);
     const [inheritFeatures, setInheritFeatures] = useState(false);
+    const [crashPolicy, setCrashPolicy] = useState<SpellCrashPolicyForm>(EMPTY_SPELL_CRASH_POLICY);
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-spells-create');
 
@@ -106,6 +118,11 @@ export default function CreateSpellPage() {
             toast.error(t('admin.spells.messages.name_realm_required'));
             return;
         }
+        if (!spellCrashPolicyValid(crashPolicy)) {
+            toast.error(t('admin.spells.crashPolicy.invalid'));
+            setActiveTab('features');
+            return;
+        }
 
         setSaving(true);
         try {
@@ -125,6 +142,7 @@ export default function CreateSpellPage() {
                 docker_images: JSON.stringify(dockerImagesObj),
                 default_docker_image: defaultDockerImage || null,
                 features: form.config_from && inheritFeatures ? null : JSON.stringify(features),
+                ...spellCrashPolicyPayload(crashPolicy),
             });
 
             toast.success(t('admin.spells.messages.created'));
@@ -206,27 +224,33 @@ export default function CreateSpellPage() {
             <WidgetRenderer widgets={getWidgets('admin-spells-create', 'after-header')} />
 
             <Tabs value={activeTab} onValueChange={setActiveTab}>
-                <TabsList className='grid w-full grid-cols-5'>
+                <ScrollableTabsList className='flex h-auto w-full md:grid md:grid-cols-5'>
                     <TabsTrigger value='general'>{t('admin.spells.tabs.general')}</TabsTrigger>
                     <TabsTrigger value='docker'>{t('admin.spells.tabs.docker')}</TabsTrigger>
                     <TabsTrigger value='features'>{t('admin.spells.tabs.features')}</TabsTrigger>
                     <TabsTrigger value='config'>{t('admin.spells.tabs.config')}</TabsTrigger>
                     <TabsTrigger value='script'>{t('admin.spells.tabs.script')}</TabsTrigger>
-                </TabsList>
+                </ScrollableTabsList>
 
                 <TabsContent value='general' className='space-y-4'>
                     <PageCard title={t('admin.spells.form.basic_information')} icon={Sparkles}>
                         <div className='space-y-4'>
                             <div className='grid grid-cols-2 gap-4'>
                                 <div className='space-y-2'>
-                                    <Label>{t('admin.spells.form.name')} *</Label>
+                                    <Label>
+                                        {t('admin.spells.form.name')}{' '}
+                                        <span className='font-semibold text-red-500'>*</span>
+                                    </Label>
                                     <Input
                                         value={form.name}
                                         onChange={(e) => setForm({ ...form, name: e.target.value })}
                                     />
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label>{t('admin.spells.form.realm')} *</Label>
+                                    <Label>
+                                        {t('admin.spells.form.realm')}{' '}
+                                        <span className='font-semibold text-red-500'>*</span>
+                                    </Label>
                                     <Select
                                         value={form.realm_id}
                                         onChange={(e) => setForm({ ...form, realm_id: e.target.value })}
@@ -312,6 +336,7 @@ export default function CreateSpellPage() {
                                                 className='flex-1'
                                             />
                                             <Button
+                                                aria-label={t('common.delete')}
                                                 type='button'
                                                 size='sm'
                                                 variant='destructive'
@@ -386,6 +411,7 @@ export default function CreateSpellPage() {
                                             className='flex-1'
                                         />
                                         <Button
+                                            aria-label={t('common.delete')}
                                             type='button'
                                             size='sm'
                                             variant='destructive'
@@ -402,6 +428,7 @@ export default function CreateSpellPage() {
                             </div>
                         </div>
                     </PageCard>
+                    <SpellCrashPolicyCard value={crashPolicy} onChange={setCrashPolicy} />
                 </TabsContent>
 
                 <TabsContent value='config' className='space-y-4'>
@@ -503,6 +530,17 @@ export default function CreateSpellPage() {
             </Tabs>
 
             <WidgetRenderer widgets={getWidgets('admin-spells-create', 'bottom-of-page')} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={saving}
+                onSave={() => void handleCreate()}
+                onDiscard={() => {
+                    const saved = restoreForm();
+                    if (saved) setForm(saved);
+                }}
+                saveLabel={t('common.create')}
+            />
         </div>
     );
 }

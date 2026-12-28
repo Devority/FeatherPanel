@@ -638,7 +638,7 @@ class UserDataExportService
         }
 
         $stmt = $pdo->prepare(
-            'SELECT server_databases.*, database_hosts.database_type, database_hosts.database_host, database_hosts.database_port
+            'SELECT server_databases.*, COALESCE(server_databases.nest_engine, database_hosts.database_type) AS database_type, COALESCE(server_databases.nest_host, database_hosts.database_host) AS database_host, COALESCE(server_databases.nest_port, database_hosts.database_port) AS database_port
              FROM `featherpanel_server_databases` server_databases
              INNER JOIN `featherpanel_databases` database_hosts ON database_hosts.id = server_databases.database_host_id
              WHERE server_databases.server_id = :server_id
@@ -927,7 +927,17 @@ class UserDataExportService
             }
 
             $phar = new \PharData($tarPath);
-            $phar->extractTo($targetDir, null, true);
+            $safeEntries = $this->collectSafePharEntries($phar);
+            if ($safeEntries === null) {
+                return [
+                    'success' => false,
+                    'format' => str_ends_with($archivePath, '.gz') ? 'tar.gz' : 'tar',
+                    'message' => 'Backup archive contains unsafe entries and was rejected',
+                ];
+            }
+            if ($safeEntries !== []) {
+                $phar->extractTo($targetDir, $safeEntries, true);
+            }
 
             return [
                 'success' => true,
@@ -951,6 +961,31 @@ class UserDataExportService
             && !str_contains($normalized, '../')
             && !str_contains($normalized, '..\\')
             && $normalized !== '..';
+    }
+
+    /**
+     * List the archive entries that stay inside the destination directory.
+     * Returns null when the archive contains an unsafe entry (traversal/absolute).
+     *
+     * @return list<string>|null
+     */
+    private function collectSafePharEntries(\PharData $phar): ?array
+    {
+        $safe = [];
+        $iterator = new \RecursiveIteratorIterator($phar, \RecursiveIteratorIterator::SELF_FIRST);
+
+        foreach ($iterator as $entry) {
+            $relative = str_replace('\\', '/', (string) $iterator->getSubPathName());
+            if ($relative === '') {
+                continue;
+            }
+            if (!$this->isSafeArchivePath($relative)) {
+                return null;
+            }
+            $safe[] = $relative;
+        }
+
+        return $safe;
     }
 
     private function buildOrderByClause(array $columns): string

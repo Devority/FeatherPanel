@@ -24,16 +24,19 @@ use App\SubuserPermissions;
 use App\Chat\ServerActivity;
 use App\Helpers\ApiResponse;
 use App\Helpers\AppUrlHelper;
+use App\Helpers\FeatureFlags;
 use App\Services\Wings\Wings;
 use OpenApi\Attributes as OA;
 use App\Config\ConfigInterface;
 use App\Helpers\WingsUrlHelper;
+use App\Helpers\UserIgnoredFiles;
 use App\Helpers\DaemonCapabilities;
 use App\Plugins\Events\Events\ServerEvent;
 use App\Services\Wings\Services\JwtService;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use App\Plugins\Events\Events\ServerFilesEvent;
+use App\Controllers\User\Server\GuardsUserIgnoredFiles;
 use App\Controllers\User\Server\CheckSubuserPermissionsTrait;
 
 #[OA\Schema(
@@ -135,7 +138,10 @@ use App\Controllers\User\Server\CheckSubuserPermissionsTrait;
 )]
 class ServerFilesController
 {
-    use CheckSubuserPermissionsTrait;
+    use CheckSubuserPermissionsTrait {
+        checkPermission as private checkSubuserPermission;
+    }
+    use GuardsUserIgnoredFiles;
 
     private const MAX_LIST_ITEMS = 250;
 
@@ -183,7 +189,7 @@ class ServerFilesController
             new OA\Response(response: 400, description: 'Bad request - Missing or invalid UUID short'),
             new OA\Response(response: 401, description: 'Unauthorized - User not authenticated'),
             new OA\Response(response: 403, description: 'Forbidden - Access denied to server'),
-            new OA\Response(response: 404, description: 'Not found - Server or node not found'),
+            new OA\Response(response: 404, description: 'Not found - Server, node or directory not found'),
             new OA\Response(response: 500, description: 'Internal server error - Failed to fetch files'),
         ]
     )]
@@ -203,17 +209,22 @@ class ServerFilesController
             $path = $this->getPathFromQuery();
             $search = trim((string) ($_GET['search'] ?? ''));
 
-            $wings = $this->createWingsConnection($node);
+            // Short timeout: offline nodes should fail fast (not burn FPM workers for 30s+).
+            $wings = $this->createWingsConnection($node, 8);
             $response = $wings->getServer()->listDirectory($server['uuid'], $path, true);
 
             if (!$response->isSuccessful()) {
                 $error = $response->getError();
                 if ($this->isWingsConnectionUnavailableError($error)) {
                     return ApiResponse::error(
-                        'Wings Connection Unavailable. Please contact the support team. Technical details: ' . $error,
+                        'Could not reach the node. It may be offline or Wings may be down.',
                         'WINGS_CONNECTION_UNAVAILABLE',
                         503
                     );
+                }
+
+                if ($response->getStatusCode() === 404) {
+                    return ApiResponse::error('The requested directory was not found.', 'FILES_DIRECTORY_NOT_FOUND', 404);
                 }
 
                 return ApiResponse::error('Failed to fetch files: ' . $error, 'WINGS_ERROR', $response->getStatusCode());
@@ -236,7 +247,7 @@ class ServerFilesController
             } elseif (isset($contents['entries']) && is_array($contents['entries'])) {
                 $contents = array_values($contents['entries']);
             } elseif (array_is_list($contents)) {
-                // FeatherWings flat list — keep as-is
+                // FeatherWings flat list - keep as-is
             } elseif (isset($contents['files']) && is_array($contents['files']) && array_is_list($contents['files'])) {
                 $contents = $contents['files'];
             } else {
@@ -260,6 +271,8 @@ class ServerFilesController
                 }));
             }
 
+            $contents = $this->filterIgnoredEntries($request, $server, $path, $contents);
+
             $total = count($contents);
             $limited = $total > self::MAX_LIST_ITEMS;
             $contents = array_values(array_slice($contents, 0, self::MAX_LIST_ITEMS));
@@ -270,7 +283,7 @@ class ServerFilesController
                 'limit' => self::MAX_LIST_ITEMS,
                 'total' => $total,
             ], 'Files fetched successfully');
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             return $this->handleWingsError($e, 'fetch files');
         }
     }
@@ -322,7 +335,7 @@ class ServerFilesController
                 $error = $response->getError();
                 if ($this->isWingsConnectionUnavailableError($error)) {
                     return ApiResponse::error(
-                        'Wings Connection Unavailable. Please contact the support team. Technical details: ' . $error,
+                        'Could not reach the node. It may be offline or Wings may be down.',
                         'WINGS_CONNECTION_UNAVAILABLE',
                         503
                     );
@@ -422,6 +435,7 @@ class ServerFilesController
                 $results = [];
             }
 
+            $results = $this->filterIgnoredEntries($request, $server, (string) $filters['directory'], array_is_list($results) ? $results : []);
             $results = array_values(array_slice($results, 0, self::MAX_LIST_ITEMS));
 
             return ApiResponse::success($results, 'File search completed successfully');
@@ -679,7 +693,7 @@ class ServerFilesController
 
             $path = $this->getPathFromQuery();
 
-            // Reject JSON bodies – file saves must be raw text/binary
+            // Reject JSON bodies - file saves must be raw text/binary
             $contentType = $request->headers->get('Content-Type', '');
             if (stripos($contentType, 'application/json') !== false) {
                 return ApiResponse::error('JSON body not allowed for file writes. Send raw text/binary.', 'INVALID_CONTENT_TYPE', 415);
@@ -711,9 +725,7 @@ class ServerFilesController
             // Log activity
             $this->logActivity($server, $node, 'file_written', [
                 'path' => $path,
-
                 'content_length' => strlen($content),
-                'file_exists' => file_exists($path),
             ], $user);
 
             // Emit event
@@ -950,7 +962,12 @@ class ServerFilesController
 
             $this->logActivity($server, $node, 'trash_listed', [], $user);
 
-            return ApiResponse::success($response->getData(), 'Trash listed successfully');
+            $trash = $response->getData();
+            if (is_array($trash) && isset($trash['entries']) && is_array($trash['entries'])) {
+                $trash['entries'] = $this->filterIgnoredEntries($request, $server, '/', $trash['entries']);
+            }
+
+            return ApiResponse::success($trash, 'Trash listed successfully');
         } catch (\Exception $e) {
             return $this->handleWingsError($e, 'list trash');
         }
@@ -979,6 +996,9 @@ class ServerFilesController
             $data = $this->validateJsonBody($request, ['ids']);
             $overwrite = isset($data['overwrite']) && (bool) $data['overwrite'];
             $wings = $this->createWingsConnection($node);
+            if ($this->trashHasHiddenEntries($request, $server, $wings, is_array($data['ids']) ? $data['ids'] : null)) {
+                return $this->ignoredFilesDenied();
+            }
             $response = $wings->getServer()->restoreTrash($server['uuid'], $data['ids'], $overwrite);
 
             if (!$response->isSuccessful()) {
@@ -1018,6 +1038,9 @@ class ServerFilesController
 
             $data = $this->validateJsonBody($request, ['ids']);
             $wings = $this->createWingsConnection($node);
+            if ($this->trashHasHiddenEntries($request, $server, $wings, is_array($data['ids']) ? $data['ids'] : null)) {
+                return $this->ignoredFilesDenied();
+            }
             $response = $wings->getServer()->deleteTrashEntries($server['uuid'], $data['ids']);
 
             if (!$response->isSuccessful()) {
@@ -1056,6 +1079,9 @@ class ServerFilesController
             }
 
             $wings = $this->createWingsConnection($node);
+            if ($this->trashHasHiddenEntries($request, $server, $wings, null)) {
+                return $this->ignoredFilesDenied();
+            }
             $response = $wings->getServer()->emptyTrash($server['uuid']);
 
             if (!$response->isSuccessful()) {
@@ -1261,7 +1287,22 @@ class ServerFilesController
                 if (!is_string($sourcePath) || trim($sourcePath) === '') {
                     continue;
                 }
-                $sources[] = $this->normalizeAbsolutePath($sourcePath);
+                $normalizedSourcePath = $this->normalizeAbsolutePath($sourcePath);
+                // Copying "." / ".." / the server root into a child of itself recursively
+                // nests until the disk fills (seen as infinite ". - copy" trees).
+                $sourceBase = basename($normalizedSourcePath);
+                if (
+                    $normalizedSourcePath === '/'
+                    || $sourceBase === '.'
+                    || $sourceBase === '..'
+                ) {
+                    return ApiResponse::error(
+                        'Cannot copy the server root or relative path entries "." / ".."',
+                        'INVALID_COPY_SOURCE',
+                        400
+                    );
+                }
+                $sources[] = $normalizedSourcePath;
             }
             if ($sources === []) {
                 return ApiResponse::error('No valid files were provided to copy', 'INVALID_COPY_REQUEST', 400);
@@ -1269,6 +1310,13 @@ class ServerFilesController
             if ($copyName !== null && count($sources) > 1) {
                 return ApiResponse::error(
                     'name cannot be used when copying multiple files; each source is copied into the destination directory under its own filename',
+                    'INVALID_COPY_NAME',
+                    400
+                );
+            }
+            if ($copyName !== null && ($copyName === '.' || $copyName === '..')) {
+                return ApiResponse::error(
+                    'Cannot use "." or ".." as a destination name',
                     'INVALID_COPY_NAME',
                     400
                 );
@@ -1472,10 +1520,16 @@ class ServerFilesController
             // Get optional name and extension (default to generated name and tar.gz)
             $name = $data['name'] ?? '';
             $extension = $data['extension'] ?? 'tar.gz';
+            if (!is_string($name) || !is_string($extension)) {
+                return ApiResponse::error('Fields name and extension must be strings', 'INVALID_DATA_TYPE', 400);
+            }
 
             // For large archives, process asynchronously to avoid Cloudflare timeout (100s limit)
             // Return immediately to client, then process in background
             // This matches how Pterodactyl/Pelican handle it - they return instantly
+
+            // ignored_files of the user, applied by daemons that support it (others were refused above).
+            $userIgnored = $this->daemonAppliesIgnoredFiles($server) ? $this->userIgnoredPatterns($request, $server) : [];
 
             // Return immediately to avoid Cloudflare 504 timeout
             // Continue processing in background after response is sent
@@ -1503,7 +1557,7 @@ class ServerFilesController
             // Now process compression in background (after response sent)
             try {
                 $wings = $this->createWingsConnection($node);
-                $wingsResponse = $wings->getServer()->compressFiles($server['uuid'], $data['root'], $data['files'], $name, $extension);
+                $wingsResponse = $wings->getServer()->compressFiles($server['uuid'], $data['root'], $data['files'], $name, $extension, null, null, $userIgnored);
 
                 if (!$wingsResponse->isSuccessful()) {
                     $error = $wingsResponse->getError();
@@ -1611,7 +1665,8 @@ class ServerFilesController
             // ServerService handles the timeout per-request (15 minutes like pelican)
             // Large archives over 4GB can take significant time to decompress
             $wings = $this->createWingsConnection($node);
-            $response = $wings->getServer()->decompressArchive($server['uuid'], $data['file'], $data['root']);
+            $userIgnored = $this->daemonAppliesIgnoredFiles($server) ? $this->userIgnoredPatterns($request, $server) : [];
+            $response = $wings->getServer()->decompressArchive($server['uuid'], $data['file'], $data['root'], null, null, $userIgnored);
 
             if (!$response->isSuccessful()) {
                 $error = $response->getError();
@@ -1748,7 +1803,8 @@ class ServerFilesController
             $destination = ($destRaw === '' || $destRaw === '/') ? '' : ltrim($this->normalizeDirectoryPath($destRaw), '/');
 
             $wings = $this->createWingsConnection($node);
-            $response = $wings->getServer()->extractArchiveSelection($server['uuid'], $root, $file, $destination, $entries);
+            $userIgnored = $this->daemonAppliesIgnoredFiles($server) ? $this->userIgnoredPatterns($request, $server) : [];
+            $response = $wings->getServer()->extractArchiveSelection($server['uuid'], $root, $file, $destination, $entries, null, $userIgnored);
 
             if (!$response->isSuccessful()) {
                 $error = $response->getError();
@@ -1927,6 +1983,26 @@ class ServerFilesController
             $fileName = $data['fileName'] ?? null;
             $foreground = $data['foreground'] ?? false;
             $useHeader = $data['useHeader'] ?? true;
+            if (($fileName !== null && !is_string($fileName)) || !is_scalar($foreground) || !is_scalar($useHeader)) {
+                return ApiResponse::error('Invalid fileName, foreground or useHeader value', 'INVALID_DATA_TYPE', 400);
+            }
+
+            // With hidden file patterns the target name must be known up front: take it from the
+            // URL when none is given and do not let the remote Content-Disposition pick another one.
+            $ignore = $this->userIgnoredFiles($request, $server);
+            if (!$ignore->isEmpty()) {
+                if ($fileName === null || trim($fileName) === '') {
+                    $urlPath = is_string($data['url']) ? (string) parse_url($data['url'], PHP_URL_PATH) : '';
+                    $fileName = rawurldecode(basename($urlPath));
+                    if ($fileName === '' || $fileName === '.' || $fileName === '..') {
+                        return ApiResponse::error('Enter a file name for the download', 'FILE_NAME_REQUIRED', 400);
+                    }
+                }
+                $useHeader = false;
+                if (!is_string($data['root']) || $ignore->matches(UserIgnoredFiles::join($data['root'], $fileName))) {
+                    return $this->ignoredFilesDenied();
+                }
+            }
 
             $wings = $this->createWingsConnection($node);
             $response = $wings->getServer()->pullFile(
@@ -1943,9 +2019,9 @@ class ServerFilesController
                 $requestId = is_array($response->getData()) ? ($response->getData()['request_id'] ?? null) : null;
                 $status = $response->getStatusCode() ?: 500;
                 $errorLower = strtolower((string) $error);
-                $hint = 'Use a direct binary download URL (with Content-Length), not an HTML page. Prefer CDN/object URLs. For Paper jars use fill.papermc.io/v3 (api.papermc.io/v2 is sunset). download.getbukkit.org often fails DNS — use cdn.getbukkit.org or Paper fill-data URLs.';
+                $hint = 'Use a direct binary download URL (with Content-Length), not an HTML page. Prefer CDN/object URLs. For Paper jars use fill.papermc.io/v3 (api.papermc.io/v2 is sunset). download.getbukkit.org often fails DNS - use cdn.getbukkit.org or Paper fill-data URLs.';
                 if (str_contains($errorLower, 'dns') || str_contains($errorLower, 'no such host') || str_contains($errorLower, 'network/dns')) {
-                    $hint = 'DNS/network failure reaching that hostname from Wings — almost always a dead/bad download URL, not a panel outage. Retry pull_file with another direct CDN URL.';
+                    $hint = 'DNS/network failure reaching that hostname from Wings - almost always a dead/bad download URL, not a panel outage. Retry pull_file with another direct CDN URL.';
                 } elseif (str_contains($errorLower, 'html page') || str_contains($errorLower, 'content-length')) {
                     $hint = 'That URL is not a direct file download. Use a final object/CDN URL that returns the binary with Content-Length.';
                 } elseif (str_contains($errorLower, 'tls') || str_contains($errorLower, 'certificate')) {
@@ -2473,7 +2549,7 @@ class ServerFilesController
             // Get the file path from query parameters
             $path = $this->getPathFromQuery();
 
-            // Reject JSON bodies – file uploads must be raw text/binary
+            // Reject JSON bodies - file uploads must be raw text/binary
             $contentType = $request->headers->get('Content-Type', '');
             if (stripos($contentType, 'application/json') !== false) {
                 return ApiResponse::error('JSON body not allowed for file uploads. Send raw text/binary.', 'INVALID_CONTENT_TYPE', 415);
@@ -2487,10 +2563,13 @@ class ServerFilesController
             }
 
             // Get the filename from query parameters or use a default
-            $filename = $_GET['filename'] ?? 'uploaded_file';
+            $filename = isset($_GET['filename']) && is_string($_GET['filename']) && $_GET['filename'] !== '' ? $_GET['filename'] : 'uploaded_file';
 
             // Combine path and filename
             $fullPath = rtrim($path, '/') . '/' . $filename;
+            if ($this->userIgnoredFiles($request, $server)->matches($fullPath)) {
+                return $this->ignoredFilesDenied();
+            }
 
             // Proxied uploads can be large; use a longer Wings timeout than the default 30s.
             $wings = $this->createWingsConnection($node, 300);
@@ -2530,6 +2609,18 @@ class ServerFilesController
         }
     }
 
+    /**
+     * Chunk size in bytes for chunked uploads, clamped to 5-90 MB so a part
+     * (plus request overhead) always stays under Cloudflare's 100 MB limit.
+     */
+    public static function uploadChunkSizeBytes(mixed $settingMb): int
+    {
+        $mb = is_numeric($settingMb) ? (int) $settingMb : 50;
+        $mb = max(5, min(90, $mb));
+
+        return $mb * 1024 * 1024;
+    }
+
     #[OA\Get(
         path: '/api/user/servers/{uuidShort}/upload-file',
         summary: 'Get file upload URL',
@@ -2552,6 +2643,9 @@ class ServerFilesController
                     properties: [
                         new OA\Property(property: 'upload_url', type: 'string', description: 'Signed Wings file upload URL'),
                         new OA\Property(property: 'expires_in', type: 'integer', description: 'Token lifetime in seconds', example: 900),
+                        new OA\Property(property: 'chunked', type: 'boolean', description: 'Node supports resumable chunked uploads'),
+                        new OA\Property(property: 'chunk_upload_url', type: 'string', nullable: true, description: 'Signed Wings chunked upload base URL (/upload/chunk)'),
+                        new OA\Property(property: 'chunk_size', type: 'integer', nullable: true, description: 'Part size in bytes'),
                     ]
                 )
             ),
@@ -2586,14 +2680,26 @@ class ServerFilesController
                 $expiresIn
             );
 
-            $ignoredFiles = Spell::resolveFileDenylist($server);
+            $ignoredFiles = array_values(array_unique(array_merge(Spell::resolveFileDenylist($server), $this->userIgnoredPatterns($request, $server))));
             $jwtToken = $jwtService->generateFileUploadToken($server['uuid'], $user['uuid'], '', $ignoredFiles);
             $uploadUrl = rtrim($wingsBaseUrl, '/') . '/upload/file?token=' . $jwtToken;
 
-            return ApiResponse::success([
+            $data = [
                 'upload_url' => $uploadUrl,
                 'expires_in' => $expiresIn,
-            ]);
+                'chunked' => false,
+            ];
+            // Resumable chunked uploads (FeatherWings): the browser sends big files in
+            // parts below the proxy's request limit (Cloudflare: 100 MB).
+            if (DaemonCapabilities::fromNode($node)->supports(DaemonCapabilities::FEATURE_CHUNKED_UPLOAD)) {
+                $data['chunked'] = true;
+                $data['chunk_upload_url'] = rtrim($wingsBaseUrl, '/') . '/upload/chunk?token=' . $jwtToken;
+                $data['chunk_size'] = self::uploadChunkSizeBytes(
+                    App::getInstance(true)->getConfig()->getSetting(ConfigInterface::SERVER_UPLOAD_CHUNK_SIZE_MB, '50')
+                );
+            }
+
+            return ApiResponse::success($data);
         } catch (\Exception $e) {
             return $this->handleWingsError($e, 'get upload url');
         }
@@ -2676,7 +2782,12 @@ class ServerFilesController
                 $expiresIn
             );
 
-            $downloadUrl = $jwtService->generateDirectoryDownloadUrl($server['uuid'], $user['uuid'], $path);
+            // Hidden paths inside the directory are left out by daemons that apply ignored_files.
+            $userIgnored = $this->userIgnoredPatterns($request, $server);
+            if ($userIgnored !== [] && !$this->daemonAppliesIgnoredFiles($server) && $this->userIgnoredFiles($request, $server)->mayContain($path)) {
+                return $this->ignoredFilesDenied();
+            }
+            $downloadUrl = $jwtService->generateDirectoryDownloadUrl($server['uuid'], $user['uuid'], $path, $userIgnored);
 
             $this->logActivity($server, $node, 'directory_downloaded', [
                 'path' => $path,
@@ -2824,7 +2935,7 @@ class ServerFilesController
                 $wingsBaseUrl
             );
 
-            $jwtToken = $jwtService->generateFileDownloadToken($server['uuid'], $user['uuid'], $path);
+            $jwtToken = $jwtService->generateFileDownloadToken($server['uuid'], $user['uuid'], $path, $this->userIgnoredPatterns($request, $server));
             $baseUrl = rtrim($wingsBaseUrl, '/');
             $encodedFilePath = urlencode($path);
             $downloadUrl = "{$baseUrl}/download/file?token={$jwtToken}&server={$server['uuid']}&file={$encodedFilePath}";
@@ -2841,6 +2952,458 @@ class ServerFilesController
         } catch (\Exception $e) {
             return $this->handleWingsError($e, 'download file');
         }
+    }
+
+    /**
+     * Read one trash entry including its partial restorations (Calagopus wings-rs).
+     */
+    public function getTrashEntry(Request $request, string $serverUuid, string $entryId): Response
+    {
+        try {
+            $user = $this->validateUser($request);
+            $server = $this->validateServer($serverUuid);
+            $node = $this->validateNode($server['node_id']);
+
+            $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::FILE_READ);
+            if ($permissionCheck !== null) {
+                return $permissionCheck;
+            }
+
+            $denied = $this->guardTrashEntryRequest($node, $entryId);
+            if ($denied !== null) {
+                return $denied;
+            }
+
+            // The inside of a trashed folder is not filtered, so users with hidden file patterns cannot open it.
+            if (
+                !$this->userIgnoredFiles($request, $server)->isEmpty()
+                || $this->trashHasHiddenEntries($request, $server, $this->createWingsConnection($node), [$entryId])
+            ) {
+                return $this->ignoredFilesDenied();
+            }
+
+            $response = $this->createWingsConnection($node)->getServer()->getTrashEntry($server['uuid'], $entryId);
+            if (!$response->isSuccessful()) {
+                return ApiResponse::error('Failed to load trash entry: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode());
+            }
+
+            return ApiResponse::success($response->getData(), 'Trash entry loaded');
+        } catch (\Exception $e) {
+            return $this->handleWingsError($e, 'load trash entry');
+        }
+    }
+
+    /**
+     * Restore paths from inside a trashed folder (Calagopus wings-rs).
+     */
+    public function restoreTrashEntryFiles(Request $request, string $serverUuid, string $entryId): Response
+    {
+        try {
+            $user = $this->validateUser($request);
+            $server = $this->validateServer($serverUuid);
+            $node = $this->validateNode($server['node_id']);
+
+            $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::FILE_UPDATE);
+            if ($permissionCheck !== null) {
+                return $permissionCheck;
+            }
+
+            $denied = $this->guardTrashEntryRequest($node, $entryId);
+            if ($denied !== null) {
+                return $denied;
+            }
+
+            // The inside of a trashed folder is not filtered, so users with hidden file patterns cannot open it.
+            if (
+                !$this->userIgnoredFiles($request, $server)->isEmpty()
+                || $this->trashHasHiddenEntries($request, $server, $this->createWingsConnection($node), [$entryId])
+            ) {
+                return $this->ignoredFilesDenied();
+            }
+
+            $data = $this->validateJsonBody($request, ['files']);
+            $files = [];
+            foreach ($data['files'] as $file) {
+                $from = is_array($file) ? ($file['from'] ?? null) : $file;
+                if (!is_string($from) || trim($from) === '' || str_contains($from, '..')) {
+                    return ApiResponse::error('Each file needs a valid "from" path', 'INVALID_FILES', 400);
+                }
+                $row = ['from' => $from];
+                $to = is_array($file) ? ($file['to'] ?? null) : null;
+                if (is_string($to) && $to !== '') {
+                    if (str_contains($to, '..')) {
+                        return ApiResponse::error('Invalid restore destination', 'INVALID_FILES', 400);
+                    }
+                    $row['to'] = $to;
+                }
+                $files[] = $row;
+            }
+            if ($files === [] || count($files) > 500) {
+                return ApiResponse::error('Provide between 1 and 500 files', 'INVALID_FILES', 400);
+            }
+
+            $overwrite = !empty($data['overwrite']);
+            $response = $this->createWingsConnection($node)->getServer()->restoreTrashEntryFiles($server['uuid'], $entryId, $files, $overwrite);
+            if (!$response->isSuccessful()) {
+                return ApiResponse::error('Failed to restore files: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode());
+            }
+
+            $this->logActivity($server, $node, 'trash_restored', [
+                'entry' => $entryId,
+                'files' => array_column($files, 'from'),
+                'count' => count($files),
+            ], $user);
+
+            return ApiResponse::success($response->getData(), 'Files restored successfully');
+        } catch (\Exception $e) {
+            return $this->handleWingsError($e, 'restore trash entry files');
+        }
+    }
+
+    /**
+     * Put earlier partial restorations back into a trash entry (Calagopus wings-rs).
+     */
+    public function returnTrashRestorations(Request $request, string $serverUuid, string $entryId): Response
+    {
+        try {
+            $user = $this->validateUser($request);
+            $server = $this->validateServer($serverUuid);
+            $node = $this->validateNode($server['node_id']);
+
+            $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::FILE_DELETE);
+            if ($permissionCheck !== null) {
+                return $permissionCheck;
+            }
+
+            $denied = $this->guardTrashEntryRequest($node, $entryId);
+            if ($denied !== null) {
+                return $denied;
+            }
+
+            // The inside of a trashed folder is not filtered, so users with hidden file patterns cannot open it.
+            if (
+                !$this->userIgnoredFiles($request, $server)->isEmpty()
+                || $this->trashHasHiddenEntries($request, $server, $this->createWingsConnection($node), [$entryId])
+            ) {
+                return $this->ignoredFilesDenied();
+            }
+
+            $data = $this->validateJsonBody($request, ['ids']);
+            $ids = [];
+            foreach ($data['ids'] as $id) {
+                if (!is_string($id) || !self::isUuidString($id)) {
+                    return ApiResponse::error('Invalid restoration id', 'INVALID_IDS', 400);
+                }
+                $ids[] = $id;
+            }
+            if ($ids === [] || count($ids) > 500) {
+                return ApiResponse::error('Provide between 1 and 500 restoration ids', 'INVALID_IDS', 400);
+            }
+
+            $response = $this->createWingsConnection($node)->getServer()->returnTrashRestorations($server['uuid'], $entryId, $ids);
+            if (!$response->isSuccessful()) {
+                return ApiResponse::error('Failed to move files back to trash: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode());
+            }
+
+            $this->logActivity($server, $node, 'files_trashed', [
+                'entry' => $entryId,
+                'restorations' => $ids,
+                'count' => count($ids),
+            ], $user);
+
+            return ApiResponse::success($response->getData(), 'Files moved back to trash');
+        } catch (\Exception $e) {
+            return $this->handleWingsError($e, 'return trash restorations');
+        }
+    }
+
+    /**
+     * List saved revisions of a file (file history).
+     */
+    public function listFileRevisions(Request $request, string $serverUuid): Response
+    {
+        $disabled = FeatureFlags::check(FeatureFlags::FILE_HISTORY);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
+        try {
+            $user = $this->validateUser($request);
+            $server = $this->validateServer($serverUuid);
+            $node = $this->validateNode($server['node_id']);
+
+            $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::FILE_READ_CONTENT);
+            if ($permissionCheck !== null) {
+                return $permissionCheck;
+            }
+
+            if (!DaemonCapabilities::fromNode($node)->supports(DaemonCapabilities::FEATURE_FILE_HISTORY)) {
+                return DaemonCapabilities::unsupportedResponse($node, DaemonCapabilities::FEATURE_FILE_HISTORY);
+            }
+
+            $file = $this->validRevisionFile($request->query->get('file'));
+            if ($file === null) {
+                return ApiResponse::error('Missing or invalid file parameter', 'INVALID_FILE', 400);
+            }
+
+            $response = $this->createWingsConnection($node)->getServer()->getFileRevisions($server['uuid'], $file);
+            if (!$response->isSuccessful()) {
+                return ApiResponse::error('Failed to list file revisions: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode());
+            }
+
+            $data = $response->getData();
+
+            return ApiResponse::success([
+                'file' => $file,
+                'revisions' => self::mapFileRevisions(is_array($data) ? ($data['revisions'] ?? []) : []),
+            ], 'File revisions loaded');
+        } catch (\Exception $e) {
+            return $this->handleWingsError($e, 'list file revisions');
+        }
+    }
+
+    /**
+     * Read the contents of one saved file revision.
+     */
+    public function getFileRevision(Request $request, string $serverUuid, string $revisionId): Response
+    {
+        $disabled = FeatureFlags::check(FeatureFlags::FILE_HISTORY);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
+        try {
+            $user = $this->validateUser($request);
+            $server = $this->validateServer($serverUuid);
+            $node = $this->validateNode($server['node_id']);
+
+            $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::FILE_READ_CONTENT);
+            if ($permissionCheck !== null) {
+                return $permissionCheck;
+            }
+
+            if (!DaemonCapabilities::fromNode($node)->supports(DaemonCapabilities::FEATURE_FILE_HISTORY)) {
+                return DaemonCapabilities::unsupportedResponse($node, DaemonCapabilities::FEATURE_FILE_HISTORY);
+            }
+
+            $id = ctype_digit($revisionId) ? (int) $revisionId : 0;
+            $file = $this->validRevisionFile($request->query->get('file'));
+            if ($id <= 0 || $file === null) {
+                return ApiResponse::error('Missing or invalid revision', 'INVALID_REVISION', 400);
+            }
+
+            $content = $this->readRevisionContent($node, (string) $server['uuid'], $id, $file);
+            if ($content instanceof Response) {
+                return $content;
+            }
+
+            return ApiResponse::success([
+                'id' => $id,
+                'file' => $file,
+                'content' => $content,
+                'size' => strlen($content),
+            ], 'File revision loaded');
+        } catch (\Exception $e) {
+            return $this->handleWingsError($e, 'load file revision');
+        }
+    }
+
+    /**
+     * Write a saved revision back over the current file.
+     */
+    public function restoreFileRevision(Request $request, string $serverUuid, string $revisionId): Response
+    {
+        $disabled = FeatureFlags::check(FeatureFlags::FILE_HISTORY);
+        if ($disabled !== null) {
+            return $disabled;
+        }
+
+        try {
+            $user = $this->validateUser($request);
+            $server = $this->validateServer($serverUuid);
+            $node = $this->validateNode($server['node_id']);
+
+            $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::FILE_UPDATE);
+            if ($permissionCheck !== null) {
+                return $permissionCheck;
+            }
+
+            if (!DaemonCapabilities::fromNode($node)->supports(DaemonCapabilities::FEATURE_FILE_HISTORY)) {
+                return DaemonCapabilities::unsupportedResponse($node, DaemonCapabilities::FEATURE_FILE_HISTORY);
+            }
+
+            $data = $this->validateJsonBody($request, ['file']);
+            $id = ctype_digit($revisionId) ? (int) $revisionId : 0;
+            $file = $this->validRevisionFile($data['file']);
+            if ($id <= 0 || $file === null) {
+                return ApiResponse::error('Missing or invalid revision', 'INVALID_REVISION', 400);
+            }
+
+            $content = $this->readRevisionContent($node, (string) $server['uuid'], $id, $file);
+            if ($content instanceof Response) {
+                return $content;
+            }
+
+            $write = $this->createWingsConnection($node)->getServer()->writeFile($server['uuid'], $file, $content);
+            if (!$write->isSuccessful()) {
+                return ApiResponse::error('Failed to restore revision: ' . $write->getError(), 'WINGS_ERROR', $write->getStatusCode());
+            }
+
+            $this->logActivity($server, $node, 'file_revision_restored', [
+                'file' => $file,
+                'revision' => $id,
+            ], $user);
+
+            return ApiResponse::success(['id' => $id, 'file' => $file, 'size' => strlen($content)], 'File revision restored');
+        } catch (\Exception $e) {
+            return $this->handleWingsError($e, 'restore file revision');
+        }
+    }
+
+    /**
+     * Cancel a running background file operation (archive, extract, pull, copy).
+     */
+    public function cancelFileOperation(Request $request, string $serverUuid, string $operationId): Response
+    {
+        try {
+            $user = $this->validateUser($request);
+            $server = $this->validateServer($serverUuid);
+            $node = $this->validateNode($server['node_id']);
+
+            $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::FILE_UPDATE);
+            if ($permissionCheck !== null) {
+                return $permissionCheck;
+            }
+
+            if (!DaemonCapabilities::fromNode($node)->supports(DaemonCapabilities::FEATURE_FILE_OP_PROGRESS)) {
+                return DaemonCapabilities::unsupportedResponse($node, DaemonCapabilities::FEATURE_FILE_OP_PROGRESS);
+            }
+
+            if (preg_match('/^[A-Za-z0-9_-]{1,128}$/', $operationId) !== 1) {
+                return ApiResponse::error('Invalid operation id', 'INVALID_OPERATION', 400);
+            }
+
+            $response = $this->createWingsConnection($node)->getServer()->cancelFileOperation($server['uuid'], $operationId);
+            if (!$response->isSuccessful()) {
+                return ApiResponse::error('Failed to cancel the file operation: ' . $response->getError(), 'WINGS_ERROR', $response->getStatusCode());
+            }
+
+            $this->logActivity($server, $node, 'file_operation_cancelled', ['operation' => $operationId], $user);
+
+            return ApiResponse::success([], 'File operation cancelled');
+        } catch (\Exception $e) {
+            return $this->handleWingsError($e, 'cancel file operation');
+        }
+    }
+
+    /**
+     * @param array<int, mixed> $raw
+     *
+     * @return list<array{id: int, user: array{uuid: string, username: string, avatar: mixed}|null, size: int, is_snapshot: bool, created: string}>
+     */
+    public static function mapFileRevisions(array $raw, ?callable $userLookup = null): array
+    {
+        $lookup = $userLookup ?? static fn (string $uuid): ?array => \App\Chat\User::getUserByUuid($uuid) ?: null;
+        $users = [];
+        $out = [];
+        foreach ($raw as $rev) {
+            if (!is_array($rev)) {
+                continue;
+            }
+            $userPayload = null;
+            $userId = $rev['user'] ?? null;
+            if (is_string($userId) && $userId !== '') {
+                if (!array_key_exists($userId, $users)) {
+                    $found = $lookup($userId);
+                    $users[$userId] = is_array($found) ? [
+                        'uuid' => $userId,
+                        'username' => (string) ($found['username'] ?? ''),
+                        'avatar' => $found['avatar'] ?? null,
+                    ] : null;
+                }
+                $userPayload = $users[$userId];
+            }
+            $created = $rev['created'] ?? $rev['created_at'] ?? '';
+            $out[] = [
+                'id' => (int) ($rev['id'] ?? 0),
+                'user' => $userPayload,
+                'size' => (int) ($rev['size'] ?? 0),
+                'is_snapshot' => (bool) ($rev['is_snapshot'] ?? false),
+                'created' => is_scalar($created) ? (string) $created : '',
+            ];
+        }
+        usort($out, static fn (array $a, array $b): int => $b['id'] <=> $a['id']);
+
+        return $out;
+    }
+
+    public static function isUuidString(string $value): bool
+    {
+        return preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $value) === 1;
+    }
+
+    /**
+     * Subuser permission check plus the user's ignored_files patterns for the paths
+     * in the request.
+     */
+    protected function checkPermission(Request $request, array $server, string $permission): ?Response
+    {
+        return $this->checkSubuserPermission($request, $server, $permission)
+            ?? $this->guardIgnoredFiles($request, $server, $permission);
+    }
+
+    /**
+     * @param array<string, mixed> $node
+     */
+    private function guardTrashEntryRequest(array $node, string $entryId): ?Response
+    {
+        if (!$this->isFileTrashEnabled()) {
+            return ApiResponse::error('File trash is disabled on this panel', 'TRASH_DISABLED', 403);
+        }
+
+        $caps = DaemonCapabilities::fromNode($node);
+        if (!$caps->supports(DaemonCapabilities::FEATURE_TRASH) || !$caps->isWingsRs()) {
+            return DaemonCapabilities::unsupportedResponse($node, DaemonCapabilities::FEATURE_TRASH);
+        }
+
+        if (!self::isUuidString($entryId)) {
+            return ApiResponse::error('Invalid trash entry id', 'INVALID_ENTRY', 400);
+        }
+
+        return null;
+    }
+
+    private function validRevisionFile(mixed $file): ?string
+    {
+        if (!is_string($file)) {
+            return null;
+        }
+        $file = trim($file);
+        if ($file === '' || strlen($file) > 4096 || str_contains($file, "\0")) {
+            return null;
+        }
+        foreach (explode('/', str_replace('\\', '/', $file)) as $segment) {
+            if ($segment === '..') {
+                return null;
+            }
+        }
+
+        return '/' . ltrim($file, '/');
+    }
+
+    /**
+     * @param array<string, mixed> $node
+     */
+    private function readRevisionContent(array $node, string $serverUuid, int $id, string $file): string | Response
+    {
+        $response = $this->createWingsConnection($node)->getServer()->getFileRevisionContents($serverUuid, $id, $file);
+        if (!$response->isSuccessful()) {
+            $status = $response->getStatusCode();
+
+            return ApiResponse::error('Revision not found', 'REVISION_NOT_FOUND', $status >= 400 && $status < 600 ? $status : 404);
+        }
+
+        return $response->getRawBody();
     }
 
     /**
@@ -2901,18 +3464,25 @@ class ServerFilesController
     /**
      * Helper method to handle Wings API errors.
      */
-    private function handleWingsError(\Exception $e, string $operation): Response
+    private function handleWingsError(\Throwable $e, string $operation): Response
     {
         $error = $e->getMessage();
-        $statusCode = $e->getCode() ?: 500;
+        $statusCode = is_int($e->getCode()) && $e->getCode() >= 400 && $e->getCode() < 600
+            ? $e->getCode()
+            : 500;
 
-        // Surface a clear, user-friendly message when Wings cannot be reached.
-        if ($e instanceof \App\Services\Wings\Exceptions\WingsConnectionException) {
-            $message = 'Wings Connection Unavailable. Please contact the support team. Technical details: ' . $error;
-
+        // Offline / unreachable node - stable code, no raw stack or curl dump for the client.
+        if (
+            $e instanceof \App\Services\Wings\Exceptions\WingsConnectionException
+            || $this->isWingsConnectionUnavailableError($error)
+        ) {
             App::getInstance(true)->getLogger()->error("Wings connection unavailable during {$operation}: {$error}");
 
-            return ApiResponse::error($message, 'WINGS_CONNECTION_UNAVAILABLE', 503);
+            return ApiResponse::error(
+                'Could not reach the node. It may be offline or Wings may be down.',
+                'WINGS_CONNECTION_UNAVAILABLE',
+                503
+            );
         }
 
         // Map Wings error codes to user-friendly messages
@@ -2931,7 +3501,7 @@ class ServerFilesController
 
         App::getInstance(true)->getLogger()->error("Failed to {$operation}: {$error}");
 
-        return ApiResponse::error($message, strtoupper($operation) . '_FAILED', $statusCode);
+        return ApiResponse::error($message, strtoupper(str_replace(' ', '_', $operation)) . '_FAILED', $statusCode);
     }
 
     /**
@@ -2942,10 +3512,20 @@ class ServerFilesController
         $needle = strtolower($error);
 
         return str_contains($needle, 'connection failed')
-            || str_contains($needle, 'could not connect to server')
+            || str_contains($needle, 'could not connect')
+            || str_contains($needle, 'failed to connect')
+            || str_contains($needle, 'connection refused')
+            || str_contains($needle, 'network is unreachable')
+            || str_contains($needle, 'name or service not known')
+            || str_contains($needle, 'nodename nor servname')
             || str_contains($needle, 'curl error 7')
+            || str_contains($needle, 'curl error 28')
+            || str_contains($needle, 'curl error 35')
             || str_contains($needle, 'timed out')
-            || str_contains($needle, 'curl error 28');
+            || str_contains($needle, 'timeout')
+            || str_contains($needle, 'all retry attempts failed')
+            || str_contains($needle, 'wings connection unavailable')
+            || str_contains($needle, 'failed to reach the node');
     }
 
     /**
@@ -2964,11 +3544,45 @@ class ServerFilesController
     }
 
     /**
-     * Helper method to get path from query parameters.
+     * Whether trash entries (all of them, or the given ids) include one the user may not see.
+     *
+     * @param array<mixed>|null $ids
      */
+    private function trashHasHiddenEntries(Request $request, array $server, Wings $wings, ?array $ids): bool
+    {
+        if ($this->userIgnoredFiles($request, $server)->isEmpty()) {
+            return false;
+        }
+        $limits = $this->getTrashLimits();
+        $response = $wings->getServer()->listTrash($server['uuid'], (int) $limits['max_size_bytes'], (int) $limits['retention_days']);
+        if (!$response->isSuccessful()) {
+            return true;
+        }
+        $data = $response->getData();
+        $entries = is_array($data) && isset($data['entries']) && is_array($data['entries']) ? $data['entries'] : [];
+        $visible = [];
+        foreach ($this->filterIgnoredEntries($request, $server, '/', $entries) as $entry) {
+            if (is_array($entry) && isset($entry['id'])) {
+                $visible[(string) $entry['id']] = true;
+            }
+        }
+        if ($ids === null) {
+            return count($visible) !== count($entries);
+        }
+        foreach ($ids as $id) {
+            if (!is_scalar($id) || !isset($visible[(string) $id])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private function getPathFromQuery(string $default = '/'): string
     {
-        return $_GET['path'] ?? $default;
+        $path = $_GET['path'] ?? null;
+
+        return is_string($path) && $path !== '' ? $path : $default;
     }
 
     /**
@@ -2989,6 +3603,12 @@ class ServerFilesController
         foreach ($requiredFields as $field) {
             if (!isset($data[$field])) {
                 throw new \Exception("Missing required field: {$field}", 400);
+            }
+
+            // List fields carry arrays; every other required field is a path/name string.
+            $expectsArray = in_array($field, ['files', 'ids', 'entries'], true);
+            if ($expectsArray ? !is_array($data[$field]) : !is_string($data[$field])) {
+                throw new \Exception("Invalid type for field: {$field}", 400);
             }
         }
 

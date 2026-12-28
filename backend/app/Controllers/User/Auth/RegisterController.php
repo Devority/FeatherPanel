@@ -33,8 +33,10 @@ use App\CloudFlare\CloudFlareRealIP;
 use App\Helpers\SessionCookieHelper;
 use App\Helpers\EmailDomainValidator;
 use App\Plugins\Events\Events\AuthEvent;
+use App\Services\Webhooks\WebhookPayloads;
 use App\Helpers\AbuseIPDBRegistrationGuard;
 use App\Helpers\UserDeviceRegistrationGuard;
+use App\Services\Webhooks\WebhookDispatcher;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -90,7 +92,7 @@ class RegisterController
         $data = json_decode($request->getContent(), true);
 
         if ($config->getSetting(ConfigInterface::TURNSTILE_ENABLED, 'false') == 'true') {
-            if (!isset($data['turnstile_token']) || trim($data['turnstile_token']) === '') {
+            if (!isset($data['turnstile_token']) || !is_scalar($data['turnstile_token']) || trim((string) $data['turnstile_token']) === '') {
                 return ApiResponse::error('Captcha token is required', 'CAPTCHA_TOKEN_REQUIRED');
             }
             if (!\App\Helpers\CaptchaHelper::validate($data['turnstile_token'], CloudFlareRealIP::getRealIP())) {
@@ -111,7 +113,7 @@ class RegisterController
         $requiredFields = ['username', 'email', 'password', 'first_name', 'last_name'];
         $missingFields = [];
         foreach ($requiredFields as $field) {
-            if (!isset($data[$field]) || trim($data[$field]) === '') {
+            if (!isset($data[$field]) || !is_scalar($data[$field]) || trim((string) $data[$field]) === '') {
                 $missingFields[] = $field;
             }
         }
@@ -269,13 +271,17 @@ class RegisterController
             );
         }
 
+        $policyError = \App\Services\Security\SecurityPolicy::validatePassword((string) $data['password']);
+        if ($policyError !== null) {
+            return ApiResponse::error($policyError, 'PASSWORD_POLICY_VIOLATION', 422);
+        }
         $tempPassword = $data['password'];
         $emailVerificationToken = $requiresEmailVerification ? bin2hex(random_bytes(32)) : null;
         // Create user
         $userInfo = [
             'username' => $data['username'],
             'email' => $data['email'],
-            'password' => password_hash($data['password'], PASSWORD_BCRYPT),
+            'password' => \App\Helpers\PasswordHasher::hash($data['password']),
             'first_name' => $data['first_name'],
             'last_name' => $data['last_name'],
             'uuid' => UUIDUtils::generateV4(),
@@ -306,7 +312,7 @@ class RegisterController
 
         if ($user == 1) {
             User::updateUser($userInfo['uuid'], [
-                'role_id' => 4,
+                'role_id' => \App\Helpers\RoleSafeguards::rootRoleId() ?? 4,
             ]);
         }
 
@@ -317,6 +323,11 @@ class RegisterController
         if (!$createdUser) {
             return ApiResponse::error('Failed to retrieve created user', 'USER_RETRIEVAL_FAILED', 500);
         }
+        WebhookDispatcher::dispatch('user.created', static fn (): array => [
+            'user' => WebhookPayloads::user($createdUser),
+            'source' => 'register',
+            'actor' => null,
+        ]);
 
         $wasAutoBanned = ($createdUser['banned'] ?? 'false') === 'true';
 
@@ -365,7 +376,7 @@ class RegisterController
             // Set session/cookie
             if (isset($createdUser['remember_token'])) {
                 $token = $createdUser['remember_token'];
-                SessionCookieHelper::set($token, time() + 60 * 60 * 24 * 30);
+                SessionCookieHelper::startSession($createdUser, $token, time() + 60 * 60 * 24 * 30);
                 User::updateUser($createdUser['uuid'], ['last_ip' => CloudFlareRealIP::getRealIP()]);
 
                 // Create login activity (user is automatically logged in)
@@ -417,7 +428,7 @@ class RegisterController
 
         // Return user info and preferences (same format as login)
         return ApiResponse::success([
-            'user' => $createdUser,
+            'user' => User::stripSensitiveFields($createdUser),
             'preferences' => $preferences,
             'requires_email_verification' => false,
         ], 'User registered successfully and logged in', 200);

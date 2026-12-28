@@ -19,12 +19,13 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { PageLoading } from '@/components/featherui/PageLoading';
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import axios from 'axios';
 import { toast } from 'sonner';
 import { AppWindow, Loader2 } from 'lucide-react';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { WebSpacePageHeader as PageHeader } from '@/components/webspace/WebSpacePageHeader';
 import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
@@ -371,12 +372,7 @@ export default function WebSpaceAppsPage() {
     };
 
     if (spaceLoading) {
-        return (
-            <div className='flex flex-col items-center justify-center py-24'>
-                <Loader2 className='text-primary h-12 w-12 animate-spin opacity-50' />
-                <p className='text-muted-foreground mt-4 font-medium'>{t('common.loading')}</p>
-            </div>
-        );
+        return <PageLoading />;
     }
 
     if (
@@ -835,6 +831,7 @@ export default function WebSpaceAppsPage() {
                                 <Label>{t('webSpaces.apps.gitToken')}</Label>
                                 <Input
                                     type='password'
+                                    data-fp-sensitive=''
                                     value={git.token}
                                     onChange={(e) => setGit({ ...git, token: e.target.value })}
                                 />

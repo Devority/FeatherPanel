@@ -21,9 +21,9 @@ use App\App;
 use App\Chat\Node;
 use App\Chat\Backup;
 use App\Chat\Server;
+use App\SubuserPermissions;
 use App\Chat\ServerActivity;
 use App\Services\Wings\Wings;
-use App\Helpers\ServerGateway;
 use App\Helpers\WingsUrlHelper;
 use App\Helpers\BackupIgnoreHelper;
 use App\Services\Backup\BackupFifoEviction;
@@ -88,7 +88,7 @@ class CreateBackupTool implements ToolInterface
         }
 
         // Verify user has access
-        if (!ServerGateway::canUserAccessServer($user['uuid'], $server['uuid'])) {
+        if (!ToolServerAccess::allowed($user, $server, SubuserPermissions::BACKUP_CREATE)) {
             return [
                 'success' => false,
                 'error' => 'Access denied to server',
@@ -106,7 +106,8 @@ class CreateBackupTool implements ToolInterface
             ];
         }
 
-        $currentBackups = count(Backup::getBackupsByServerId((int) $server['id']));
+        // The assistant creates host-storage backups only; BYO backups do not use this limit.
+        $currentBackups = \App\Services\Backup\BackupQuota::usedSlots((int) $server['id']);
         $backupLimit = (int) ($server['backup_limit'] ?? 0);
 
         if ($backupLimit === 0) {

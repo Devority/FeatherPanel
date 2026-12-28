@@ -62,7 +62,7 @@ class PluginCssController
 
             $pluginDir = __DIR__ . '/../../../storage/addons';
             if (is_dir($pluginDir)) {
-                $plugins = array_diff(scandir($pluginDir), ['.', '..']);
+                $plugins = \App\Plugins\PluginFrontendScanner::listPluginIdentifiers();
                 foreach ($plugins as $plugin) {
                     $cssPath = $pluginDir . "/$plugin/Frontend/index.css";
                     if (file_exists($cssPath)) {
@@ -72,13 +72,13 @@ class PluginCssController
                 }
             }
 
-            $cssContent .= "\n/* ===== FeatherPanel: Start of Custom CSS ===== */\n";
+            $cssContent .= "\n/* FeatherPanel: Start of Custom CSS */\n";
             $cssContent .= "/* This section is reserved for user-defined or system-injected CSS. */\n";
             $cssContent .= App::getInstance(true)->getConfig()->getSetting(
                 ConfigInterface::CUSTOM_CSS,
                 "/* dummy css - does nothing */\n/* Feel free to override the 'custom_css' setting in your configuration. */"
             ) . "\n";
-            $cssContent .= "/* ===== FeatherPanel: End of Custom CSS ===== */\n";
+            $cssContent .= "/* FeatherPanel: End of Custom CSS */\n";
 
             $etag = '"' . hash('sha256', $cssContent) . '"';
             Cache::put($cacheKey, ['body' => $cssContent, 'etag' => $etag], 2);

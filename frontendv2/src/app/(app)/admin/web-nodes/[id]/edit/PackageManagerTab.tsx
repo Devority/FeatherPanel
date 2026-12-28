@@ -27,7 +27,7 @@ import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
-import { Box, Download, Loader2, RefreshCw, Terminal, Trash2 } from 'lucide-react';
+import { Box, Download, ExternalLink, Loader2, RefreshCw, Terminal, Trash2 } from 'lucide-react';
 import {
     SystemPackageTerminalPanel,
     type SystemPackageTerminalPanelRef,
@@ -48,6 +48,8 @@ interface HostPackage {
     install_blocked?: boolean;
     blocked_by?: string | null;
     blocked_by_name?: string | null;
+    description?: string | null;
+    docs_url?: string | null;
 }
 
 interface PackagesPayload {
@@ -177,7 +179,7 @@ export function PackageManagerTab({ nodeId }: PackageManagerTabProps) {
                 )}
 
                 {activeProxyName && (
-                    <p className='text-muted-foreground mb-4 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-xs'>
+                    <p className='text-muted-foreground fp-surface-inset mb-4 rounded-lg border px-3 py-2 text-xs'>
                         {t('admin.webNodes.packages.active_reverse_proxy', { name: activeProxyName })}
                     </p>
                 )}
@@ -186,7 +188,7 @@ export function PackageManagerTab({ nodeId }: PackageManagerTabProps) {
                     {packages.map((pkg) => (
                         <div
                             key={pkg.id}
-                            className='border-border/50 flex flex-col gap-3 rounded-xl border p-4 sm:flex-row sm:items-center sm:justify-between'
+                            className='border-border/50 flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between'
                         >
                             <div className='min-w-0 space-y-1'>
                                 <div className='flex flex-wrap items-center gap-2'>
@@ -197,7 +199,7 @@ export function PackageManagerTab({ nodeId }: PackageManagerTabProps) {
                                     <Badge
                                         className={
                                             pkg.installed
-                                                ? 'bg-emerald-500/15 text-emerald-600'
+                                                ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                                                 : 'bg-muted text-muted-foreground'
                                         }
                                     >
@@ -206,6 +208,23 @@ export function PackageManagerTab({ nodeId }: PackageManagerTabProps) {
                                             : t('admin.webNodes.packages.not_installed')}
                                     </Badge>
                                 </div>
+                                {pkg.description && <p className='text-muted-foreground text-xs'>{pkg.description}</p>}
+                                {pkg.docs_url && (
+                                    <a
+                                        className='text-primary inline-flex items-center gap-1 text-xs hover:underline'
+                                        href={pkg.docs_url}
+                                        target='_blank'
+                                        rel='noreferrer'
+                                    >
+                                        <ExternalLink className='h-3 w-3' />
+                                        {t('admin.webNodes.packages.docs')}
+                                    </a>
+                                )}
+                                {pkg.id === 'mailcow' && pkg.installed && (
+                                    <p className='text-muted-foreground rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-xs'>
+                                        {t('admin.webNodes.packages.mailcow_next_step')}
+                                    </p>
+                                )}
                                 {pkg.binary_path && (
                                     <p className='text-muted-foreground font-mono text-xs break-all'>
                                         {pkg.binary_path}

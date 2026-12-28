@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import { APP_MONO_FONT_STACK } from '@/lib/mono-font';
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
@@ -24,10 +26,11 @@ import { getApiErrorMessage } from '@/lib/api-errors';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { PageCard } from '@/components/featherui/PageCard';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
+import { StatusBadge } from '@/components/servers/StatusBadge';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetFooter } from '@/components/ui/sheet';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
@@ -35,26 +38,15 @@ import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { Editor } from '@monaco-editor/react';
 import { useTheme } from '@/contexts/ThemeContext';
-import {
-    Globe,
-    Plus,
-    Search,
-    Pencil,
-    Trash2,
-    Download,
-    Upload,
-    Check,
-    X,
-    FileCode,
-    ExternalLink,
-    MoreHorizontal,
-} from 'lucide-react';
+import { Globe, Plus, Pencil, Trash2, Download, Upload, FileCode, ExternalLink, MoreHorizontal } from 'lucide-react';
 import {
     DropdownMenu,
     DropdownMenuContent,
     DropdownMenuItem,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { useDiscardConfirm } from '@/hooks/useUnsavedChangesGuard';
+import { formatApiDate } from '@/lib/dateUtils';
 
 interface TranslationFile {
     code: string;
@@ -70,6 +62,7 @@ export default function TranslationsPage() {
     const { t } = useTranslation();
     const { theme } = useTheme();
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [translationFiles, setTranslationFiles] = useState<TranslationFile[]>([]);
     const [searchQuery, setSearchQuery] = useState('');
     const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
@@ -78,7 +71,11 @@ export default function TranslationsPage() {
     const [createOpen, setCreateOpen] = useState(false);
     const [selectedLang, setSelectedLang] = useState<string | null>(null);
     const [editingContent, setEditingContent] = useState('');
-    const [, setOriginalContent] = useState('');
+    const [originalContent, setOriginalContent] = useState('');
+    const guardEditClose = useDiscardConfirm(
+        editOpen && editingContent !== originalContent,
+        t('common.unsavedChanges.leaveConfirm'),
+    );
 
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [isImporting, setIsImporting] = useState(false);
@@ -103,6 +100,7 @@ export default function TranslationsPage() {
         const fetchFiles = async () => {
             setLoading(true);
             try {
+                setLoadError(null);
                 const { data } = await axios.get('/api/admin/translations');
                 let files = data.data || [];
 
@@ -117,7 +115,7 @@ export default function TranslationsPage() {
                 setTranslationFiles(files);
             } catch (error) {
                 console.error('Error fetching translation files:', error);
-                toast.error(getApiErrorMessage(error, t, 'admin.translations.messages.fetch_failed'));
+                setLoadError(getApiErrorMessage(error, t, 'admin.translations.messages.fetch_failed'));
             } finally {
                 setLoading(false);
             }
@@ -325,19 +323,21 @@ export default function TranslationsPage() {
                             {t('admin.translations.create')}
                         </Button>
                         <DropdownMenu>
-                            <DropdownMenuTrigger className='focus-visible:ring-ring text-foreground relative inline-flex h-11 items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-white/5 px-6 text-sm font-bold whitespace-nowrap backdrop-blur-sm transition-all hover:bg-white/10 focus-visible:ring-1 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50'>
+                            <DropdownMenuTrigger className='focus-visible:ring-ring text-foreground hover:bg-foreground/[0.05] fp-control inline-flex h-9 items-center justify-center rounded-md border border-[var(--fp-surface-border)] px-3.5 text-sm font-medium whitespace-nowrap transition-colors focus-visible:ring-1 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50'>
                                 <MoreHorizontal className='mr-2 h-4 w-4' />
-                                Actions
+                                {t('common.actions')}
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align='end' className='w-64'>
                                 <DropdownMenuItem onClick={() => fileInputRef.current?.click()} disabled={isUploading}>
                                     <Upload className='mr-2 h-4 w-4' />
-                                    {isUploading ? 'Uploading...' : t('admin.translations.upload')}
+                                    {isUploading
+                                        ? t('ui.admin.translations.uploading')
+                                        : t('admin.translations.upload')}
                                 </DropdownMenuItem>
                                 {!hasEnglishTranslations && (
                                     <DropdownMenuItem onClick={handleImportDefault} disabled={isImporting}>
                                         <Upload className='mr-2 h-4 w-4' />
-                                        {isImporting ? 'Importing...' : t('admin.translations.import_default')}
+                                        {isImporting ? t('common.importing') : t('admin.translations.import_default')}
                                     </DropdownMenuItem>
                                 )}
                                 <DropdownMenuItem
@@ -354,7 +354,7 @@ export default function TranslationsPage() {
                                 </DropdownMenuItem>
                                 <DropdownMenuItem onClick={() => router.push('/admin/feathercloud/translations')}>
                                     <Globe className='mr-2 h-4 w-4' />
-                                    Mythic Translate install
+                                    {t('ui.admin.translations.mythicTranslateInstall')}
                                 </DropdownMenuItem>
                             </DropdownMenuContent>
                         </DropdownMenu>
@@ -364,57 +364,43 @@ export default function TranslationsPage() {
 
             <WidgetRenderer widgets={getWidgets('admin-translations', 'after-header')} />
 
-            <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                <div className='group relative w-full flex-1'>
-                    <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                    <Input
-                        placeholder={t('admin.translations.search_placeholder')}
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        className='h-11 w-full pl-10'
-                    />
-                </div>
-            </div>
+            <AdminListToolbar
+                searchPlaceholder={t('admin.translations.search_placeholder')}
+                searchValue={searchQuery}
+                onSearchChange={(value) => setSearchQuery(value)}
+            />
 
             {loading ? (
                 <TableSkeleton count={5} />
+            ) : loadError && translationFiles.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => setRefreshKey((k) => k + 1)} />
             ) : translationFiles.length === 0 ? (
                 <EmptyState
                     icon={Globe}
                     title={t('admin.translations.no_results')}
-                    description={t('admin.translations.search_placeholder')}
+                    description={t('admin.translations.no_results_desc')}
                     action={<Button onClick={() => setCreateOpen(true)}>{t('admin.translations.create')}</Button>}
                 />
             ) : (
-                <div className='grid grid-cols-1 gap-4'>
+                <ResourceTable>
                     {translationFiles.map((file) => (
                         <ResourceCard
                             key={file.code}
                             title={file.name}
                             subtitle={
                                 <div className='flex items-center gap-2 text-xs'>
-                                    <span
-                                        className={`rounded px-2 py-1 ${file.enabled ? 'border border-green-500/20 bg-green-500/10 text-green-600' : 'bg-muted text-muted-foreground'}`}
-                                    >
-                                        {file.enabled ? (
-                                            <>
-                                                <Check className='mr-1 inline h-3 w-3' />
-                                                Enabled
-                                            </>
-                                        ) : (
-                                            <>
-                                                <X className='mr-1 inline h-3 w-3' />
-                                                Disabled
-                                            </>
-                                        )}
-                                    </span>
+                                    <StatusBadge
+                                        status={file.enabled ? 'enabled' : 'disabled'}
+                                        label={file.enabled ? t('common.enabled') : t('common.disabled')}
+                                    />
                                 </div>
                             }
                             icon={Globe}
                             badges={[
                                 {
                                     label: file.code,
-                                    className: 'bg-blue-500/10 text-blue-600 border-blue-500/20 font-mono',
+                                    className:
+                                        'font-mono bg-sky-500/10 border-sky-500/25 text-sky-700 dark:text-sky-400',
                                 },
                                 {
                                     label: `${(file.size / 1024).toFixed(1)} KB`,
@@ -429,8 +415,9 @@ export default function TranslationsPage() {
                                     </div>
                                     {file.modified && (
                                         <div className='flex items-center gap-2'>
-                                            <span className='text-xs opacity-50'>
-                                                Modified: {new Date(file.modified).toLocaleString()}
+                                            <span className='text-muted-foreground text-xs'>
+                                                {t('ui.admin.translations.modified')}{' '}
+                                                {formatApiDate(file.modified, 'datetime')}
                                             </span>
                                         </div>
                                     )}
@@ -438,17 +425,28 @@ export default function TranslationsPage() {
                             }
                             actions={
                                 <div className='flex items-center gap-2'>
-                                    <Button size='sm' variant='ghost' onClick={() => loadTranslationContent(file.code)}>
+                                    <Button
+                                        size='sm'
+                                        variant='ghost'
+                                        aria-label={t('common.edit')}
+                                        onClick={() => loadTranslationContent(file.code)}
+                                    >
                                         <Pencil className='h-4 w-4' />
                                     </Button>
-                                    <Button size='sm' variant='ghost' onClick={() => handleDownload(file.code)}>
+                                    <Button
+                                        size='sm'
+                                        variant='ghost'
+                                        aria-label={t('common.download')}
+                                        onClick={() => handleDownload(file.code)}
+                                    >
                                         <Download className='h-4 w-4' />
                                     </Button>
                                     {file.code !== 'en' && (
                                         <Button
                                             size='sm'
                                             variant='ghost'
-                                            className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                            className='hover:text-destructive hover:bg-destructive/10'
+                                            aria-label={t('common.delete')}
                                             onClick={() => handleDelete(file.code)}
                                         >
                                             <Trash2 className='h-4 w-4' />
@@ -458,23 +456,23 @@ export default function TranslationsPage() {
                             }
                         />
                     ))}
-                </div>
+                </ResourceTable>
             )}
 
-            <div className='grid grid-cols-1 gap-6 pt-6 md:grid-cols-2'>
-                <PageCard title={t('admin.translations.help.what_is.title')} icon={Globe}>
+            <TipGrid>
+                <TipCard title={t('admin.translations.help.what_is.title')} icon={Globe}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.translations.help.what_is.description')}
                     </p>
-                </PageCard>
-                <PageCard title={t('admin.translations.help.fallback.title')} icon={Globe}>
+                </TipCard>
+                <TipCard title={t('admin.translations.help.fallback.title')} icon={Globe}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.translations.help.fallback.description')}
                     </p>
-                </PageCard>
-            </div>
+                </TipCard>
+            </TipGrid>
 
-            <Sheet open={editOpen} onOpenChange={setEditOpen} className='max-w-6xl'>
+            <Sheet open={editOpen} onOpenChange={guardEditClose(setEditOpen)} className='max-w-6xl'>
                 <div className='space-y-6'>
                     <SheetHeader>
                         <SheetTitle>{t('admin.translations.form.edit_title')}</SheetTitle>

@@ -34,11 +34,14 @@ use App\Chat\Database;
 use App\Chat\VmInstance;
 use App\Chat\VmTemplate;
 use App\Chat\VmInstanceIp;
+use App\Mail\VmLifecycleMail;
 use App\Chat\VmInstanceBackup;
 use App\Config\ConfigInterface;
 use App\Chat\VmInstanceActivity;
 use App\Services\Proxmox\Proxmox;
+use App\Services\Webhooks\WebhookPayloads;
 use App\Services\Backup\BackupFifoEviction;
+use App\Services\Webhooks\WebhookDispatcher;
 
 final class VmInstanceUtil
 {
@@ -52,6 +55,18 @@ final class VmInstanceUtil
      *
      * Magic. Do not touch.
      */
+    /**
+     * Keys stored in `additional_params` for FeatherPanel only (VNC relay, etc.).
+     * Never forwarded as Proxmox API query parameters.
+     *
+     * @var list<string>
+     */
+    public const PANEL_ONLY_ADDITIONAL_PARAM_KEYS = [
+        'vnc_upstream_host',
+        'vnc_upstream_port',
+        'vnc_upstream_scheme',
+    ];
+
     public static function buildProxmoxClientForNode(array $vmNode): Proxmox
     {
         $tlsNoVerify = ($vmNode['tls_no_verify'] ?? 'false') === 'true';
@@ -77,7 +92,11 @@ final class VmInstanceUtil
             $decoded = json_decode($vmNode['additional_params'], true);
             if (is_array($decoded)) {
                 foreach ($decoded as $key => $value) {
-                    if (is_string($key) && (is_string($value) || is_numeric($value))) {
+                    if (
+                        is_string($key)
+                        && (is_string($value) || is_numeric($value))
+                        && !in_array($key, self::PANEL_ONLY_ADDITIONAL_PARAM_KEYS, true)
+                    ) {
                         $extraParams[$key] = $value;
                     }
                 }
@@ -155,6 +174,93 @@ final class VmInstanceUtil
     }
 
     /**
+     * Read the bridge name out of a Proxmox netN config value
+     * (e.g. "virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr18,firewall=1" or "name=eth0,bridge=vmbr18,ip=...").
+     */
+    public static function extractBridgeFromNetConfig(mixed $netValue): ?string
+    {
+        if (!is_string($netValue)) {
+            return null;
+        }
+        if (preg_match('/(?:^|,)bridge=([^,\s]+)/', $netValue, $m) !== 1) {
+            return null;
+        }
+
+        return $m[1];
+    }
+
+    /**
+     * Collect the bridge of every netN interface in a Proxmox VM config.
+     *
+     * @param array<string, mixed> $config
+     *
+     * @return array<string, string> network key (net0, net1, ...) => bridge
+     */
+    public static function collectBridgesFromConfig(array $config): array
+    {
+        $bridges = [];
+        foreach ($config as $key => $value) {
+            if (preg_match('/^net\d+$/', (string) $key) !== 1) {
+                continue;
+            }
+            $bridge = self::extractBridgeFromNetConfig($value);
+            if ($bridge !== null) {
+                $bridges[$key] = $bridge;
+            }
+        }
+
+        return $bridges;
+    }
+
+    /**
+     * Fill the bridge of every network assignment from the bridges the VM really used
+     * (network key => bridge). A known bridge wins over a stored one, because the stored
+     * value is empty for older instances. Assignments without a known bridge are left unchanged.
+     *
+     * @param array<int, array<string, mixed>> $assignments
+     * @param array<string, string> $knownBridges
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public static function applyKnownBridges(array $assignments, array $knownBridges): array
+    {
+        foreach (array_values($assignments) as $index => $assignment) {
+            $key = isset($assignment['network_key']) && is_string($assignment['network_key']) && $assignment['network_key'] !== ''
+                ? $assignment['network_key']
+                : ('net' . $index);
+            if (isset($knownBridges[$key]) && $knownBridges[$key] !== '') {
+                $assignments[$index]['bridge'] = $knownBridges[$key];
+            }
+        }
+
+        return $assignments;
+    }
+
+    /**
+     * Give every assignment without a bridge the bridge of the same interface in the VM's current config,
+     * and vmbr0 when that has none either, so applying and storing the network use the same value.
+     *
+     * @param array<int, array<string, mixed>> $assignments
+     * @param array<string, mixed> $currentConfig
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public static function fillMissingBridges(array $assignments, array $currentConfig): array
+    {
+        foreach (array_values($assignments) as $index => $assignment) {
+            if (isset($assignment['bridge']) && is_string($assignment['bridge']) && trim($assignment['bridge']) !== '') {
+                continue;
+            }
+            $key = isset($assignment['network_key']) && is_string($assignment['network_key']) && $assignment['network_key'] !== ''
+                ? $assignment['network_key']
+                : ('net' . $index);
+            $assignments[$index]['bridge'] = self::extractBridgeFromNetConfig($currentConfig[$key] ?? null) ?? 'vmbr0';
+        }
+
+        return $assignments;
+    }
+
+    /**
      * @param array<int, array<string, mixed>> $assignments
      * @param array<string, mixed> $currentConfig
      *
@@ -210,10 +316,12 @@ final class VmInstanceUtil
                 $desiredNetKeys[] = $networkKey;
                 $desiredIpconfigKeys[] = 'ipconfig' . $networkIndex;
 
-                $bridge = $assignment['bridge'] !== '' ? $assignment['bridge'] : 'vmbr0';
                 $existingNet = isset($currentConfig[$networkKey]) && is_string($currentConfig[$networkKey])
                     ? (string) $currentConfig[$networkKey]
                     : '';
+                $bridge = $assignment['bridge'] !== ''
+                    ? $assignment['bridge']
+                    : (self::extractBridgeFromNetConfig($existingNet) ?? 'vmbr0');
                 if ($existingNet !== '') {
                     if (preg_match('/(^|,)bridge=[^,]*/', $existingNet) === 1) {
                         $existingNet = preg_replace('/(^|,)bridge=[^,]*/', '$1bridge=' . $bridge, $existingNet) ?? $existingNet;
@@ -252,7 +360,9 @@ final class VmInstanceUtil
                 $networkKey = $assignment['network_key'];
                 $desiredNetKeys[] = $networkKey;
 
-                $bridge = $assignment['bridge'] !== '' ? $assignment['bridge'] : 'vmbr0';
+                $bridge = $assignment['bridge'] !== ''
+                    ? $assignment['bridge']
+                    : (self::extractBridgeFromNetConfig($currentConfig[$networkKey] ?? null) ?? 'vmbr0');
                 $interfaceName = $assignment['interface_name'] !== '' ? $assignment['interface_name'] : ('eth' . $index);
                 $net = 'name=' . $interfaceName . ',bridge=' . $bridge . ',ip=' . $assignment['ip'] . '/' . max(1, $assignment['cidr']);
                 if ($index === 0 && $assignment['gateway'] !== '') {
@@ -407,9 +517,15 @@ final class VmInstanceUtil
         $savedCores = (int) ($instance['cores'] ?? 1);
         $savedDiskGb = (int) ($instance['disk_gb'] ?? 0);
         $rootDiskKey = null;
+        $oldBridges = [];
+
+        $currentCfg = $client->getVmConfig($node, $oldVmid, $vmType);
+        if ($currentCfg['ok'] && is_array($currentCfg['config'])) {
+            // Remember which bridges the current VM uses so the reinstalled VM keeps them.
+            $oldBridges = self::collectBridgesFromConfig($currentCfg['config']);
+        }
 
         if ($savedMemory <= 0 || $savedCpus <= 0 || $savedCores <= 0 || $savedDiskGb <= 0) {
-            $currentCfg = $client->getVmConfig($node, $oldVmid, $vmType);
             if ($currentCfg['ok'] && is_array($currentCfg['config'])) {
                 $cfg = $currentCfg['config'];
                 if ($savedMemory <= 0 && isset($cfg['memory']) && is_numeric($cfg['memory'])) {
@@ -483,6 +599,16 @@ final class VmInstanceUtil
         $ipId = !empty($instance['vm_ip_id']) ? (int) $instance['vm_ip_id'] : null;
         $ip = $ipId ? VmIp::getById($ipId) : null;
 
+        // Bridges the instance really uses: the running VM first, then what the panel stored for the other interfaces.
+        $bridges = $oldBridges;
+        foreach (self::getInstanceNetworkAssignments($instance) as $assignmentIndex => $assignment) {
+            $assignmentKey = is_string($assignment['network_key'] ?? null) && $assignment['network_key'] !== '' ? $assignment['network_key'] : ('net' . $assignmentIndex);
+            $storedBridge = is_string($assignment['bridge'] ?? null) ? trim($assignment['bridge']) : '';
+            if ($storedBridge !== '' && !isset($bridges[$assignmentKey])) {
+                $bridges[$assignmentKey] = $storedBridge;
+            }
+        }
+
         $reinstallMeta = [
             'type' => 'reinstall',
             'old_vmid' => $oldVmid,
@@ -497,6 +623,8 @@ final class VmInstanceUtil
             'cores' => $savedCores,
             'disk_gb' => $savedDiskGb,
             'root_disk' => $rootDiskKey,
+            'bridge' => $bridges['net0'] ?? null,
+            'bridges' => $bridges,
             'vm_type' => $vmType,
             'hostname' => $instance['hostname'] ?? 'vm-' . $newVmid,
             'template_vmid' => $templateVmid,
@@ -548,6 +676,7 @@ final class VmInstanceUtil
         $instanceId = (int) ($reinstallMeta['instance_id'] ?? 0);
         $ciUser = $reinstallMeta['ci_user'] ?? null;
         $ciPassword = $reinstallMeta['ci_password'] ?? null;
+        $passwordApplied = false;
         $memory = (int) ($reinstallMeta['memory'] ?? 512);
         $cpus = (int) ($reinstallMeta['cpus'] ?? 1);
         $cores = (int) ($reinstallMeta['cores'] ?? 1);
@@ -555,6 +684,22 @@ final class VmInstanceUtil
         $rootDisk = is_string($reinstallMeta['root_disk'] ?? null) ? (string) $reinstallMeta['root_disk'] : null;
         $instance = VmInstance::getById($instanceId);
         $networkAssignments = $instance ? self::getInstanceNetworkAssignments($instance) : [];
+        $knownBridges = [];
+        if (isset($reinstallMeta['bridges']) && is_array($reinstallMeta['bridges'])) {
+            foreach ($reinstallMeta['bridges'] as $bridgeKey => $bridgeName) {
+                if (is_string($bridgeKey) && is_string($bridgeName) && $bridgeName !== '') {
+                    $knownBridges[$bridgeKey] = $bridgeName;
+                }
+            }
+        }
+        if ($knownBridges === [] && $oldVmid > 0) {
+            // Task created before bridges were recorded: the old VM still exists until the end of this method.
+            $oldCfg = $client->getVmConfig($node, $oldVmid, $vmType);
+            if ($oldCfg['ok'] && is_array($oldCfg['config'] ?? null)) {
+                $knownBridges = self::collectBridgesFromConfig((array) $oldCfg['config']);
+            }
+        }
+        $networkAssignments = self::applyKnownBridges($networkAssignments, $knownBridges);
         $primaryAssignment = $networkAssignments[0] ?? null;
         $ipAddress = is_array($primaryAssignment) && is_string($primaryAssignment['ip'] ?? null)
             ? $primaryAssignment['ip']
@@ -563,6 +708,7 @@ final class VmInstanceUtil
         if ($vmType === 'lxc') {
             $getConfig = $client->getVmConfig($node, $newVmid, 'lxc');
             $currentConfig = $getConfig['ok'] && is_array($getConfig['config'] ?? null) ? (array) $getConfig['config'] : [];
+            $networkAssignments = self::fillMissingBridges($networkAssignments, $currentConfig);
             $networkConfig = self::buildNetworkConfig('lxc', $networkAssignments, $currentConfig);
             $descParts = ['FeatherPanel Managed VM (Reinstalled)'];
             if (!empty($ipAddress)) {
@@ -620,6 +766,7 @@ final class VmInstanceUtil
             $bootOrder = 'order=' . $bootDiskKey;
             $curCfg = $client->getVmConfig($node, $newVmid, 'qemu');
             $currentConfig = $curCfg['ok'] && is_array($curCfg['config'] ?? null) ? (array) $curCfg['config'] : [];
+            $networkAssignments = self::fillMissingBridges($networkAssignments, $currentConfig);
             $networkConfig = self::buildNetworkConfig('qemu', $networkAssignments, $currentConfig);
             $descParts = ['FeatherPanel Managed VM (Reinstalled)'];
             if (!empty($ipAddress)) {
@@ -632,17 +779,26 @@ final class VmInstanceUtil
                 $descParts[] = 'User: ' . $pending['user_uuid'];
             }
             $descParts[] = 'Reinstalled: ' . date('Y-m-d H:i:s');
-            $client->setVmConfig($node, $newVmid, 'qemu', [
+            if (!is_string($ciPassword) || $ciPassword === '') {
+                $ciPassword = bin2hex(random_bytes(6));
+            }
+            $configResult = $client->setVmConfig($node, $newVmid, 'qemu', [
                 'nameserver' => '1.1.1.1 8.8.8.8',
                 'boot' => $bootOrder,
                 'memory' => $memory,
                 'sockets' => $cpus > 0 ? $cpus : 1,
                 'cores' => $cores > 0 ? $cores : 1,
                 'ciuser' => $ciUser ?? 'debian',
-                'cipassword' => $ciPassword ?? bin2hex(random_bytes(6)),
+                'cipassword' => $ciPassword,
                 'tags' => 'FeatherPanel-Managed',
                 'description' => implode(' | ', $descParts),
             ] + $networkConfig['config'], $networkConfig['deleteKeys']);
+            $passwordApplied = !empty($configResult['ok']);
+            if (!$passwordApplied) {
+                App::getInstance(true)->getLogger()->warning(
+                    'Reinstall: failed to apply QEMU password: ' . (string) ($configResult['error'] ?? 'unknown')
+                );
+            }
             if ($diskGb > 0) {
                 $cfgAfter = $client->getVmConfig($node, $newVmid, 'qemu');
                 $templateDiskGb = 0;
@@ -717,6 +873,14 @@ final class VmInstanceUtil
                     'id' => $instanceId,
                 ]);
                 $instance = VmInstance::getById($instanceId);
+                $bridgesToStore = [];
+                foreach ($networkAssignments as $assignmentIndex => $assignment) {
+                    $assignmentKey = isset($assignment['network_key']) && is_string($assignment['network_key']) ? $assignment['network_key'] : ('net' . $assignmentIndex);
+                    if (isset($assignment['bridge']) && is_string($assignment['bridge']) && $assignment['bridge'] !== '') {
+                        $bridgesToStore[$assignmentKey] = $assignment['bridge'];
+                    }
+                }
+                VmInstanceIp::updateBridges($instanceId, $bridgesToStore, $pdo);
             } catch (\Throwable $e) {
                 App::getInstance(true)->getLogger()->error(
                     'Failed to update VM instance DB after reinstall: ' . $e->getMessage()
@@ -725,6 +889,13 @@ final class VmInstanceUtil
         }
 
         VmTask::update($reinstallId, ['status' => 'completed']);
+
+        if (is_array($instance) && $instance !== []) {
+            VmLifecycleMail::send('vm_reinstall_completed', $instance, [
+                'vm_ip' => is_string($ipAddress) ? $ipAddress : (string) ($instance['ip_address'] ?? ''),
+                'vm_password' => $passwordApplied ? (string) $ciPassword : '',
+            ]);
+        }
 
         return ['instance' => $instance, 'new_vmid' => $newVmid];
     }
@@ -738,6 +909,19 @@ final class VmInstanceUtil
      * @param int $instanceIdForLabel Used for temp PVE user name (e.g. fp-console-{id}-xxx)
      *
      * @return array{ok: true, payload: array}|array{ok: false, error: string, code: string, http_status: int}
+     */
+    /**
+     * Builds the VNC console URL + auth payload for a VM instance.
+     *
+     * When the `vnc_proxy_via_panel` setting is enabled the payload carries a
+     * panel-relative `wss://{host}/vnc-proxy/{token}` URL whose single-use ticket
+     * is stored in `featherpanel_vnc_tickets`; otherwise the direct Proxmox
+     * `vncwebsocket` URL is returned.
+     *
+     * @param array<string, mixed> $instance VM instance row
+     * @param array<string, mixed> $vmNode VM node row
+     *
+     * @return array<string, mixed> response body for the API call
      */
     public static function createVncTicketPayload(array $instance, array $vmNode, int $instanceIdForLabel): array
     {
@@ -762,9 +946,13 @@ final class VmInstanceUtil
 
         $vnc = $client->createVncProxy($node, $vmid, $vmType);
         if (!$vnc['ok'] || $vnc['ticket'] === null || $vnc['port'] === null) {
+            App::getInstance(true)->getLogger()->error(
+                'VNC proxy failed for instance ' . $instanceIdForLabel . ': ' . ($vnc['error'] ?? 'unknown')
+            );
+
             return [
                 'ok' => false,
-                'error' => 'VNC proxy failed: ' . ($vnc['error'] ?? 'unknown'),
+                'error' => 'Failed to open VNC console. Ensure the VM is running and the node is reachable.',
                 'code' => 'VNC_PROXY_FAILED',
                 'http_status' => 503,
             ];
@@ -780,10 +968,35 @@ final class VmInstanceUtil
         if ($usePanelProxy) {
             $appUrl = rtrim($config->getSetting(ConfigInterface::APP_URL, ''), '/');
             if ($appUrl !== '') {
-                $panelScheme = str_starts_with($appUrl, 'https:') ? 'wss' : 'ws';
-                $panelHost = parse_url($appUrl, PHP_URL_HOST);
-                $panelPort = parse_url($appUrl, PHP_URL_PORT);
-                $wssUrl = $panelScheme . '://' . $panelHost . ($panelPort ? ':' . $panelPort : '') . '/vnc-proxy' . $wssPath . '?' . $wssQuery;
+                // Issue a short-lived, single-use console token. The async-runner
+                // /vnc-proxy/{token} endpoint looks it up, deletes it on first use
+                // and bridges the client websocket to Proxmox vncwebsocket.
+                $token = bin2hex(random_bytes(24));
+                try {
+                    $pdo = Database::getPdoConnection();
+                    $stmt = $pdo->prepare(
+                        'INSERT INTO featherpanel_vnc_tickets (token, vm_instance_id, user_uuid, pve_node, vm_type, vmid, port, vncticket, expires_at)
+                         VALUES (:token, :instance, :user_uuid, :pve_node, :vm_type, :vmid, :port, :vncticket, :expires)'
+                    );
+                    $stmt->execute([
+                        'token' => $token,
+                        'instance' => (int) ($instance['id'] ?? $instanceIdForLabel),
+                        'user_uuid' => $instance['user_uuid'] ?? null,
+                        'pve_node' => $node,
+                        'vm_type' => $vmType,
+                        'vmid' => $vmid,
+                        'port' => (int) $vnc['port'],
+                        'vncticket' => $vnc['ticket'],
+                        'expires' => time() + 300,
+                    ]);
+                    $panelScheme = str_starts_with($appUrl, 'https:') ? 'wss' : 'ws';
+                    $panelHost = parse_url($appUrl, PHP_URL_HOST);
+                    $panelPort = parse_url($appUrl, PHP_URL_PORT);
+                    $wssUrl = $panelScheme . '://' . $panelHost . ($panelPort ? ':' . $panelPort : '') . '/vnc-proxy/' . $token;
+                } catch (\Throwable $e) {
+                    App::getInstance(true)->getLogger()->error('VNC proxy ticket insert failed: ' . $e->getMessage());
+                    $usePanelProxy = false;
+                }
             } else {
                 $usePanelProxy = false;
             }
@@ -804,21 +1017,26 @@ final class VmInstanceUtil
             'wss_url' => $wssUrl,
         ];
 
-        $tempUser = self::FP_CONSOLE_USER_PREFIX . $instanceIdForLabel . '-' . bin2hex(random_bytes(4)) . '@pve';
-        $tempPass = bin2hex(random_bytes(16));
-        $expire = time() + 300;
-        $cr = $client->createUser($tempUser, $tempPass, $expire);
-        if ($cr['ok']) {
-            $aclPath = '/vms/' . $vmid;
-            $ar = $client->addAcl($aclPath, 'PVEVMUser', $tempUser);
-            if ($ar['ok']) {
-                $ticketResult = $client->getTicketWithPassword($tempUser, $tempPass);
-                if ($ticketResult['ok'] && $ticketResult['ticket'] !== null) {
-                    $scheme = ($vmNode['scheme'] ?? 'https') === 'https' ? 'https' : 'http';
-                    $pvePort = $portApi > 0 ? $portApi : 8006;
-                    $consoleType = $vmType === 'qemu' ? 'kvm' : 'lxc';
-                    $payload['pve_redirect_url'] = $scheme . '://' . $host . ':' . $pvePort . '/novnc/mgnovnc.html?novnc=1&token=' . rawurlencode($ticketResult['ticket'])
-                        . '&vmid=' . $vmid . '&node=' . rawurlencode($node) . '&console=' . $consoleType;
+        // Optional legacy path: open Proxmox noVNC in a new tab. Frontend prefers
+        // pve_redirect_url over wss_url, so leave this off when using panel proxy.
+        $usePveRedirect = $config->getSetting(ConfigInterface::VNC_USE_PVE_REDIRECT, 'false') === 'true';
+        if ($usePveRedirect) {
+            $tempUser = self::FP_CONSOLE_USER_PREFIX . $instanceIdForLabel . '-' . bin2hex(random_bytes(4)) . '@pve';
+            $tempPass = bin2hex(random_bytes(16));
+            $expire = time() + 300;
+            $cr = $client->createUser($tempUser, $tempPass, $expire);
+            if ($cr['ok']) {
+                $aclPath = '/vms/' . $vmid;
+                $ar = $client->addAcl($aclPath, 'PVEVMUser', $tempUser);
+                if ($ar['ok']) {
+                    $ticketResult = $client->getTicketWithPassword($tempUser, $tempPass);
+                    if ($ticketResult['ok'] && $ticketResult['ticket'] !== null) {
+                        $scheme = ($vmNode['scheme'] ?? 'https') === 'https' ? 'https' : 'http';
+                        $pvePort = $portApi > 0 ? $portApi : 8006;
+                        $consoleType = $vmType === 'qemu' ? 'kvm' : 'lxc';
+                        $payload['pve_redirect_url'] = $scheme . '://' . $host . ':' . $pvePort . '/novnc/mgnovnc.html?novnc=1&token=' . rawurlencode($ticketResult['ticket'])
+                            . '&vmid=' . $vmid . '&node=' . rawurlencode($node) . '&console=' . $consoleType;
+                    }
                 }
             }
         }
@@ -963,6 +1181,67 @@ final class VmInstanceUtil
     }
 
     /**
+     * Config key of the main disk: rootfs for LXC, the first of scsi0/virtio0/sata0/ide0 present for QEMU.
+     */
+    public static function primaryDiskKey(array $config, string $vmType): ?string
+    {
+        if ($vmType === 'lxc') {
+            return isset($config['rootfs']) ? 'rootfs' : null;
+        }
+        foreach (['scsi0', 'virtio0', 'sata0', 'ide0'] as $candidate) {
+            if (isset($config[$candidate]) && is_string($config[$candidate])) {
+                return $candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * New size in GB after a Proxmox resize request: "40G" sets it, "+5G" adds to $currentGb.
+     * M rounds up, T = 1024 GB, no unit means GB. Returns null for anything else.
+     */
+    public static function diskSizeGbAfterResize(string $size, int $currentGb): ?int
+    {
+        if (!preg_match('/^(\+)?(\d+)([GgMmTt])?$/', trim($size), $m)) {
+            return null;
+        }
+        $num = (int) $m[2];
+        $gb = match (strtolower($m[3] ?? 'g')) {
+            'm' => (int) ceil($num / 1024),
+            't' => $num * 1024,
+            default => $num,
+        };
+
+        return $m[1] === '+' ? $currentGb + $gb : $gb;
+    }
+
+    /**
+     * Size in GB from a Proxmox disk spec such as "local-lvm:vm-100-disk-0,size=40G" (M rounds up, T = 1024 GB).
+     */
+    public static function diskSizeGbFromSpec(string $spec): ?int
+    {
+        foreach (explode(',', $spec) as $part) {
+            $part = trim($part);
+            if (!str_starts_with($part, 'size=')) {
+                continue;
+            }
+            if (!preg_match('/^(\d+)([GgMmTt])?$/', substr($part, 5), $m)) {
+                return null;
+            }
+            $num = (int) $m[1];
+
+            return match (strtolower($m[2] ?? 'g')) {
+                'm' => (int) ceil($num / 1024),
+                't' => $num * 1024,
+                default => $num,
+            };
+        }
+
+        return null;
+    }
+
+    /**
      * QEMU cdrom slots that reference a real ISO/import image (not the cloud-init seed).
      *
      * @param array<string, mixed> $config Proxmox qemu config key => value
@@ -1065,6 +1344,13 @@ final class VmInstanceUtil
             if ($instance) {
                 self::deleteInstanceBackups($instance, null);
             }
+        }
+
+        if ($instance) {
+            VmLifecycleMail::send('vm_deleted', $instance, [
+                'user_uuid' => $instance['user_uuid'] ?? $task['user_uuid'] ?? '',
+                'vm_ip' => $instance['ip_address'] ?? '',
+            ]);
         }
 
         // 5. DB cleanup
@@ -1194,6 +1480,11 @@ final class VmInstanceUtil
             : null;
         $primaryVmIpId = (int) $primaryAssignment['vm_ip_id'];
 
+        $ciPassword = isset($meta['ci_password']) && is_string($meta['ci_password']) && $meta['ci_password'] !== ''
+            ? $meta['ci_password']
+            : bin2hex(random_bytes(6));
+        $passwordApplied = false;
+
         if ($vmType === 'qemu') {
             $requestedDiskGb = (int) ($meta['disk'] ?? 0);
             if ($requestedDiskGb > 0 && !$skipStart) { // If skipStart is false, it means we are doing it all at once
@@ -1201,7 +1492,7 @@ final class VmInstanceUtil
             }
 
             $networkConfig = self::buildNetworkConfig('qemu', $networkAssignments, []);
-            $client->setVmConfig($node, $vmid, 'qemu', [
+            $configResult = $client->setVmConfig($node, $vmid, 'qemu', [
                 'memory' => $memory,
                 'sockets' => $cpus,
                 'cores' => $cores,
@@ -1209,10 +1500,16 @@ final class VmInstanceUtil
                 'onboot' => $onBoot ? 1 : 0,
                 'boot' => 'order=scsi0',
                 'ciuser' => $meta['ci_user'] ?? 'debian',
-                'cipassword' => $meta['ci_password'] ?? bin2hex(random_bytes(6)),
+                'cipassword' => $ciPassword,
                 'tags' => 'FeatherPanel-Managed',
                 'description' => "FeatherPanel Managed VM | IP: {$primaryIpAddress} | Hostname: $hostname | User: {$task['user_uuid']} | Created: " . date('Y-m-d H:i:s'),
             ] + $networkConfig['config']);
+            $passwordApplied = !empty($configResult['ok']);
+            if (!$passwordApplied) {
+                App::getInstance(true)->getLogger()->warning(
+                    'VM create: failed to apply QEMU password: ' . (string) ($configResult['error'] ?? 'unknown')
+                );
+            }
         } else {
             $networkConfig = self::buildNetworkConfig('lxc', $networkAssignments, []);
             $client->setVmConfig($node, $vmid, 'lxc', [
@@ -1251,6 +1548,8 @@ final class VmInstanceUtil
             'cores' => $cores,
             'disk_gb' => (int) ($meta['disk'] ?? 10),
             'on_boot' => $onBoot ? 1 : 0,
+            'external_id' => isset($meta['external_id']) && is_string($meta['external_id']) ? $meta['external_id'] : null,
+            'is_system' => !empty($meta['is_system']),
         ];
         $brNorm = BackupFifoEviction::normalizeEntityOverride($meta['backup_retention_mode'] ?? null);
         if ($brNorm !== null) {
@@ -1278,6 +1577,17 @@ final class VmInstanceUtil
             'metadata' => ['hostname' => $hostname, 'vmid' => $vmid],
             'ip' => '127.0.0.1',
         ]);
+
+        if ($instance) {
+            WebhookDispatcher::dispatch('vds.created', static fn (): array => [
+                'vds' => WebhookPayloads::vds(VmInstance::getById((int) $instance['id']) ?? $instance),
+                'actor' => null,
+            ]);
+            VmLifecycleMail::send('vm_created', $instance, [
+                'vm_ip' => $primaryIpAddress,
+                'vm_password' => $passwordApplied ? $ciPassword : '',
+            ]);
+        }
     }
 
     private static function completeBackup(string $taskId, array $task, array $meta, Proxmox $client): void

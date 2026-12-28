@@ -58,14 +58,12 @@ export function NetworkTab({
 
     return (
         <form onSubmit={onSave} data-fp-save-shortcut>
-            <PageCard title={t('admin.vmInstances.edit_tabs.network') ?? 'Network'} icon={Wifi}>
+            <PageCard title={t('admin.vmInstances.edit_tabs.network')} icon={Wifi}>
                 <div className='space-y-4'>
                     <p className='text-muted-foreground text-sm'>
                         {isLxc
-                            ? (t('admin.vmInstances.network_multi_hint') ??
-                              'Add or remove IPs (Proxmox net0, net1, …). Select IP from pool for each interface.')
-                            : (t('admin.vmInstances.network_multi_qemu_hint') ??
-                              'Add or remove IPs for this VM. FeatherPanel will keep net0/net1 interfaces and matching cloud-init ipconfig0/ipconfig1 entries aligned.')}
+                            ? t('admin.vmInstances.network_multi_hint')
+                            : t('admin.vmInstances.network_multi_qemu_hint')}
                     </p>
                     {networks
                         .filter((n) => !removedNetKeys.has(n.key))
@@ -79,14 +77,14 @@ export function NetworkTab({
                             return (
                                 <div
                                     key={n.key}
-                                    className='border-border/50 bg-muted/20 flex flex-wrap items-center gap-2 rounded-xl border p-3'
+                                    className='fp-surface-inset flex flex-wrap items-center gap-2 rounded-lg border p-3'
                                 >
                                     <div className='w-20 shrink-0'>
                                         <span className='font-mono text-sm'>{n.key}</span>
-                                        <p className='text-muted-foreground mt-1 text-[10px]'>
+                                        <p className='text-muted-foreground mt-1 text-xs'>
                                             {n.key === 'net0'
-                                                ? (t('admin.vmInstances.primary_ip') ?? 'Primary')
-                                                : (t('admin.vmInstances.secondary_ip') ?? 'Secondary')}
+                                                ? t('admin.vmInstances.primary_ip')
+                                                : t('admin.vmInstances.secondary_ip')}
                                         </p>
                                     </div>
                                     <div className='flex min-w-[180px] flex-col gap-1'>
@@ -110,7 +108,7 @@ export function NetworkTab({
                                                 )
                                             }
                                             options={ipOptions}
-                                            placeholder='Select IP…'
+                                            placeholder={t('ui.admin.vmInstances.edit.networkTab.selectIP')}
                                             buttonClassName='h-10'
                                         />
                                     </div>
@@ -125,10 +123,11 @@ export function NetworkTab({
                                         buttonClassName='w-28 h-10'
                                     />
                                     <Button
+                                        aria-label={t('common.delete')}
                                         type='button'
                                         variant='ghost'
                                         size='icon'
-                                        className='h-10 w-10 shrink-0'
+                                        className='h-9 w-9 shrink-0'
                                         onClick={() => setRemovedNetKeys((prev) => new Set(prev).add(n.key))}
                                         disabled={
                                             n.key === 'net0' &&
@@ -141,7 +140,7 @@ export function NetworkTab({
                             );
                         })}
                     {newNetworkRow && (
-                        <div className='border-primary/30 bg-primary/5 flex flex-wrap items-center gap-2 rounded-xl border p-3'>
+                        <div className='border-primary/30 bg-primary/5 flex flex-wrap items-center gap-2 rounded-lg border p-3'>
                             <span className='w-12 shrink-0 font-mono text-sm'>{newNetworkRow.key}</span>
                             <div className='flex min-w-[180px] flex-col gap-1'>
                                 {newNetworkRow.vm_ip_id != null &&
@@ -161,7 +160,7 @@ export function NetworkTab({
                                         )
                                     }
                                     options={freeIps.map((ip) => ({ id: ip.id, name: ip.ip }))}
-                                    placeholder='Select IP…'
+                                    placeholder={t('ui.admin.vmInstances.edit.networkTab.selectIP')}
                                     buttonClassName='h-10'
                                 />
                             </div>
@@ -177,7 +176,7 @@ export function NetworkTab({
                                 type='button'
                                 variant='ghost'
                                 size='icon'
-                                className='h-10 w-10 shrink-0'
+                                className='h-9 w-9 shrink-0'
                                 onClick={() => setNewNetworkRow(null)}
                             >
                                 ×
@@ -198,7 +197,7 @@ export function NetworkTab({
                         }}
                     >
                         <Plus className='mr-2 h-4 w-4' />
-                        {t('admin.vmInstances.add_ip') ?? 'Add IP'}
+                        {t('admin.vmInstances.add_ip')}
                     </Button>
                 </div>
             </PageCard>

@@ -17,6 +17,7 @@ import { useMemo, useCallback } from 'react';
 import { usePathname } from 'next/navigation';
 import { useSession } from '@/contexts/SessionContext';
 import { useSettings } from '@/contexts/SettingsContext';
+import { usePterodactylImporterVisible, withoutPterodactylImporter } from '@/hooks/usePterodactylImporterVisibility';
 import { useTranslation } from '@/contexts/TranslationContext';
 import type { NavigationItem, PluginSidebarItem } from '@/types/navigation';
 import {
@@ -33,6 +34,30 @@ import { useWebSpacePermissions } from '@/hooks/useWebSpacePermissions';
 import { useDeveloperMode } from '@/hooks/useDeveloperMode';
 import { applySidebarCustomization, parseSidebarNavigationConfig, type SidebarScope } from '@/lib/sidebarCustomization';
 import { WebSpaceSubuserPermissions } from '@/lib/webspace-permissions';
+import { collapseNavigationHubs } from '@/lib/navigationHubs';
+
+/**
+ * Keep items the user may open. Children are checked too (they carry their own permission),
+ * and a parent whose children were all filtered out is dropped instead of rendering an empty
+ * submenu.
+ */
+export function filterNavigationByPermission(
+    items: NavigationItem[],
+    allowed: (permission: string) => boolean,
+): NavigationItem[] {
+    const out: NavigationItem[] = [];
+    for (const item of items) {
+        if (item.permission && !allowed(item.permission)) continue;
+        if (item.children?.length) {
+            const children = filterNavigationByPermission(item.children, allowed);
+            if (children.length === 0) continue;
+            out.push({ ...item, children });
+            continue;
+        }
+        out.push(item);
+    }
+    return out;
+}
 
 const normalizeSpellId = (spellId: number | string | null | undefined): number | null => {
     if (spellId === null || spellId === undefined) return null;
@@ -54,6 +79,7 @@ export function useNavigation() {
     const pathname = usePathname();
     const { hasPermission, isLoading, isSessionChecked } = useSession();
     const { settings } = useSettings();
+    const importerVisible = usePterodactylImporterVisible();
     const { t } = useTranslation();
     const { isDeveloperModeEnabled } = useDeveloperMode();
 
@@ -75,7 +101,11 @@ export function useNavigation() {
         server,
         loading: serverPermissionsLoading,
     } = useServerPermissions(serverUuid || '');
-    const { hasPermission: hasVdsPermission, loading: vdsPermissionsLoading } = useVdsPermissions();
+    const {
+        hasPermission: hasVdsPermission,
+        loading: vdsPermissionsLoading,
+        instance: vdsInstance,
+    } = useVdsPermissions();
     const { hasPermission: hasWebSpacePermission, loading: webSpacePermissionsLoading } = useWebSpacePermissions(
         webspaceUuid || '',
     );
@@ -172,13 +202,19 @@ export function useNavigation() {
                         webspace: ['management', 'files', 'networking', 'automation', 'configuration'],
                         admin: [
                             'overview',
-                            'feathercloud',
                             'users',
+                            'servers',
+                            'infrastructure',
+                            'templates',
+                            'support',
+                            'security',
+                            'settings',
+                            'system',
+                            'myfeatherpanel',
+                            'feathercloud',
                             'tickets',
                             'networking',
-                            'infrastructure',
                             'content',
-                            'system',
                         ],
                         main: ['overview', 'support'],
                     };
@@ -230,11 +266,15 @@ export function useNavigation() {
         };
 
         if (isAdmin) {
-            let items = getAdminNavigationItems(t, settings, isDeveloperModeEnabled ?? false);
+            let items = withoutPterodactylImporter(
+                getAdminNavigationItems(t, settings, isDeveloperModeEnabled ?? false),
+                importerVisible,
+            );
 
             // Post-process for complex isActive states
             items = items.map((item) => {
-                let active = checkActive(item.url);
+                // "/admin" is a prefix of every admin page; only the dashboard itself is the dashboard.
+                let active = checkActive(item.url, item.url === '/admin');
 
                 // Manual overrides for complex cases
                 if (item.id === 'admin-tickets') {
@@ -244,6 +284,10 @@ export function useNavigation() {
                         !pathname.startsWith('/admin/tickets/priorities') &&
                         !pathname.startsWith('/admin/tickets/statuses');
                 }
+                // Article editors live under /admin/knowledgebase/articles, outside the categories URL.
+                if (item.id === 'admin-knowledgebase' && pathname.startsWith('/admin/knowledgebase/')) active = true;
+                // A parent of sub-pages (ticket settings) is active on any of them.
+                if (!active && item.children?.some((child) => checkActive(child.url))) active = true;
                 return { ...item, isActive: active };
             });
 
@@ -252,12 +296,17 @@ export function useNavigation() {
                 items.push(...pluginItems);
             }
 
-            const filtered = items.filter((item) => !item.permission || hasPermission(item.permission));
-            return applySidebarCustomization(
-                filtered,
-                parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+            const filtered = filterNavigationByPermission(items, (permission) => hasPermission(permission));
+            return collapseNavigationHubs(
+                applySidebarCustomization(
+                    filtered,
+                    parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+                    'admin',
+                    'admin',
+                ),
                 'admin',
-                'admin',
+                t,
+                pathname,
             );
         }
 
@@ -286,17 +335,21 @@ export function useNavigation() {
                 items.push(...serverPlugins);
             }
 
-            const filtered = items.filter((item) => !item.permission || hasServerPermission(item.permission));
-            return applySidebarCustomization(
-                filtered,
-                parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+            const filtered = filterNavigationByPermission(items, (permission) => hasServerPermission(permission));
+            return collapseNavigationHubs(
+                applySidebarCustomization(
+                    filtered,
+                    parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+                    'server',
+                    'server',
+                ),
                 'server',
-                'server',
+                t,
             );
         }
 
         if (isVds && vdsId) {
-            let items = getVdsNavigationItems(t, vdsId);
+            let items = getVdsNavigationItems(t, vdsId, { vmType: vdsInstance?.vm_type });
             items = items.map((item) => ({
                 ...item,
                 isActive: checkActive(item.url, item.url === `/vds/${vdsId}`),
@@ -307,12 +360,16 @@ export function useNavigation() {
                 items.push(...vdsPlugins);
             }
 
-            const filtered = items.filter((item) => !item.permission || hasVdsPermission(item.permission));
-            return applySidebarCustomization(
-                filtered,
-                parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+            const filtered = filterNavigationByPermission(items, (permission) => hasVdsPermission(permission));
+            return collapseNavigationHubs(
+                applySidebarCustomization(
+                    filtered,
+                    parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+                    'vds',
+                    'vds',
+                ),
                 'vds',
-                'vds',
+                t,
             );
         }
 
@@ -335,18 +392,20 @@ export function useNavigation() {
                 items.push(...webspacePlugins);
             }
 
-            const filtered = items.filter((item) => {
-                if (!item.permission) return true;
-                const perm =
-                    WebSpaceSubuserPermissions[item.permission as keyof typeof WebSpaceSubuserPermissions] ||
-                    item.permission;
-                return hasWebSpacePermission(perm);
-            });
-            return applySidebarCustomization(
-                filtered,
-                parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+            const filtered = filterNavigationByPermission(items, (permission) =>
+                hasWebSpacePermission(
+                    WebSpaceSubuserPermissions[permission as keyof typeof WebSpaceSubuserPermissions] || permission,
+                ),
+            );
+            return collapseNavigationHubs(
+                applySidebarCustomization(
+                    filtered,
+                    parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+                    'webspace',
+                    'webspace',
+                ),
                 'webspace',
-                'webspace',
+                t,
             );
         }
 
@@ -364,15 +423,21 @@ export function useNavigation() {
             items.push(...pluginItems);
         }
 
-        const filtered = items.filter((item) => !item.permission || hasPermission(item.permission));
-        return applySidebarCustomization(
-            filtered,
-            parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
-            'main' satisfies SidebarScope,
+        const filtered = filterNavigationByPermission(items, (permission) => hasPermission(permission));
+        return collapseNavigationHubs(
+            applySidebarCustomization(
+                filtered,
+                parseSidebarNavigationConfig(settings?.sidebar_navigation_config),
+                'main' satisfies SidebarScope,
+                'main',
+            ),
             'main',
+            t,
+            pathname,
         );
     }, [
         pathname,
+        importerVisible,
         hasPermission,
         pluginRoutes,
         pluginRoutesReady,
@@ -388,6 +453,7 @@ export function useNavigation() {
         isDeveloperModeEnabled,
         isVds,
         vdsId,
+        vdsInstance?.vm_type,
         hasVdsPermission,
         isWebspace,
         webspaceUuid,

@@ -21,9 +21,10 @@ use App\App;
 use App\Chat\Node;
 use App\Chat\Task;
 use App\Chat\Server;
+use App\SubuserPermissions;
 use App\Chat\ServerActivity;
 use App\Chat\ServerSchedule;
-use App\Helpers\ServerGateway;
+use App\Helpers\ScheduleTaskPermissions;
 use App\Plugins\Events\Events\ServerEvent;
 
 /**
@@ -84,7 +85,7 @@ class UpdateTaskTool implements ToolInterface
         }
 
         // Verify user has access
-        if (!ServerGateway::canUserAccessServer($user['uuid'], $server['uuid'])) {
+        if (!ToolServerAccess::allowed($user, $server, SubuserPermissions::SCHEDULE_UPDATE)) {
             return [
                 'success' => false,
                 'error' => 'Access denied to server',
@@ -202,6 +203,13 @@ class UpdateTaskTool implements ToolInterface
                 'action_type' => 'update_task',
             ];
         }
+        if (ScheduleTaskPermissions::missing((int) $user['id'], (int) $server['id'], (string) $finalAction, (string) ($updateData['payload'] ?? ($task['payload'] ?? ''))) !== null) {
+            return [
+                'success' => false,
+                'error' => 'You do not have permission to change this kind of task',
+                'action_type' => 'update_task',
+            ];
+        }
         if (in_array($finalAction, ['power', 'command'], true)) {
             $effectivePayload = $updateData['payload'] ?? ($task['payload'] ?? '');
             if (trim((string) $effectivePayload) === '') {
@@ -231,6 +239,13 @@ class UpdateTaskTool implements ToolInterface
                     'action_type' => 'update_task',
                 ];
             }
+        }
+
+        // Whoever last changed what the task does is the one whose permissions it runs with. A change to
+        // other fields only leaves that as it was, since the action and payload checked above may no
+        // longer be what is stored.
+        if (isset($updateData['action']) || isset($updateData['payload'])) {
+            $updateData['created_by'] = (int) ($user['id'] ?? 0) ?: null;
         }
 
         // Update task

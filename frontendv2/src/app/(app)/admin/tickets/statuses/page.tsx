@@ -15,26 +15,19 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import { useState, useEffect, useMemo } from 'react';
 import axios from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
-import {
-    Activity,
-    Plus,
-    Pencil,
-    Trash2,
-    Search,
-    GitBranch,
-    Eye,
-    Settings2,
-    ChevronUp,
-    ChevronDown,
-} from 'lucide-react';
-import { PageCard } from '@/components/featherui/PageCard';
+import { Activity, Plus, Pencil, Trash2, GitBranch, Eye, Settings2, ChevronUp, ChevronDown } from 'lucide-react';
 import { PageHeader } from '@/components/featherui/PageHeader';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
-import { EmptyState } from '@/components/featherui/EmptyState';
+import { TicketSettingsTabs } from '@/components/admin/TicketSettingsTabs';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
+import { TicketStatusPill } from '@/components/tickets/TicketBits';
+import { cn } from '@/lib/utils';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
@@ -250,7 +243,7 @@ export default function TicketStatusesPage() {
                         id={`${idPrefix}-color`}
                         value={form.color}
                         onChange={(e) => setForm({ ...form, color: e.target.value })}
-                        className='h-11 w-12 p-1'
+                        className='w-12 p-1'
                     />
                     <Input
                         value={form.color}
@@ -260,7 +253,7 @@ export default function TicketStatusesPage() {
                 </div>
             </div>
 
-            <div className='bg-muted/20 border-border/40 flex items-start gap-3 rounded-xl border p-4'>
+            <div className='fp-surface-inset flex items-start gap-3 rounded-lg border p-4'>
                 <Checkbox
                     id={`${idPrefix}-is-default`}
                     checked={form.is_default}
@@ -298,26 +291,21 @@ export default function TicketStatusesPage() {
                         </Button>
                     }
                 />
+                <TicketSettingsTabs />
 
-                <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                    <div className='group relative w-full flex-1'>
-                        <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                        <Input
-                            placeholder={t('admin.tickets.statuses.search_placeholder')}
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
-                            className='h-11 w-full pl-10'
-                        />
-                    </div>
-                </div>
+                <AdminListToolbar
+                    searchPlaceholder={t('admin.tickets.statuses.search_placeholder')}
+                    searchValue={searchQuery}
+                    onSearchChange={(value) => setSearchQuery(value)}
+                />
 
                 {loading ? (
                     <TableSkeleton count={3} />
                 ) : filteredStatuses.length === 0 ? (
-                    <EmptyState
+                    <ListEmptyState
                         icon={Activity}
-                        title={t('admin.tickets.statuses.no_results') || t('admin.tickets.no_results')}
-                        description={t('admin.tickets.statuses.search_placeholder')}
+                        title={t('emptyStates.ticketStatuses.title')}
+                        description={t('emptyStates.ticketStatuses.description')}
                         action={
                             <Button
                                 onClick={() => {
@@ -328,23 +316,31 @@ export default function TicketStatusesPage() {
                                 {t('admin.tickets.statuses.create')}
                             </Button>
                         }
+                        filtered={Boolean(searchQuery.trim())}
+                        onClearFilters={() => setSearchQuery('')}
                     />
                 ) : (
-                    <div className='grid grid-cols-1 gap-4'>
+                    <ResourceTable>
                         {filteredStatuses.map((status, index) => (
                             <ResourceCard
                                 key={status.id}
-                                icon={Activity}
+                                icon={({ className }: { className?: string }) => (
+                                    <span className={cn('flex items-center justify-center', className)}>
+                                        <span
+                                            className='h-3 w-3 rounded-full'
+                                            style={{ backgroundColor: status.color }}
+                                        />
+                                    </span>
+                                )}
                                 title={status.name}
                                 subtitle={t('admin.tickets.statuses.levelLabel').replace(
                                     '{level}',
-                                    String(status.sort_order),
+                                    String(status.sort_order ?? index + 1),
                                 )}
-                                iconClassName='text-primary'
-                                style={{ borderLeft: `4px solid ${status.color}` }}
                                 description={
                                     <div className='flex flex-wrap items-center gap-2'>
-                                        <span className='text-muted-foreground text-sm'>{status.color}</span>
+                                        <TicketStatusPill status={status} />
+                                        <span className='text-muted-foreground font-mono text-xs'>{status.color}</span>
                                         {status.is_default === 1 ? (
                                             <Badge variant='secondary' className='text-xs'>
                                                 {t('admin.tickets.statuses.defaultBadge')}
@@ -374,13 +370,19 @@ export default function TicketStatusesPage() {
                                         >
                                             <ChevronDown className='h-4 w-4' />
                                         </Button>
-                                        <Button size='sm' variant='ghost' onClick={() => openEdit(status)}>
+                                        <Button
+                                            aria-label={t('common.edit')}
+                                            size='sm'
+                                            variant='ghost'
+                                            onClick={() => openEdit(status)}
+                                        >
                                             <Pencil className='h-4 w-4' />
                                         </Button>
                                         <Button
+                                            aria-label={t('common.delete')}
                                             size='sm'
                                             variant='ghost'
-                                            className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                            className='hover:text-destructive hover:bg-destructive/10'
                                             onClick={() => handleDelete(status.id)}
                                         >
                                             <Trash2 className='h-4 w-4' />
@@ -389,7 +391,7 @@ export default function TicketStatusesPage() {
                                 }
                             />
                         ))}
-                    </div>
+                    </ResourceTable>
                 )}
 
                 <Sheet open={createOpen} onOpenChange={setCreateOpen}>
@@ -430,23 +432,23 @@ export default function TicketStatusesPage() {
                     </div>
                 </Sheet>
 
-                <div className='grid grid-cols-1 gap-6 pt-10 md:grid-cols-2 lg:grid-cols-3'>
-                    <PageCard title={t('admin.tickets.statuses.help.workflow.title')} icon={GitBranch}>
+                <TipGrid>
+                    <TipCard title={t('admin.tickets.statuses.help.workflow.title')} icon={GitBranch}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.tickets.statuses.help.workflow.description')}
                         </p>
-                    </PageCard>
-                    <PageCard title={t('admin.tickets.statuses.help.tracking.title')} icon={Eye}>
+                    </TipCard>
+                    <TipCard title={t('admin.tickets.statuses.help.tracking.title')} icon={Eye}>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.tickets.statuses.help.tracking.description')}
                         </p>
-                    </PageCard>
-                    <PageCard title={t('admin.tickets.statuses.help.states.title')} icon={Settings2} variant='danger'>
+                    </TipCard>
+                    <TipCard title={t('admin.tickets.statuses.help.states.title')} icon={Settings2} variant='danger'>
                         <p className='text-muted-foreground text-sm leading-relaxed'>
                             {t('admin.tickets.statuses.help.states.description')}
                         </p>
-                    </PageCard>
-                </div>
+                    </TipCard>
+                </TipGrid>
             </div>
             <WidgetRenderer widgets={getWidgets('admin-tickets-statuses', 'bottom-of-page')} />
         </>

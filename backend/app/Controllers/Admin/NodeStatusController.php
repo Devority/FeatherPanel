@@ -18,14 +18,20 @@
 namespace App\Controllers\Admin;
 
 use App\Chat\Node;
+use App\Chat\Location;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
 use App\Helpers\NodeStatusHelper;
+use App\Helpers\ServerResourcesHelper;
+use App\Services\NodeVisibilityService;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 
 class NodeStatusController
 {
+    /** @var callable|null Test seam forwarded to ServerResourcesHelper::probeNodes */
+    public static $resourcesFetcher;
+
     #[OA\Get(
         path: '/api/admin/nodes/status/global',
         summary: 'Get global node status and utilization',
@@ -68,7 +74,26 @@ class NodeStatusController
     public function getGlobalStatus(Request $request): Response
     {
         $allNodes = Node::getAllNodes();
+        $allowedNodeIds = NodeVisibilityService::getEffectiveAllowedNodeIds($request->attributes->get('user'), 'wings');
+        if ($allowedNodeIds !== null) {
+            $allowedLookup = array_fill_keys($allowedNodeIds, true);
+            $allNodes = array_values(array_filter(
+                $allNodes,
+                static fn (array $node): bool => isset($allowedLookup[(int) ($node['id'] ?? 0)])
+            ));
+        }
         $probes = NodeStatusHelper::probeNodesUtilization($allNodes);
+        // Per-server usage, one /api/servers call per node that answered the utilization probe
+        // (offline nodes are skipped so they do not cost a second timeout).
+        $reachable = array_values(array_filter(
+            $allNodes,
+            static fn (array $node): bool => ($probes[(int) $node['id']]['status'] ?? '') === 'healthy'
+        ));
+        $serverResources = $reachable === [] ? [] : ServerResourcesHelper::probeNodes($reachable, ServerResourcesHelper::PROBE_TIMEOUT, self::$resourcesFetcher);
+        $locations = Location::getByIds(array_map(
+            static fn (array $node): int => (int) ($node['location_id'] ?? 0),
+            $allNodes
+        ));
 
         $globalStats = [
             'total_nodes' => count($allNodes),
@@ -80,10 +105,13 @@ class NodeStatusController
             'used_disk' => 0,
             'avg_cpu_percent' => 0.0,
             'total_cpu_percent' => 0.0,
+            'avg_latency_ms' => null,
         ];
 
         $nodesWithStatus = [];
         $healthyNodeCount = 0;
+        $latencySum = 0;
+        $latencyCount = 0;
 
         foreach ($allNodes as $node) {
             $nodeId = (int) $node['id'];
@@ -91,16 +119,43 @@ class NodeStatusController
                 'status' => 'unhealthy',
                 'utilization' => null,
                 'error' => 'Probe result missing',
+                'latency_ms' => null,
             ];
 
-            $servers = NodeStatusHelper::buildServersForNode($nodeId, true);
+            $nodeResources = $serverResources[$nodeId] ?? null;
+            $servers = NodeStatusHelper::buildServersForNode(
+                $nodeId,
+                true,
+                false,
+                $nodeResources !== null && $nodeResources['online'] ? $nodeResources['servers'] : [],
+            );
+            $locationId = (int) ($node['location_id'] ?? 0);
+            $location = $locations[$locationId] ?? null;
+            $latitude = isset($location['latitude']) && $location['latitude'] !== null && $location['latitude'] !== ''
+                ? (float) $location['latitude']
+                : null;
+            $longitude = isset($location['longitude']) && $location['longitude'] !== null && $location['longitude'] !== ''
+                ? (float) $location['longitude']
+                : null;
+            $latencyMs = isset($probe['latency_ms']) && $probe['latency_ms'] !== null
+                ? (int) $probe['latency_ms']
+                : null;
+            if ($latencyMs !== null) {
+                $latencySum += $latencyMs;
+                ++$latencyCount;
+            }
 
             $nodeData = [
                 'id' => $nodeId,
                 'uuid' => $node['uuid'],
                 'name' => $node['name'],
                 'fqdn' => $node['fqdn'],
-                'location_id' => $node['location_id'],
+                'location_id' => $locationId,
+                'location_name' => $location['name'] ?? null,
+                'flag_code' => $location['flag_code'] ?? null,
+                'latitude' => $latitude,
+                'longitude' => $longitude,
+                'latency_ms' => $latencyMs,
                 'status' => $probe['status'],
                 'utilization' => $probe['utilization'],
                 'error' => $probe['error'],
@@ -142,6 +197,10 @@ class NodeStatusController
 
         if ($healthyNodeCount > 0) {
             $globalStats['avg_cpu_percent'] = round($globalStats['total_cpu_percent'] / $healthyNodeCount, 2);
+        }
+
+        if ($latencyCount > 0) {
+            $globalStats['avg_latency_ms'] = (int) round($latencySum / $latencyCount);
         }
 
         unset($globalStats['total_cpu_percent']);

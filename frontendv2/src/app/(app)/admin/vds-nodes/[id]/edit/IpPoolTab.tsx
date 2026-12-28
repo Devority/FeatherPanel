@@ -29,6 +29,8 @@ import { toast } from 'sonner';
 import { Plus, Trash2, Search, RefreshCw, Network, Star, ChevronLeft, ChevronRight, Pencil } from 'lucide-react';
 import { getApiErrorMessage } from '@/lib/api-errors';
 import { TabBlankState, TabHintCard, TabTableShell, TabToolbar } from './TabPrimitives';
+import { Sensitive } from '@/components/common/Sensitive';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface VmIp {
     id: number;
@@ -37,11 +39,34 @@ interface VmIp {
     cidr: number | null;
     gateway: string | null;
     is_primary: 'true' | 'false';
+    address_scope?: 'public' | 'private';
+    assignment_mode?: 'static' | 'dhcp';
+    pve_node?: string | null;
     notes: string | null;
     created_at: string;
     updated_at: string;
     in_use?: boolean;
 }
+
+type IpFormMeta = {
+    ip: string;
+    cidr: string;
+    gateway: string;
+    notes: string;
+    address_scope: 'public' | 'private';
+    assignment_mode: 'static' | 'dhcp';
+    pve_node: string;
+};
+
+const emptyIpForm = (): IpFormMeta => ({
+    ip: '',
+    cidr: '',
+    gateway: '',
+    notes: '',
+    address_scope: 'public',
+    assignment_mode: 'static',
+    pve_node: '',
+});
 
 interface IpPoolTabProps {
     nodeId: string | number;
@@ -65,27 +90,70 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
 
     const [createOpen, setCreateOpen] = useState(false);
     const [createMode, setCreateMode] = useState<'single' | 'bulk'>('single');
-    const [createForm, setCreateForm] = useState({ ip: '', cidr: '', gateway: '', notes: '' });
+    const [createForm, setCreateForm] = useState<IpFormMeta>(emptyIpForm);
     const [bulkIpsInput, setBulkIpsInput] = useState('');
     const [createErrors, setCreateErrors] = useState<Record<string, string>>({});
     const [creating, setCreating] = useState(false);
 
     const [editIp, setEditIp] = useState<VmIp | null>(null);
-    const [editForm, setEditForm] = useState({ ip: '', cidr: '', gateway: '', notes: '' });
+    const [editForm, setEditForm] = useState<IpFormMeta>(emptyIpForm);
     const [editErrors, setEditErrors] = useState<Record<string, string>>({});
     const [editing, setEditing] = useState(false);
 
     const [deleteConfirmId, setDeleteConfirmId] = useState<number | null>(null);
     const [setPrimaryLoading, setSetPrimaryLoading] = useState<number | null>(null);
+    const [pveNodes, setPveNodes] = useState<string[]>([]);
+    const [filterScope, setFilterScope] = useState<'all' | 'public' | 'private'>('all');
+    const [filterMode, setFilterMode] = useState<'all' | 'static' | 'dhcp'>('all');
+    const [filterPve, setFilterPve] = useState('');
+
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            try {
+                const { data } = await axios.get(`/api/admin/vm-nodes/${nodeId}/cluster-nodes`);
+                const nodes = (data.data?.nodes ?? []) as Array<{ node?: string }>;
+                if (!cancelled) {
+                    setPveNodes(
+                        nodes
+                            .map((n) => (typeof n.node === 'string' ? n.node.trim() : ''))
+                            .filter(Boolean)
+                            .sort((a, b) => a.localeCompare(b)),
+                    );
+                }
+            } catch {
+                if (!cancelled) setPveNodes([]);
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [nodeId]);
 
     const filteredIps = Array.isArray(ips)
-        ? ips.filter(
-              (ip) =>
+        ? ips.filter((ip) => {
+              const q = searchQuery.toLowerCase();
+              const matchesSearch =
+                  !q ||
                   ip.ip.includes(searchQuery) ||
                   (ip.gateway && ip.gateway.includes(searchQuery)) ||
-                  (ip.notes && ip.notes.toLowerCase().includes(searchQuery.toLowerCase())),
-          )
+                  (ip.notes && ip.notes.toLowerCase().includes(q)) ||
+                  (ip.pve_node && ip.pve_node.toLowerCase().includes(q));
+              const scope = ip.address_scope ?? 'public';
+              const mode = ip.assignment_mode ?? 'static';
+              const matchesScope = filterScope === 'all' || scope === filterScope;
+              const matchesMode = filterMode === 'all' || mode === filterMode;
+              const matchesPve =
+                  !filterPve || (filterPve === '__any__' ? !ip.pve_node : (ip.pve_node ?? '') === filterPve);
+              return matchesSearch && matchesScope && matchesMode && matchesPve;
+          })
         : [];
+
+    const metaPayload = (form: IpFormMeta) => ({
+        address_scope: form.address_scope,
+        assignment_mode: form.assignment_mode,
+        pve_node: form.pve_node.trim() || null,
+    });
 
     const loadIps = useCallback(async () => {
         setLoading(true);
@@ -147,10 +215,11 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                 cidr: createForm.cidr !== '' ? parseInt(createForm.cidr, 10) : null,
                 gateway: createForm.gateway || null,
                 notes: createForm.notes || null,
+                ...metaPayload(createForm),
             });
             toast.success(t('admin.vdsNodes.ips.add_success'));
             setCreateOpen(false);
-            setCreateForm({ ip: '', cidr: '', gateway: '', notes: '' });
+            setCreateForm(emptyIpForm());
             setCreateErrors({});
             loadIps();
         } catch (error) {
@@ -202,6 +271,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                         cidr: createForm.cidr !== '' ? parseInt(createForm.cidr, 10) : null,
                         gateway: createForm.gateway || null,
                         notes: createForm.notes || null,
+                        ...metaPayload(createForm),
                     });
                     success++;
                 } catch {
@@ -225,7 +295,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                     );
                 setCreateOpen(false);
                 setBulkIpsInput('');
-                setCreateForm({ ip: '', cidr: '', gateway: '', notes: '' });
+                setCreateForm(emptyIpForm());
                 setCreateErrors({});
                 loadIps();
             } else {
@@ -256,6 +326,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                 cidr: editForm.cidr !== '' ? parseInt(editForm.cidr, 10) : null,
                 gateway: editForm.gateway || null,
                 notes: editForm.notes || null,
+                ...metaPayload(editForm),
             });
             toast.success(t('admin.vdsNodes.ips.update_success'));
             setEditIp(null);
@@ -314,40 +385,62 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                                 placeholder={t('admin.vdsNodes.ips.search_placeholder')}
                                 value={searchQuery}
                                 onChange={(e) => setSearchQuery(e.target.value)}
-                                className='pl-10'
+                                variant='surface'
+                                className='pl-9'
                             />
                         </div>
-                        <Button variant='outline' size='icon' onClick={loadIps} loading={loading}>
+                        <select
+                            className='fp-field'
+                            value={filterScope}
+                            onChange={(e) => setFilterScope(e.target.value as 'all' | 'public' | 'private')}
+                            aria-label={t('admin.vdsNodes.ips.col_scope')}
+                        >
+                            <option value='all'>{t('admin.vdsNodes.ips.filter_scope_all')}</option>
+                            <option value='public'>{t('admin.vdsNodes.ips.scope_public')}</option>
+                            <option value='private'>{t('admin.vdsNodes.ips.scope_private')}</option>
+                        </select>
+                        <select
+                            className='fp-field'
+                            value={filterMode}
+                            onChange={(e) => setFilterMode(e.target.value as 'all' | 'static' | 'dhcp')}
+                            aria-label={t('admin.vdsNodes.ips.col_mode')}
+                        >
+                            <option value='all'>{t('admin.vdsNodes.ips.filter_mode_all')}</option>
+                            <option value='static'>{t('admin.vdsNodes.ips.mode_static')}</option>
+                            <option value='dhcp'>{t('admin.vdsNodes.ips.mode_dhcp')}</option>
+                        </select>
+                        <select
+                            className='fp-field'
+                            value={filterPve}
+                            onChange={(e) => setFilterPve(e.target.value)}
+                            aria-label={t('admin.vdsNodes.ips.col_pve_node')}
+                        >
+                            <option value=''>{t('admin.vdsNodes.ips.filter_pve_all')}</option>
+                            <option value='__any__'>{t('admin.vdsNodes.ips.pve_any')}</option>
+                            {pveNodes.map((n) => (
+                                <option key={n} value={n}>
+                                    {n}
+                                </option>
+                            ))}
+                        </select>
+                        <Button
+                            aria-label={t('common.refresh')}
+                            variant='outline'
+                            size='icon'
+                            onClick={loadIps}
+                            loading={loading}
+                            className='h-9 w-9'
+                        >
                             <RefreshCw className='h-4 w-4' />
                         </Button>
                     </TabToolbar>
 
                     {pagination.totalPages > 1 && (
-                        <div className='border-border bg-card/50 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                            <Button
-                                variant='outline'
-                                size='sm'
-                                disabled={!pagination.hasPrev}
-                                onClick={() => setPage((p) => p - 1)}
-                                className='gap-1.5'
-                            >
-                                <ChevronLeft className='h-4 w-4' />
-                                {t('common.previous')}
-                            </Button>
-                            <span className='text-sm font-medium'>
-                                {page} / {pagination.totalPages}
-                            </span>
-                            <Button
-                                variant='outline'
-                                size='sm'
-                                disabled={!pagination.hasNext}
-                                onClick={() => setPage((p) => p + 1)}
-                                className='gap-1.5'
-                            >
-                                {t('common.next')}
-                                <ChevronRight className='h-4 w-4' />
-                            </Button>
-                        </div>
+                        <ListPagination
+                            page={page}
+                            totalPages={pagination.totalPages}
+                            onPageChange={(nextPage) => setPage(nextPage)}
+                        />
                     )}
 
                     {loading ? (
@@ -373,6 +466,15 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                                             {t('admin.vdsNodes.ips.col_gateway')}
                                         </th>
                                         <th className='text-muted-foreground px-4 py-3 text-left font-medium'>
+                                            {t('admin.vdsNodes.ips.col_scope')}
+                                        </th>
+                                        <th className='text-muted-foreground px-4 py-3 text-left font-medium'>
+                                            {t('admin.vdsNodes.ips.col_mode')}
+                                        </th>
+                                        <th className='text-muted-foreground px-4 py-3 text-left font-medium'>
+                                            {t('admin.vdsNodes.ips.col_pve_node')}
+                                        </th>
+                                        <th className='text-muted-foreground px-4 py-3 text-left font-medium'>
                                             {t('admin.vdsNodes.ips.col_notes')}
                                         </th>
                                         <th className='text-muted-foreground px-4 py-3 text-left font-medium'>
@@ -391,10 +493,12 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                                             </td>
                                             <td className='px-4 py-3'>
                                                 <div className='flex items-center gap-2'>
-                                                    <span className='font-mono'>{ip.ip}</span>
+                                                    <span className='font-mono'>
+                                                        <Sensitive>{ip.ip}</Sensitive>
+                                                    </span>
                                                     {ip.is_primary === 'true' && (
                                                         <span
-                                                            className='rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-600 uppercase dark:text-amber-400'
+                                                            className='text-foreground rounded-full border border-amber-500/30 bg-amber-500/[0.04] px-2 py-0.5 text-xs font-semibold [&_svg]:text-amber-500'
                                                             title={t('admin.vdsNodes.ips.primary_proxmox_help')}
                                                         >
                                                             {t('admin.vdsNodes.ips.primary_badge')}
@@ -408,12 +512,25 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                                             <td className='text-muted-foreground px-4 py-3 font-mono'>
                                                 {ip.gateway || '-'}
                                             </td>
+                                            <td className='px-4 py-3 text-xs'>
+                                                {(ip.address_scope ?? 'public') === 'private'
+                                                    ? t('admin.vdsNodes.ips.scope_private')
+                                                    : t('admin.vdsNodes.ips.scope_public')}
+                                            </td>
+                                            <td className='px-4 py-3 text-xs'>
+                                                {(ip.assignment_mode ?? 'static') === 'dhcp'
+                                                    ? t('admin.vdsNodes.ips.mode_dhcp')
+                                                    : t('admin.vdsNodes.ips.mode_static')}
+                                            </td>
+                                            <td className='text-muted-foreground px-4 py-3 font-mono text-xs'>
+                                                {ip.pve_node || t('admin.vdsNodes.ips.pve_any')}
+                                            </td>
                                             <td className='text-muted-foreground max-w-[180px] truncate px-4 py-3'>
                                                 {ip.notes || '-'}
                                             </td>
                                             <td className='px-4 py-3'>
                                                 {ip.in_use ? (
-                                                    <span className='rounded-full border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400'>
+                                                    <span className='border-border text-foreground/80 inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium'>
                                                         {t('admin.vdsNodes.ips.in_use_badge')}
                                                     </span>
                                                 ) : (
@@ -445,6 +562,9 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                                                                 cidr: ip.cidr !== null ? String(ip.cidr) : '',
                                                                 gateway: ip.gateway || '',
                                                                 notes: ip.notes || '',
+                                                                address_scope: ip.address_scope ?? 'public',
+                                                                assignment_mode: ip.assignment_mode ?? 'static',
+                                                                pve_node: ip.pve_node ?? '',
                                                             });
                                                         }}
                                                         title={t('common.edit')}
@@ -478,7 +598,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                                                         <Button
                                                             variant='ghost'
                                                             size='sm'
-                                                            className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                                            className='hover:text-destructive hover:bg-destructive/10'
                                                             onClick={() => !ip.in_use && setDeleteConfirmId(ip.id)}
                                                             disabled={ip.in_use}
                                                             title={
@@ -510,6 +630,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                             </p>
                             <div className='flex items-center gap-2'>
                                 <Button
+                                    aria-label={t('common.previousPage')}
                                     variant='outline'
                                     size='icon'
                                     disabled={!pagination.hasPrev}
@@ -521,6 +642,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                                     {page} / {pagination.totalPages}
                                 </span>
                                 <Button
+                                    aria-label={t('common.nextPage')}
                                     variant='outline'
                                     size='icon'
                                     disabled={!pagination.hasNext}
@@ -553,7 +675,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                     <SheetDescription>{t('admin.vdsNodes.ips.create.description')}</SheetDescription>
                 </SheetHeader>
                 <div className='mt-8 space-y-6'>
-                    <div className='bg-muted/50 flex gap-1 rounded-xl p-1'>
+                    <div className='bg-muted/50 flex gap-1 rounded-lg p-1'>
                         <Button
                             type='button'
                             variant='ghost'
@@ -581,7 +703,7 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                     </div>
                     {createMode === 'bulk' && (
                         <div className='space-y-2'>
-                            <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.bulk_list')}</Label>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.bulk_list')}</Label>
                             <Textarea
                                 placeholder={'10.0.0.10\n10.0.0.11\n10.0.0.12'}
                                 value={bulkIpsInput}
@@ -593,49 +715,97 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                     )}
                     {createMode === 'single' && (
                         <div className='space-y-2'>
-                            <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_ip')}</Label>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_ip')}</Label>
                             <Input
                                 placeholder='192.168.1.100'
+                                data-fp-sensitive=''
                                 value={createForm.ip}
-                                className='h-11 font-mono'
+                                className='font-mono'
                                 onChange={(e) => setCreateForm((p) => ({ ...p, ip: e.target.value }))}
                             />
-                            {createErrors.ip && (
-                                <p className='text-[10px] font-bold text-red-500 uppercase'>{createErrors.ip}</p>
-                            )}
+                            {createErrors.ip && <p className='text-xs font-medium text-red-500'>{createErrors.ip}</p>}
                         </div>
                     )}
                     <div className='grid grid-cols-2 gap-4'>
                         <div className='space-y-2'>
-                            <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_cidr')}</Label>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_cidr')}</Label>
                             <Input
                                 type='number'
                                 placeholder='24'
                                 min={0}
                                 max={32}
                                 value={createForm.cidr}
-                                className='h-11 font-mono'
+                                className='font-mono'
                                 onChange={(e) => setCreateForm((p) => ({ ...p, cidr: e.target.value }))}
                             />
                             {createErrors.cidr && (
-                                <p className='text-[10px] font-bold text-red-500 uppercase'>{createErrors.cidr}</p>
+                                <p className='text-xs font-medium text-red-500'>{createErrors.cidr}</p>
                             )}
                         </div>
                         <div className='space-y-2'>
-                            <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_gateway')}</Label>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_gateway')}</Label>
                             <Input
                                 placeholder='192.168.1.1'
                                 value={createForm.gateway}
-                                className='h-11 font-mono'
+                                className='font-mono'
                                 onChange={(e) => setCreateForm((p) => ({ ...p, gateway: e.target.value }))}
                             />
                             {createErrors.gateway && (
-                                <p className='text-[10px] font-bold text-red-500 uppercase'>{createErrors.gateway}</p>
+                                <p className='text-xs font-medium text-red-500'>{createErrors.gateway}</p>
                             )}
                         </div>
                     </div>
+                    <div className='grid grid-cols-1 gap-4 md:grid-cols-3'>
+                        <div className='space-y-2'>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_scope')}</Label>
+                            <select
+                                className='fp-field w-full'
+                                value={createForm.address_scope}
+                                onChange={(e) =>
+                                    setCreateForm((p) => ({
+                                        ...p,
+                                        address_scope: e.target.value as 'public' | 'private',
+                                    }))
+                                }
+                            >
+                                <option value='public'>{t('admin.vdsNodes.ips.scope_public')}</option>
+                                <option value='private'>{t('admin.vdsNodes.ips.scope_private')}</option>
+                            </select>
+                        </div>
+                        <div className='space-y-2'>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_mode')}</Label>
+                            <select
+                                className='fp-field w-full'
+                                value={createForm.assignment_mode}
+                                onChange={(e) =>
+                                    setCreateForm((p) => ({
+                                        ...p,
+                                        assignment_mode: e.target.value as 'static' | 'dhcp',
+                                    }))
+                                }
+                            >
+                                <option value='static'>{t('admin.vdsNodes.ips.mode_static')}</option>
+                                <option value='dhcp'>{t('admin.vdsNodes.ips.mode_dhcp')}</option>
+                            </select>
+                        </div>
+                        <div className='space-y-2'>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_pve_node')}</Label>
+                            <select
+                                className='fp-field w-full'
+                                value={createForm.pve_node}
+                                onChange={(e) => setCreateForm((p) => ({ ...p, pve_node: e.target.value }))}
+                            >
+                                <option value=''>{t('admin.vdsNodes.ips.pve_any')}</option>
+                                {pveNodes.map((n) => (
+                                    <option key={n} value={n}>
+                                        {n}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                    </div>
                     <div className='space-y-2'>
-                        <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_notes')}</Label>
+                        <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_notes')}</Label>
                         <Textarea
                             placeholder={t('admin.vdsNodes.ips.notes_placeholder')}
                             value={createForm.notes}
@@ -667,43 +837,88 @@ export function IpPoolTab({ nodeId, nodeName }: IpPoolTabProps) {
                 </SheetHeader>
                 <div className='mt-8 space-y-6'>
                     <div className='space-y-2'>
-                        <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_ip')}</Label>
-                        <Input value={editForm.ip} disabled className='bg-muted/30 h-11 font-mono' />
-                        <p className='text-muted-foreground text-[10px] italic'>
-                            {t('admin.vdsNodes.ips.edit.ip_immutable')}
-                        </p>
+                        <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_ip')}</Label>
+                        <Input data-fp-sensitive='' value={editForm.ip} disabled className='bg-muted/30 font-mono' />
+                        <p className='text-muted-foreground text-xs'>{t('admin.vdsNodes.ips.edit.ip_immutable')}</p>
                     </div>
                     <div className='grid grid-cols-2 gap-4'>
                         <div className='space-y-2'>
-                            <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_cidr')}</Label>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_cidr')}</Label>
                             <Input
                                 type='number'
                                 placeholder='24'
                                 min={0}
                                 max={32}
                                 value={editForm.cidr}
-                                className='h-11 font-mono'
+                                className='font-mono'
                                 onChange={(e) => setEditForm((p) => ({ ...p, cidr: e.target.value }))}
                             />
-                            {editErrors.cidr && (
-                                <p className='text-[10px] font-bold text-red-500 uppercase'>{editErrors.cidr}</p>
-                            )}
+                            {editErrors.cidr && <p className='text-xs font-medium text-red-500'>{editErrors.cidr}</p>}
                         </div>
                         <div className='space-y-2'>
-                            <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_gateway')}</Label>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_gateway')}</Label>
                             <Input
                                 placeholder='192.168.1.1'
                                 value={editForm.gateway}
-                                className='h-11 font-mono'
+                                className='font-mono'
                                 onChange={(e) => setEditForm((p) => ({ ...p, gateway: e.target.value }))}
                             />
                             {editErrors.gateway && (
-                                <p className='text-[10px] font-bold text-red-500 uppercase'>{editErrors.gateway}</p>
+                                <p className='text-xs font-medium text-red-500'>{editErrors.gateway}</p>
                             )}
                         </div>
                     </div>
+                    <div className='grid grid-cols-1 gap-4 md:grid-cols-3'>
+                        <div className='space-y-2'>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_scope')}</Label>
+                            <select
+                                className='fp-field w-full'
+                                value={editForm.address_scope}
+                                onChange={(e) =>
+                                    setEditForm((p) => ({
+                                        ...p,
+                                        address_scope: e.target.value as 'public' | 'private',
+                                    }))
+                                }
+                            >
+                                <option value='public'>{t('admin.vdsNodes.ips.scope_public')}</option>
+                                <option value='private'>{t('admin.vdsNodes.ips.scope_private')}</option>
+                            </select>
+                        </div>
+                        <div className='space-y-2'>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_mode')}</Label>
+                            <select
+                                className='fp-field w-full'
+                                value={editForm.assignment_mode}
+                                onChange={(e) =>
+                                    setEditForm((p) => ({
+                                        ...p,
+                                        assignment_mode: e.target.value as 'static' | 'dhcp',
+                                    }))
+                                }
+                            >
+                                <option value='static'>{t('admin.vdsNodes.ips.mode_static')}</option>
+                                <option value='dhcp'>{t('admin.vdsNodes.ips.mode_dhcp')}</option>
+                            </select>
+                        </div>
+                        <div className='space-y-2'>
+                            <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_pve_node')}</Label>
+                            <select
+                                className='fp-field w-full'
+                                value={editForm.pve_node}
+                                onChange={(e) => setEditForm((p) => ({ ...p, pve_node: e.target.value }))}
+                            >
+                                <option value=''>{t('admin.vdsNodes.ips.pve_any')}</option>
+                                {pveNodes.map((n) => (
+                                    <option key={n} value={n}>
+                                        {n}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                    </div>
                     <div className='space-y-2'>
-                        <Label className='text-sm font-semibold'>{t('admin.vdsNodes.ips.col_notes')}</Label>
+                        <Label className='text-sm font-medium'>{t('admin.vdsNodes.ips.col_notes')}</Label>
                         <Textarea
                             placeholder={t('admin.vdsNodes.ips.notes_placeholder')}
                             value={editForm.notes}

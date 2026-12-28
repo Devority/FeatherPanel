@@ -58,11 +58,16 @@ class SftpAuthController
             if (!$space) {
                 return ApiResponse::sendManualResponse(['error' => 'WebSpace not found'], 404);
             }
+            // Only answer for WebSpaces that run on the web node asking.
+            $webNode = $request->attributes->get('quilld_node');
+            if (!is_array($webNode) || (int) ($space['web_node_id'] ?? 0) !== (int) ($webNode['id'] ?? -1)) {
+                return ApiResponse::sendManualResponse(['error' => 'WebSpace not found'], 404);
+            }
 
             $type = (string) $data['type'];
             $password = (string) $data['password'];
 
-            // Extra SFTP accounts (account_name.uuidShort) — password only.
+            // Extra SFTP accounts (account_name.uuidShort) - password only.
             if ($type === 'password') {
                 $extra = WebSpaceSftpAccount::authenticate((int) $space['id'], $parsed['username'], $password);
                 if ($extra !== null) {
@@ -120,31 +125,7 @@ class SftpAuthController
      */
     public static function userHasMatchingPublicKey(int $userId, string $keyMaterial): bool
     {
-        $keyMaterial = trim($keyMaterial);
-        if ($userId <= 0 || $keyMaterial === '') {
-            return false;
-        }
-
-        $fingerprint = UserSshKey::generateFingerprint($keyMaterial);
-        if ($fingerprint !== '' && UserSshKey::getUserSshKeyByFingerprint($fingerprint, $userId)) {
-            return true;
-        }
-
-        // Daemon may send raw base64 of the wire key; also try wrapping common type prefixes.
-        if (!str_contains($keyMaterial, ' ')) {
-            foreach (['ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521'] as $algo) {
-                $wrapped = $algo . ' ' . $keyMaterial;
-                if (!UserSshKey::isValidSshPublicKey($wrapped)) {
-                    continue;
-                }
-                $fp = UserSshKey::generateFingerprint($wrapped);
-                if ($fp !== '' && UserSshKey::getUserSshKeyByFingerprint($fp, $userId)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        return UserSshKey::userHasMatchingPublicKey($userId, $keyMaterial);
     }
 
     /**
@@ -156,36 +137,59 @@ class SftpAuthController
     private function resolvePermissions(array $user, array $space): ?array
     {
         $userUuid = (string) ($user['uuid'] ?? '');
-        if (
-            PermissionHelper::hasPermission($userUuid, Permissions::ADMIN_WEBSPACES_VIEW)
-            || PermissionHelper::hasPermission($userUuid, Permissions::ADMIN_WEBSPACES_EDIT)
-        ) {
-            return ['*'];
-        }
-
-        if (isset($space['owner_id']) && (int) $space['owner_id'] === (int) $user['id']) {
-            return ['*'];
+        $fullAccess = PermissionHelper::hasPermission($userUuid, Permissions::ADMIN_WEBSPACES_EDIT)
+            || (isset($space['owner_id']) && (int) $space['owner_id'] === (int) $user['id']);
+        if ($fullAccess) {
+            return self::resolveFilePermissions(true, false, []);
         }
 
         $subuser = WebSpaceSubuser::getByUserAndWebSpace((int) $user['id'], (int) $space['id']);
-        if (!$subuser) {
-            return null;
-        }
+        $granted = $subuser['permissions'] ?? [];
 
-        $perms = $subuser['permissions'] ?? [];
-        if (!is_array($perms)) {
-            return null;
-        }
+        return self::resolveFilePermissions(
+            false,
+            PermissionHelper::hasPermission($userUuid, Permissions::ADMIN_WEBSPACES_VIEW),
+            array_merge(
+                is_array($granted) ? $granted : [],
+                WebSpaceGateway::teamPermissions((int) $user['id'], (int) $space['id'])
+            )
+        );
+    }
 
-        if (in_array('*', $perms, true)) {
+    /**
+     * SFTP permissions by the same rules as WebSpaceGateway::hasPermission(): the owner and
+     * edit-capable staff get everything, staff holding only admin.webspaces.view may read,
+     * and a subuser (or team member) needs file.sftp and gets the file permissions granted.
+     *
+     * Only file.* names are returned: FeatherQuilld takes an empty list, "*" and
+     * websocket.connect as write access.
+     *
+     * @param array<mixed> $granted subuser and team permissions
+     *
+     * @return list<string>|null null when the user may not use SFTP
+     */
+    private static function resolveFilePermissions(bool $fullAccess, bool $viewOnlyStaff, array $granted): ?array
+    {
+        if ($fullAccess || in_array('*', $granted, true)) {
             return ['*'];
         }
 
-        if (!in_array(WebSpaceSubuserPermissions::FILE_SFTP, $perms, true)) {
-            return null;
+        $allowed = $viewOnlyStaff
+            ? [WebSpaceSubuserPermissions::FILE_READ, WebSpaceSubuserPermissions::FILE_READ_CONTENT]
+            : [];
+        if (in_array(WebSpaceSubuserPermissions::FILE_SFTP, $granted, true)) {
+            $allowed = array_merge($allowed, $granted);
         }
 
-        return array_values($perms);
+        $permissions = array_values(array_intersect([
+            WebSpaceSubuserPermissions::FILE_READ,
+            WebSpaceSubuserPermissions::FILE_READ_CONTENT,
+            WebSpaceSubuserPermissions::FILE_CREATE,
+            WebSpaceSubuserPermissions::FILE_UPDATE,
+            WebSpaceSubuserPermissions::FILE_DELETE,
+        ], $allowed));
+
+        return $permissions === [] ? null : $permissions;
     }
 
     /**
@@ -209,7 +213,8 @@ class SftpAuthController
     private function authenticateUser(string $username, string $password, string $type): ?array
     {
         $user = User::getUserByUsername($username);
-        if (!$user || (($user['banned'] ?? 'false') === 'true')) {
+        // Banned and deleted accounts cannot sign in
+        if (!$user || (($user['banned'] ?? 'false') === 'true') || (($user['deleted'] ?? 'false') === 'true')) {
             return null;
         }
 

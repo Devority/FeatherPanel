@@ -8,22 +8,8 @@ if [ "$EUID" -ne 0 ]; then
 	exit 1
 fi
 
-REFRESH_DOCKER_UPDATER_ONLY=false
-for _fp_early_arg in "$@"; do
-	if [ "$_fp_early_arg" = "--refresh-docker-updater-only" ]; then
-		REFRESH_DOCKER_UPDATER_ONLY=true
-		break
-	fi
-done
-
-if [ "$REFRESH_DOCKER_UPDATER_ONLY" != true ]; then
-apt update -y
-apt upgrade -y
-apt purge -y
-apt autoremove -y
-fi
-
-# Parse command-line arguments
+# Parse command-line arguments before any package manager work so bad/unknown
+# flags (and --help) exit immediately without apt upgrade/purge side effects.
 SKIP_OS_CHECK=false
 FORCE_ARM=false
 SKIP_INSTALL_CHECK=false
@@ -34,7 +20,11 @@ USE_DEV=false
 DEV_BRANCH=""
 DEV_SHA=""
 SHOW_CONFIG_MENU=false
-SCRIPT_VERSION="2.1.15-dev"
+REFRESH_DOCKER_UPDATER_ONLY=false
+INSTALL_PANEL_COMMAND_ONLY=false
+USE_CLI_INSTALLER=false
+SYSTEM_CLEANUP=false
+SCRIPT_VERSION="2.1.17-dev"
 
 while [[ $# -gt 0 ]]; do
 	case $1 in
@@ -59,6 +49,12 @@ while [[ $# -gt 0 ]]; do
 		SKIP_SYSTEM_UPDATE=true
 		shift
 		;;
+	--system-cleanup)
+		# Opt-in: apt purge (no packages) + autoremove after essentials.
+		# Not run by default - risky on shared/production hosts with orphaned-but-in-use libs.
+		SYSTEM_CLEANUP=true
+		shift
+		;;
 	--dev)
 		USE_DEV=true
 		shift
@@ -81,27 +77,72 @@ while [[ $# -gt 0 ]]; do
 		REFRESH_DOCKER_UPDATER_ONLY=true
 		shift
 		;;
+	--install-featherpanel-command-only)
+		# Used by `feathercli install` to reuse the wrapper script below.
+		INSTALL_PANEL_COMMAND_ONLY=true
+		shift
+		;;
+	--cli-installer)
+		# Experimental: install FeatherCLI, then hand over to `feathercli install`.
+		USE_CLI_INSTALLER=true
+		shift
+		;;
 	--wings-install-only)
 		FP_COMPONENT=wings
 		FP_ACTION=install
 		FP_WINGS_SKIP_CONFIGURE=true
 		shift
 		;;
+	--quilld-install-only)
+		FP_COMPONENT=featherquilld
+		FP_ACTION=install
+		FP_QUILLD_SKIP_CONFIGURE=true
+		shift
+		;;
+	--feathertail-install-only | --proxmox-install-only)
+		FP_COMPONENT=feathertail
+		FP_ACTION=install
+		shift
+		;;
+	featherquilld | quilld)
+		# Positional shorthand for panel-generated / documented quick install (step 1 only).
+		FP_COMPONENT=featherquilld
+		FP_ACTION=install
+		FP_QUILLD_SKIP_CONFIGURE=true
+		shift
+		;;
+	feathertail | proxmox | tail)
+		FP_COMPONENT=feathertail
+		FP_ACTION=install
+		shift
+		;;
 	--help | -h)
 		echo "FeatherPanel Installer"
 		echo ""
-		echo "Usage: $0 [OPTIONS]"
+		echo "Usage: $0 [OPTIONS] [featherquilld|quilld|feathertail|proxmox]"
 		echo ""
 		echo "Options:"
 		echo "  --skip-os-check        Skip OS version compatibility checks"
-		echo "  --force-arm            Bypass ARM architecture warnings and checks"
+		echo "  --force-arm            Skip the QEMU notice on 32-bit ARM (armv7/armv6); ARM64 never needs it"
 		echo "  --skip-install-check   Skip check for existing installation"
 		echo "  --skip-virt-check      Skip virtualization compatibility checks"
-		echo "  --skip-system-update   Skip apt update and essential package installation"
+		echo "  --skip-system-update   Skip the optional apt update/upgrade prompt and essentials bootstrap"
+		echo "  --system-cleanup       Opt-in apt purge + autoremove after essentials (risky on production hosts)"
 		echo "  --refresh-docker-updater-only  Rewrite /etc/featherpanel host updater scripts only (no full install)"
+		echo "  --install-featherpanel-command-only  Install the global 'featherpanel' command only"
+		echo "  --cli-installer        EXPERIMENTAL: install FeatherCLI and run the new C# installer (feathercli install)"
+		echo "                         Same as FEATHERPANEL_EXPERIMENTAL_INSTALLER=true (e.g. curl ... | FEATHERPANEL_EXPERIMENTAL_INSTALLER=true bash)"
 		echo "  --wings-install-only   Install FeatherWings only (no setup wizard; for panel quick-setup step 1)"
+		echo "  --quilld-install-only  Install FeatherQuilld only (no setup wizard; for panel quick-setup step 1)"
+		echo "  --feathertail-install-only  Install FeatherTail only (APT on Proxmox node)"
+		echo "  featherquilld|quilld   Same as --quilld-install-only"
+		echo "  feathertail|proxmox    Same as --feathertail-install-only"
 		echo "  Env for daemons:       FP_WINGS_METHOD = apt|direct  FP_WINGS_CHANNEL = stable|nightly"
 		echo "                         FP_QUILLD_CHANNEL = stable|nightly  (FeatherQuilld is APT-only)"
+		echo "                         FP_TAIL_CHANNEL = stable|nightly  (FeatherTail is APT-only)"
+		echo "                         FP_CLI_METHOD = apt|direct  FP_CLI_CHANNEL = stable|nightly"
+		echo "                         FP_SYSTEM_UPGRADE = yes|no  (optional full apt upgrade at start; default: ask / no if non-interactive)"
+		echo "                         FP_COMPONENT=featherquilld FP_ACTION=install FP_QUILLD_SKIP_CONFIGURE=true"
 		echo "  --dev                  Use latest dev release images"
 		echo "  --dev-branch BRANCH    Use dev images for specific branch (e.g., develop, main)"
 		echo "  --dev-sha SHA          Use dev images for specific commit SHA (requires --dev-branch)"
@@ -119,7 +160,7 @@ while [[ $# -gt 0 ]]; do
 		echo "Warning: Dev releases are development builds and may be unstable."
 		echo ""
 		echo "Support (install failures / tickets):"
-		echo "  Failed installs may upload logs automatically — share those URLs in your ticket."
+		echo "  Failed installs may upload logs automatically - share those URLs in your ticket."
 		echo "  Remote shell (sshx) is only for when FeatherPanel devs ask for access in an"
 		echo "  active support ticket. See Admin → Settings → Support in the panel, or run"
 		echo "  the installer until it fails to see sshx steps in the log output."
@@ -132,6 +173,51 @@ while [[ $# -gt 0 ]]; do
 		;;
 	esac
 done
+
+# Experimental C# installer, also switchable from the environment so `curl | bash` needs no flags:
+#   curl -sSL https://get.featherpanel.com/installer.sh | FEATHERPANEL_EXPERIMENTAL_INSTALLER=true bash
+# (the variable must be on the bash side of the pipe, or exported before).
+case "$(printf '%s' "${FEATHERPANEL_EXPERIMENTAL_INSTALLER:-${FP_CLI_INSTALLER:-}}" | tr '[:upper:]' '[:lower:]')" in
+1 | true | yes | on) USE_CLI_INSTALLER=true ;;
+esac
+
+# Offer the experimental C# installer only when this is an interactive run.
+# Keep the supported Bash installer as the default and never block automation.
+if [ "$USE_CLI_INSTALLER" = false ] && { [ -t 0 ] || { [ -t 1 ] && { : </dev/tty; } 2>/dev/null; }; }; then
+	echo ""
+	echo "FeatherPanel has a new experimental C# installer."
+	echo "Would you like to try it? It may be less stable than this Bash installer."
+	printf "Use the experimental C# installer? (y/N): "
+	CLI_INSTALLER_CHOICE=""
+	if [ -t 0 ]; then
+		read -r CLI_INSTALLER_CHOICE || true
+	else
+		read -r CLI_INSTALLER_CHOICE </dev/tty || true
+	fi
+	case "$(printf '%s' "$CLI_INSTALLER_CHOICE" | tr '[:upper:]' '[:lower:]')" in
+	y | yes) USE_CLI_INSTALLER=true ;;
+	esac
+fi
+
+# Flags `feathercli install` understands, collected before load_config can change any of these variables.
+CLI_FORWARD_ARGS=()
+[ "$CLI_SKIP_OS_CHECK_SET" = true ] && CLI_FORWARD_ARGS+=(--skip-os-check)
+[ "$SKIP_INSTALL_CHECK" = true ] && CLI_FORWARD_ARGS+=(--skip-install-check)
+[ "$SKIP_VIRT_CHECK" = true ] && CLI_FORWARD_ARGS+=(--skip-virt-check)
+[ "$SKIP_SYSTEM_UPDATE" = true ] && CLI_FORWARD_ARGS+=(--skip-system-update)
+[ "$SYSTEM_CLEANUP" = true ] && CLI_FORWARD_ARGS+=(--system-cleanup)
+if [ -n "$DEV_BRANCH" ]; then
+	CLI_FORWARD_ARGS+=(--dev-branch "$DEV_BRANCH")
+elif [ "$USE_DEV" = true ]; then
+	CLI_FORWARD_ARGS+=(--dev)
+fi
+[ -n "$DEV_SHA" ] && CLI_FORWARD_ARGS+=(--dev-sha "$DEV_SHA")
+CLI_SUBCOMMAND=()
+case "${FP_COMPONENT:-}" in
+wings) CLI_SUBCOMMAND=(wings --only) ;;
+featherquilld) CLI_SUBCOMMAND=(quilld --only) ;;
+feathertail) CLI_SUBCOMMAND=(tail) ;;
+esac
 
 LOG_DIR=/var/www/featherpanel
 LOG_FILE=$LOG_DIR/install.log
@@ -249,10 +335,10 @@ support_hint() {
 	echo -e "${YELLOW}Need help?${NC} Join Discord: ${BLUE}https://discord.mythical.systems${NC}  Docs: ${BLUE}https://docs.mythical.systems${NC}"
 }
 
-# Remote shell via sshx — only for users actively in a FeatherPanel dev support ticket.
+# Remote shell via sshx - only for users actively in a FeatherPanel dev support ticket.
 show_sshx_support_hint() {
 	echo ""
-	echo -e "${RED}${BOLD}⚠️  Remote shell (sshx) — ticket-only${NC}"
+	echo -e "${RED}${BOLD}⚠️  Remote shell (sshx) - ticket-only${NC}"
 	echo -e "${YELLOW}Use this ${BOLD}only${NC}${YELLOW} if you are ${BOLD}actively talking with FeatherPanel developers right now${NC}${YELLOW} in a support ticket${NC}"
 	echo -e "${YELLOW}and they explicitly asked you to share shell access.${NC}"
 	echo -e "${RED}An sshx link gives anyone full SSH access to this server. Do not share it outside that ticket.${NC}"
@@ -486,6 +572,16 @@ ensure_docker_updater_env() {
 }
 
 setup_host_docker_updater() {
+	# FeatherCLI ships a hardened updater (bound to the Docker gateway, panel containers only,
+	# async jobs with progress and branch switching). Prefer it when available.
+	if command -v feathercli >/dev/null 2>&1 && feathercli install updater setup --help >/dev/null 2>&1; then
+		if feathercli install updater setup >>"$LOG_FILE" 2>&1; then
+			log_info "Host updater installed via FeatherCLI (panel containers only, port 9418)."
+			return 0
+		fi
+		log_warn "FeatherCLI updater setup failed; falling back to the socat updater."
+	fi
+
 	local env_file="/var/www/featherpanel/.env"
 	local updater_token=""
 	local updater_dir="/etc/featherpanel"
@@ -771,6 +867,15 @@ send_json_response "200 OK" "$body"
 EOF
 	chmod 700 "$handler_script"
 
+	# Listen on Docker's host-gateway address only (what host.docker.internal resolves to in the
+	# panel container), not on every interface.
+	local listen_opts="TCP-LISTEN:9418,reuseaddr,fork"
+	local gateway_ip
+	gateway_ip=$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}' 2>/dev/null | awk '{print $1}')
+	if [[ "$gateway_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+		listen_opts="TCP-LISTEN:9418,bind=${gateway_ip},reuseaddr,fork"
+	fi
+
 	cat <<EOF >"$service_file"
 [Unit]
 Description=FeatherPanel Docker updater host service
@@ -779,7 +884,7 @@ Requires=docker.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/socat TCP-LISTEN:9418,reuseaddr,fork EXEC:${handler_script}
+ExecStart=/usr/bin/socat ${listen_opts} EXEC:${handler_script}
 Restart=always
 RestartSec=2
 
@@ -793,7 +898,7 @@ EOF
 		return 0
 	}
 
-	log_info "Host Docker updater service is active on 127.0.0.1:9418."
+	log_info "Host Docker updater service is active on ${gateway_ip:-0.0.0.0}:9418."
 	log_info "Host updater logs: journalctl -u featherpanel-docker-updater.service -e"
 	log_info "Update runner log file: /var/www/featherpanel/install.log"
 }
@@ -1286,7 +1391,7 @@ manage_configuration() {
 		1)
 			show_config
 			echo ""
-			read -r -p "Press Enter to continue..."
+			prompt "Press Enter to continue..." __continue
 			;;
 		2)
 			configure_auto_update
@@ -1541,6 +1646,7 @@ show_source_mode_support_warning() {
 	echo -e "  ${RED}•${NC} Panel backup restore via installer"
 	echo ""
 	echo -e "${YELLOW}${BOLD}Proceed with care.${NC}"
+	echo -e "${BLUE}Tip:${NC} FeatherCli installs from source natively: ${BOLD}feathercli install${NC} → Panel → Install from source."
 	draw_hr
 }
 
@@ -1725,7 +1831,7 @@ show_main_menu() {
 	echo -e "  ${CYAN}${BOLD}[3]${NC} ${BOLD}CLI${NC} ${CYAN}Migration & Server Management${NC}"
 	echo -e "  ${YELLOW}${BOLD}[4]${NC} ${BOLD}SSL Certificates${NC} ${CYAN}Let's Encrypt Tools${NC}"
 	echo -e "  ${MAGENTA}${BOLD}[5]${NC} ${BOLD}Databases${NC} ${CYAN}Remote MySQL/MariaDB Hosts${NC}"
-	echo -e "  ${RED}${BOLD}[6]${NC} ${BOLD}Proxmox VNC Agent${NC} ${CYAN}Install on Proxmox Node${NC}"
+	echo -e "  ${RED}${BOLD}[6]${NC} ${BOLD}FeatherTail${NC} ${CYAN}Proxmox Host Agent (APT)${NC}"
 	echo -e "  ${MAGENTA}${BOLD}[7]${NC} ${BOLD}FeatherQuilld Daemon${NC} ${CYAN}WebHosting Daemon${NC}"
 	echo -e "  ${GREEN}${BOLD}[8]${NC} ${BOLD}Configuration${NC} ${CYAN}Settings & Preferences${NC}"
 	echo ""
@@ -1815,7 +1921,7 @@ show_panel_info() {
 			echo -e "${YELLOW}FeatherPanel compose file not found at ${compose_file}.${NC}"
 			echo ""
 			draw_hr
-			read -r -p "Press Enter to continue..."
+			prompt "Press Enter to continue..." __continue
 			return 0
 		fi
 
@@ -2024,7 +2130,7 @@ show_panel_info() {
 
 	echo ""
 	draw_hr
-	read -r -p "Press Enter to continue..."
+	prompt "Press Enter to continue..." __continue
 }
 
 manage_panel_firewall() {
@@ -2142,7 +2248,7 @@ manage_panel_firewall() {
 
 	echo ""
 	draw_hr
-	read -r -p "Press Enter to continue..."
+	prompt "Press Enter to continue..." __continue
 }
 
 show_backup_menu() {
@@ -2290,7 +2396,7 @@ detect_reverse_proxy_has_ssl() {
 prompt_reverse_proxy_domain() {
 	local detected="$1"
 	local __varname="$2"
-	# IMPORTANT: do not name this local "domain" — printf -v would clobber the wrong scope.
+	# IMPORTANT: do not name this local "domain" - printf -v would clobber the wrong scope.
 	local entered=""
 
 	if [ -n "$detected" ]; then
@@ -2499,7 +2605,7 @@ show_wings_menu() {
 	echo -e "     ${BLUE}→ Removes Wings binary and data (optional)${NC}"
 	echo ""
 	echo -e "  ${YELLOW}${BOLD}[3]${NC} ${BOLD}Update Wings${NC}"
-	echo -e "     ${GREEN}→ APT (recommended): ${BOLD}apt upgrade${NC}${GREEN} — clean, supports stable ↔ nightly switches${NC}"
+	echo -e "     ${GREEN}→ APT (recommended): ${BOLD}apt upgrade${NC}${GREEN} - clean, supports stable ↔ nightly switches${NC}"
 	echo -e "     ${BLUE}→ Direct installs: download latest binary and restart${NC}"
 	echo ""
 	echo -e "  ${CYAN}${BOLD}[4]${NC} ${BOLD}Backup Manager${NC}"
@@ -2631,32 +2737,90 @@ show_access_method_menu() {
 	echo -e "  ${GREEN}[1]${NC} ${BOLD}Cloudflare Tunnel${NC} ${BLUE}(HTTPS via Cloudflare, no port forwarding)${NC}"
 	echo -e "  ${BLUE}[2]${NC} ${BOLD}Nginx Reverse Proxy${NC} ${BLUE}(Traditional reverse proxy)${NC}"
 	echo -e "  ${YELLOW}[3]${NC} ${BOLD}Apache2 Reverse Proxy${NC} ${BLUE}(Traditional reverse proxy)${NC}"
-	echo -e "  ${CYAN}[4]${NC} ${BOLD}Direct Access${NC} ${BLUE}(Home hosting / no domain – use http://YOUR_IP:${panel_port})${NC}"
+	echo -e "  ${CYAN}[4]${NC} ${BOLD}Direct Access${NC} ${BLUE}(Home hosting / no domain - use http://YOUR_IP:${panel_port})${NC}"
 	echo -e "     ${BLUE}→ No domain or SSL needed; ideal for local network or testing${NC}"
 	draw_hr
 }
 
-# Ensure system is ready: update packages, upgrade, install sudo/curl and essentials
-# Uses apt-get directly (we run as root); run early after OS check passes
+# Ensure system is ready: optional full apt upgrade (prompted), then essentials.
+# Uses apt-get directly (we run as root); run early after OS check passes.
+# Never force a full upgrade - ask first (Docker package updates can restart services / drop the host briefly).
 ensure_system_ready() {
 	if [ "$SKIP_SYSTEM_UPDATE" = true ]; then
 		log_warn "System update skipped via --skip-system-update flag"
+		log_warn "Please keep this host patched yourself ('apt update && apt upgrade -y') - new CVEs land every week."
 		return 0
 	fi
 
-	log_info "Updating package lists and ensuring essential packages (sudo, curl) are installed..."
-
-	# Avoid any interactive prompts (can hang when script is piped or in CI)
+	# Avoid interactive apt prompts during install/upgrade (can hang when piped or in CI)
 	export DEBIAN_FRONTEND=noninteractive
 	export APT_LISTCHANGES_FRONTEND=none
 
-	# We run as root - use apt-get directly (may not exist on minimal systems)
-	if ! apt-get update -qq >>"$LOG_FILE" 2>&1; then
-		log_error "Failed to update package lists. Check $LOG_FILE for details."
-		return 1
+	local run_full_upgrade="no"
+	local env_upgrade
+	env_upgrade="$(printf '%s' "${FP_SYSTEM_UPGRADE:-}" | tr '[:upper:]' '[:lower:]')"
+
+	case "$env_upgrade" in
+	yes | y | true | 1) run_full_upgrade="yes" ;;
+	no | n | false | 0) run_full_upgrade="no" ;;
+	*)
+		# curl | bash leaves stdin on the pipe; prompt() reads from /dev/tty in that case.
+		if [ -t 0 ] || { [ -t 1 ] && [ -r /dev/tty ]; }; then
+			echo ""
+			draw_hr
+			echo -e "${BOLD}${RED}PLEASE UPDATE YOUR SYSTEM PACKAGES${NC}"
+			draw_hr
+			echo -e "${BOLD}New CVEs are being published for Linux, OpenSSL, glibc, sudo, Docker and friends almost every week.${NC}"
+			echo -e "An outdated host is the easiest way in for an attacker, no matter how secure FeatherPanel itself is."
+			echo -e "${GREEN}${BOLD}We strongly recommend updating now, before installing or updating anything.${NC}"
+			echo ""
+			echo -e "${YELLOW}Heads-up:${NC} if a Docker, kernel or systemd update is pending, the upgrade may restart"
+			echo -e "Docker/containers or briefly interrupt the server. A reboot may be needed for kernel fixes."
+			echo ""
+			echo -e "${CYAN}Command that will run:${NC} ${BOLD}apt update && apt upgrade -y${NC}"
+			echo ""
+			upgrade_choice=""
+			prompt "${BOLD}Update system packages now? (strongly recommended)${NC} ${BLUE}(Y/n)${NC}: " upgrade_choice
+			if [[ "$upgrade_choice" =~ ^[nN] ]]; then
+				echo ""
+				echo -e "${RED}${BOLD}Are you sure?${NC} ${RED}Skipping updates leaves known, public vulnerabilities on this server.${NC}"
+				upgrade_choice=""
+				prompt "${BOLD}Pretty please - update now?${NC} ${BLUE}(Y/n)${NC}: " upgrade_choice
+			fi
+			if [[ "$upgrade_choice" =~ ^[nN] ]]; then
+				run_full_upgrade="no"
+			else
+				run_full_upgrade="yes"
+			fi
+		else
+			# No terminal at all (CI / automation): never force a full upgrade without consent.
+			log_info "Non-interactive session - skipping full apt upgrade (set FP_SYSTEM_UPGRADE=yes to enable)."
+			run_full_upgrade="no"
+		fi
+		;;
+	esac
+
+	if [ "$run_full_upgrade" = "yes" ]; then
+		log_step "Running apt update && apt upgrade -y (optional system update)..."
+		if ! apt-get update >>"$LOG_FILE" 2>&1; then
+			log_error "Failed to update package lists. Check $LOG_FILE for details."
+			return 1
+		fi
+		if ! apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" >>"$LOG_FILE" 2>&1; then
+			log_warn "Full apt upgrade reported issues - check $LOG_FILE. Continuing with essentials..."
+		else
+			log_success "System packages updated (apt upgrade)."
+		fi
+	else
+		log_warn "System packages were NOT upgraded. Please run 'apt update && apt upgrade -y' as soon as you can - new CVEs land every week."
+		log_info "Refreshing package lists only..."
+		if ! apt-get update -qq >>"$LOG_FILE" 2>&1; then
+			log_error "Failed to update package lists. Check $LOG_FILE for details."
+			return 1
+		fi
 	fi
 
-	# Install essential packages only (no full upgrade - upgrade can hang on prompts or take extremely long)
+	log_info "Ensuring essential packages (curl, ca-certificates, gnupg) are installed..."
 	ESSENTIAL_PACKAGES="curl ca-certificates apt-transport-https gnupg"
 	for pkg in $ESSENTIAL_PACKAGES; do
 		if ! dpkg -s "$pkg" >/dev/null 2>&1; then
@@ -2666,8 +2830,14 @@ ensure_system_ready() {
 		fi
 	done
 
-	log_success "Package lists updated and essential packages ready."
-	log_info "To upgrade all system packages later (optional): apt update && DEBIAN_FRONTEND=noninteractive apt upgrade -y"
+	log_success "Package lists ready and essential packages installed."
+
+	if [ "$SYSTEM_CLEANUP" = true ]; then
+		log_warn "Running opt-in system cleanup (apt purge + autoremove)..."
+		apt-get purge -y >>"$LOG_FILE" 2>&1 || true
+		apt-get autoremove -y >>"$LOG_FILE" 2>&1 || true
+		log_info "System cleanup finished."
+	fi
 }
 
 # Function to check if a package is installed and install it if not
@@ -2799,10 +2969,10 @@ prompt() {
 	local __varname="$2"
 	local __input=""
 	if [ -t 0 ]; then
-		read -r -p "$message" __input
-	else
+		read -r -p "$message" __input || true
+	elif [ -r /dev/tty ]; then
 		# Read from the real terminal
-		read -r -p "$message" __input </dev/tty
+		read -r -p "$message" __input </dev/tty || true
 	fi
 	printf -v "$__varname" '%s' "$__input"
 }
@@ -2812,11 +2982,11 @@ prompt_secret() {
 	local __varname="$2"
 	local __input=""
 	if [ -t 0 ]; then
-		read -r -s -p "$message" __input
+		read -r -s -p "$message" __input || true
 		echo
-	else
+	elif [ -r /dev/tty ]; then
 		# Read from the real terminal
-		read -r -s -p "$message" __input </dev/tty
+		read -r -s -p "$message" __input </dev/tty || true
 		echo
 	fi
 	printf -v "$__varname" '%s' "$__input"
@@ -3162,6 +3332,36 @@ setup_cloudflare_tunnel_full_auto() {
 	log_success "Cloudflare settings saved."
 }
 
+# True when the systemd unit already embeds this tunnel token (reinstall / same token).
+cloudflared_service_has_token() {
+	local token="$1"
+	local unit="/etc/systemd/system/cloudflared.service"
+	[ -n "$token" ] || return 1
+	[ -f "$unit" ] || return 1
+	grep -Fq -- "--token ${token}" "$unit" 2>/dev/null
+}
+
+# cloudflared refuses a second `service install` if any unit file remains.
+# Uninstall first (and clean leftovers) so reinstalls / token swaps succeed.
+ensure_cloudflared_service_ready_for_install() {
+	local unit="/etc/systemd/system/cloudflared.service"
+	if [ ! -f "$unit" ] && [ ! -f /etc/systemd/system/cloudflared-update.service ] && [ ! -f /etc/systemd/system/cloudflared-update.timer ]; then
+		return 0
+	fi
+
+	log_info "Existing cloudflared systemd service detected; replacing it for the new tunnel token..."
+	systemctl stop cloudflared cloudflared-update.service cloudflared-update.timer >>"$LOG_FILE" 2>&1 || true
+	if command -v cloudflared >/dev/null 2>&1; then
+		cloudflared service uninstall >>"$LOG_FILE" 2>&1 || true
+	fi
+	# Leftover units after a partial uninstall still block `service install`.
+	rm -f /etc/systemd/system/cloudflared.service \
+		/etc/systemd/system/cloudflared-update.service \
+		/etc/systemd/system/cloudflared-update.timer
+	rm -rf /etc/systemd/system/cloudflared.service.d
+	systemctl daemon-reload >>"$LOG_FILE" 2>&1 || true
+}
+
 setup_cloudflare_tunnel_client() {
 	if [ -z "$CF_TUNNEL_TOKEN" ]; then
 		log_info "Skipping Cloudflare Tunnel setup as no token was provided or generated."
@@ -3176,12 +3376,26 @@ setup_cloudflare_tunnel_client() {
 		return 1
 	fi
 
-	# Register token with systemd so the tunnel starts on boot (same as: cloudflared service install <token>).
-	if ! run_with_spinner "Configuring cloudflared systemd service" "Cloudflare Tunnel service is installed and running." \
-		cloudflared service install "$CF_TUNNEL_TOKEN"; then
-		log_error "cloudflared service install failed. Check $LOG_FILE"
-		log_info "You can run the tunnel manually with: cloudflared tunnel run --token '<your-token>'"
-		return 1
+	# Same token already registered: keep the running service (idempotent reinstall).
+	if cloudflared_service_has_token "$CF_TUNNEL_TOKEN"; then
+		log_info "cloudflared systemd service already uses this tunnel token; ensuring it is enabled and running."
+		systemctl enable cloudflared >>"$LOG_FILE" 2>&1 || true
+		systemctl restart cloudflared >>"$LOG_FILE" 2>&1 || true
+		if systemctl is-active --quiet cloudflared; then
+			log_success "Cloudflare Tunnel service is installed and running."
+		else
+			log_error "cloudflared service is present but not running. Check: systemctl status cloudflared"
+			return 1
+		fi
+	else
+		ensure_cloudflared_service_ready_for_install
+		# Register token with systemd so the tunnel starts on boot (same as: cloudflared service install <token>).
+		if ! run_with_spinner "Configuring cloudflared systemd service" "Cloudflare Tunnel service is installed and running." \
+			cloudflared service install "$CF_TUNNEL_TOKEN"; then
+			log_error "cloudflared service install failed. Check $LOG_FILE"
+			log_info "You can run the tunnel manually with: cloudflared tunnel run --token '<your-token>'"
+			return 1
+		fi
 	fi
 
 	log_info "Cloudflare Tunnel uses the system cloudflared service (systemctl status cloudflared)."
@@ -3195,7 +3409,7 @@ setup_cloudflare_tunnel_client() {
 	fi
 }
 
-# MythicalSystems APT repository (FeatherWings / FeatherQuilld packages)
+# MythicalSystems APT repository (FeatherWings / FeatherQuilld / FeatherTail / FeatherCli packages)
 mythicalsystems_apt_supported() {
 	command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1
 }
@@ -3206,30 +3420,62 @@ mythicalsystems_apt_package_installed() {
 }
 
 setup_mythicalsystems_apt_repo() {
-	log_step "Configuring MythicalSystems APT repository..."
-
 	if ! mythicalsystems_apt_supported; then
 		log_error "APT repository installs require Debian/Ubuntu (apt-get + dpkg)."
 		return 1
 	fi
 
-	apt-get install -y ca-certificates curl gnupg >>"$LOG_FILE" 2>&1
-	install -d -m 0755 /etc/apt/keyrings
-
-	if ! curl -fsSL https://apt.mythicalsystems.org/repository/keys/public.gpg |
-		gpg --dearmor -o /etc/apt/keyrings/mythicalsystems.gpg 2>>"$LOG_FILE"; then
-		log_error "Failed to import MythicalSystems APT GPG key."
+	local repo="https://apt.mythicalsystems.org/repository/MythicalSystems/"
+	local keyring="/etc/apt/keyrings/mythicalsystems.gpg"
+	local list="/etc/apt/sources.list.d/mythicalsystems.list"
+	local target_format="\$(REPO_URI) \$(RELEASE) \$(COMPONENT) \$(IDENTIFIER) \$(ARCHITECTURE)"
+	local arch targets source repo_configured=false
+	if ! arch="$(dpkg --print-architecture 2>>"$LOG_FILE")" ||
+		! targets="$(apt-get indextargets --no-release-info --format "$target_format" 2>>"$LOG_FILE")"; then
+		log_error "Could not read the APT configuration. See $LOG_FILE."
 		return 1
 	fi
-	chmod a+r /etc/apt/keyrings/mythicalsystems.gpg
+	source="deb [arch=${arch} signed-by=${keyring}] ${repo} stable main"
+	if grep -Fxq -e "$repo stable main Packages $arch" -e "http${repo#https} stable main Packages $arch" <<<"$targets"; then
+		repo_configured=true
+	fi
 
-	local arch
-	arch="$(dpkg --print-architecture)"
-	echo "deb [arch=${arch} signed-by=/etc/apt/keyrings/mythicalsystems.gpg] https://apt.mythicalsystems.org/repository/MythicalSystems/ stable main" \
-		>/etc/apt/sources.list.d/mythicalsystems.list
+	if [ "$repo_configured" = true ]; then
+		log_info "Using the existing MythicalSystems APT repository."
+	else
+		log_step "Configuring MythicalSystems APT repository..."
+	fi
+
+	if [ ! -s "$keyring" ] && { [ "$repo_configured" = false ] || grep -Fxq "$source" "$list" 2>/dev/null; }; then
+		if ! (
+			set -o pipefail
+			apt-get install -y ca-certificates curl gnupg &&
+				install -d -m 0755 /etc/apt/keyrings || exit 1
+			tmp_keyring="$(mktemp "${keyring}.XXXXXX")" || exit 1
+			trap 'rm -f -- "$tmp_keyring"' EXIT
+			curl -fsSL https://apt.mythicalsystems.org/repository/keys/public.gpg |
+				gpg --batch --dearmor >"$tmp_keyring" &&
+				chmod 0644 "$tmp_keyring" &&
+				mv -fT -- "$tmp_keyring" "$keyring"
+		) >>"$LOG_FILE" 2>&1; then
+			log_error "Failed to import the MythicalSystems APT key. See $LOG_FILE."
+			return 1
+		fi
+	fi
+
+	if [ "$repo_configured" = false ] && ! (
+		tmp_list="$(mktemp "${list}.XXXXXX")" || exit 1
+		trap 'rm -f -- "$tmp_list"' EXIT
+		printf '%s\n' "$source" >"$tmp_list" &&
+			chmod 0644 "$tmp_list" &&
+			mv -fT -- "$tmp_list" "$list"
+	) >>"$LOG_FILE" 2>&1; then
+		log_error "Failed to write the MythicalSystems APT source. See $LOG_FILE."
+		return 1
+	fi
 
 	if ! apt-get update -qq >>"$LOG_FILE" 2>&1; then
-		log_error "Failed to refresh APT after adding MythicalSystems repository."
+		log_error "Failed to refresh APT. See $LOG_FILE."
 		return 1
 	fi
 
@@ -3265,7 +3511,7 @@ prompt_daemon_install_method() {
 
 	if [ "$force_apt_only" = "apt_only" ]; then
 		if [ "$method" = "direct" ]; then
-			log_warn "${component_label} only supports APT installs — ignoring direct method override."
+			log_warn "${component_label} only supports APT installs - ignoring direct method override."
 		fi
 		method="apt"
 		if [ "$apt_ok" != true ]; then
@@ -3294,11 +3540,11 @@ prompt_daemon_install_method() {
 			echo ""
 			echo -e "${BOLD}${CYAN}${component_label} install method${NC}"
 			if [ "$apt_ok" = true ]; then
-				echo -e "  ${GREEN}${BOLD}We strongly recommend APT${NC}${GREEN} — cleaner upgrades, package-managed systemd,${NC}"
+				echo -e "  ${GREEN}${BOLD}We strongly recommend APT${NC}${GREEN} - cleaner upgrades, package-managed systemd,${NC}"
 				echo -e "  ${GREEN}and easy migration between stable/nightly (or from a direct install).${NC}"
 				echo ""
 				echo -e "  ${GREEN}[1]${NC} ${BOLD}APT repository${NC} ${GREEN}(recommended)${NC}"
-				echo -e "  ${YELLOW}[2]${NC} ${BOLD}Direct binary${NC} ${CYAN}(GitHub download — manual updates)${NC}"
+				echo -e "  ${YELLOW}[2]${NC} ${BOLD}Direct binary${NC} ${CYAN}(GitHub download - manual updates)${NC}"
 				method_choice=""
 				prompt "${BOLD}Select method${NC} ${BLUE}(1 recommended / 2)${NC}: " method_choice
 				case "$method_choice" in
@@ -3306,7 +3552,7 @@ prompt_daemon_install_method() {
 				*) method="apt" ;;
 				esac
 			else
-				log_info "APT is not available on this OS — using direct binary install."
+				log_info "APT is not available on this OS - using direct binary install."
 				method="direct"
 			fi
 		fi
@@ -4038,7 +4284,7 @@ show_featherquilld_menu() {
 	echo -e "     ${BLUE}→ Stops and removes the APT package and optional data${NC}"
 	echo ""
 	echo -e "  ${YELLOW}${BOLD}[3]${NC} ${BOLD}Update FeatherQuilld${NC}"
-	echo -e "     ${GREEN}→ ${BOLD}apt upgrade${NC}${GREEN} — clean updates, supports stable ↔ nightly switches${NC}"
+	echo -e "     ${GREEN}→ ${BOLD}apt upgrade${NC}${GREEN} - clean updates, supports stable ↔ nightly switches${NC}"
 	echo ""
 	draw_hr
 }
@@ -4201,7 +4447,7 @@ update_featherquilld() {
 
 	# Legacy direct installs: migrate onto the APT package, then upgrade.
 	if [ -z "$apt_pkg" ]; then
-		log_warn "Direct binary install detected. FeatherQuilld is APT-only — migrating to the APT package..."
+		log_warn "Direct binary install detected. FeatherQuilld is APT-only - migrating to the APT package..."
 		DAEMON_APT_CHANNEL="stable"
 		if [ "${PREFER_DEV:-no}" = "yes" ]; then
 			DAEMON_APT_CHANNEL="nightly"
@@ -4228,69 +4474,315 @@ update_featherquilld() {
 	log_success "FeatherQuilld daemon updated successfully (APT: ${apt_pkg})."
 }
 
-install_proxmox_vnc_agent() {
-	log_step "Installing Proxmox VNC Agent files..."
-
+show_feathertail_menu() {
 	if [ -t 1 ]; then clear; fi
 	print_banner
 	draw_hr
-	echo -e "${BOLD}${CYAN}Proxmox VNC Agent Installation${NC}"
+	print_centered "FeatherTail (Proxmox Host Agent)" "$CYAN"
 	draw_hr
 	echo ""
-	echo -e "${YELLOW}This installer should be run on the Proxmox node you want to integrate with FeatherPanel.${NC}"
+	echo -e "  ${GREEN}${BOLD}[1]${NC} ${BOLD}Install FeatherTail${NC}"
+	echo -e "     ${GREEN}→ ${BOLD}APT only${NC}${GREEN} via MythicalSystems repo (stable or nightly)${NC}"
+	echo -e "     ${BLUE}→ Requires Proxmox VE (${BOLD}pve-manager${NC}${BLUE}) - run on the Proxmox node${NC}"
+	echo -e "     ${BLUE}→ DHCP + Proxmox API agent; installs noVNC helper assets on start${NC}"
 	echo ""
-	confirm_node=""
-	prompt "${BOLD}Are you on the proxmox node right now that you want to setup FeatherPanel with?${NC} ${BLUE}(This will add additional vnc files for PVE token forwarding, it is completely safe) (y/n)${NC}: " confirm_node
+	echo -e "  ${RED}${BOLD}[2]${NC} ${BOLD}Uninstall FeatherTail${NC}"
+	echo -e "     ${YELLOW}⚠️  WARNING: This will remove FeatherTail and optionally its configuration${NC}"
+	echo ""
+	echo -e "  ${YELLOW}${BOLD}[3]${NC} ${BOLD}Update FeatherTail${NC}"
+	echo -e "     ${GREEN}→ ${BOLD}apt upgrade${NC}${GREEN} - supports stable ↔ nightly switches${NC}"
+	echo ""
+	draw_hr
+}
 
-	if [[ ! "$confirm_node" =~ ^[yY]$ ]]; then
-		log_warn "Installation cancelled. Please run this on your Proxmox node when ready."
+feathertail_apt_package_name() {
+	if mythicalsystems_apt_package_installed feathertail-dev; then
+		echo "feathertail-dev"
+	elif mythicalsystems_apt_package_installed feathertail; then
+		echo "feathertail"
+	else
+		echo ""
+	fi
+}
+
+feathertail_is_installed() {
+	[ -x /usr/local/bin/feathertail ] ||
+		command -v feathertail >/dev/null 2>&1 ||
+		[ -n "$(feathertail_apt_package_name)" ]
+}
+
+feathertail_require_proxmox_host() {
+	if [ -d /etc/pve ] && { [ -x /usr/bin/pvesh ] || [ -x /bin/pvesh ] || command -v pveversion >/dev/null 2>&1; }; then
+		return 0
+	fi
+	if mythicalsystems_apt_supported && dpkg-query -W -f='${Status}' pve-manager 2>/dev/null | grep -q "install ok installed"; then
+		return 0
+	fi
+	log_error "FeatherTail must be installed on a Proxmox VE node (pve-manager / /etc/pve missing)."
+	log_info "Run this installer on the Proxmox host itself, not inside a guest VM."
+	return 1
+}
+
+# Write / merge panel-issued FeatherTail token (+ optional bind) into feathertail.toml.
+configure_feathertail_from_panel_env() {
+	local cfg="/etc/feathertail/feathertail.toml"
+	local token="${FP_TAIL_TOKEN:-}"
+	local bind="${FP_TAIL_BIND:-0.0.0.0:8686}"
+
+	mkdir -p /etc/feathertail /var/lib/feathertail
+
+	if [ -z "$token" ]; then
 		return 0
 	fi
 
-	if [ ! -d /usr/share/novnc-pve ]; then
-		log_warn "Proxmox noVNC path /usr/share/novnc-pve was not found."
-		log_warn "This does not look like a standard Proxmox node, continuing anyway by request."
+	if [ ! -f "$cfg" ]; then
+		cat >"$cfg" <<EOF
+[daemon]
+name = "feathertail-proxmox"
+poll_interval_secs = 15
+log_level = "info"
+
+[proxmox]
+pvesh_bin = "pvesh"
+pct_bin = "pct"
+
+[api]
+bind = "${bind}"
+
+[auth]
+api_token = "${token}"
+
+[dhcp]
+enabled = false
+bind = "0.0.0.0:67"
+server_ip = "10.0.0.1"
+lease_time_secs = 86400
+database_path = "/var/lib/feathertail/dhcp.sqlite3"
+firewall_mode = "off"
+firewall_allow_macs = []
+firewall_deny_macs = []
+firewall_allow_vmids = []
+firewall_deny_vmids = []
+EOF
+	else
+		if grep -qE '^[[:space:]]*api_token[[:space:]]*=' "$cfg"; then
+			sed -i "s|^[[:space:]]*api_token[[:space:]]*=.*|api_token = \"${token}\"|" "$cfg"
+		else
+			printf '\n[auth]\napi_token = "%s"\n' "$token" >>"$cfg"
+		fi
+		if [ -n "${FP_TAIL_BIND:-}" ]; then
+			if grep -qE '^[[:space:]]*bind[[:space:]]*=' "$cfg"; then
+				# First bind= is under [api] in the packaged template.
+				sed -i "0,/^[[:space:]]*bind[[:space:]]*=.*/s|^[[:space:]]*bind[[:space:]]*=.*|bind = \"${bind}\"|" "$cfg"
+			fi
+		fi
 	fi
 
-	install_packages curl unzip
+	log_success "FeatherTail token configured from panel (FP_TAIL_TOKEN)."
+}
 
-	local tmp_zip="/tmp/featherpanel-vnc-agent.zip"
-	local tmp_dir="/tmp/FeatherPanel-VNC-main"
+install_feathertail_apt() {
+	local pkg="feathertail"
+	if [ "${DAEMON_APT_CHANNEL:-stable}" = "nightly" ]; then
+		pkg="feathertail-dev"
+	fi
 
-	if ! run_with_spinner "Downloading Proxmox VNC agent package" "Proxmox VNC agent package downloaded." \
-		curl -fsSL -o "$tmp_zip" "https://github.com/MythicalLTD/FeatherPanel-VNC/archive/refs/heads/main.zip"; then
+	if ! setup_mythicalsystems_apt_repo; then
 		return 1
 	fi
 
-	rm -rf "$tmp_dir"
-	if ! run_with_spinner "Extracting Proxmox VNC agent package" "Proxmox VNC agent package extracted." \
-		unzip -o "$tmp_zip" -d /tmp; then
+	systemctl stop feathertail >/dev/null 2>&1 || true
+	rm -f /etc/systemd/system/feathertail.service
+	systemctl daemon-reload >/dev/null 2>&1 || true
+
+	mkdir -p /etc/feathertail /var/lib/feathertail
+
+	log_info "Installing APT package: ${pkg}"
+	if ! apt-get install -y "$pkg" >>"$LOG_FILE" 2>&1; then
+		log_error "Failed to install ${pkg} from MythicalSystems APT repository."
+		log_info "FeatherTail Depends on pve-manager - confirm Proxmox apt repos are enabled on this host."
 		return 1
 	fi
 
-	if [ ! -d "$tmp_dir/usr/share/novnc-pve" ]; then
-		log_error "Expected files not found in extracted package: $tmp_dir/usr/share/novnc-pve"
+	configure_feathertail_from_panel_env
+
+	systemctl enable feathertail >/dev/null 2>&1 || true
+	systemctl restart feathertail >/dev/null 2>&1 || systemctl start feathertail >/dev/null 2>&1 || true
+	log_success "Installed ${pkg} via APT."
+}
+
+install_feathertail() {
+	log_step "Installing FeatherTail Proxmox host agent..."
+
+	local skip_confirm=false
+	case "$(printf '%s' "${FP_TAIL_SKIP_CONFIRM:-}" | tr '[:upper:]' '[:lower:]')" in
+	1 | yes | y | true) skip_confirm=true ;;
+	esac
+	if [ ! -t 0 ] || [ ! -t 1 ]; then
+		skip_confirm=true
+	fi
+
+	if [ "$skip_confirm" != true ]; then
+		if [ -t 1 ]; then clear; fi
+		print_banner
+		draw_hr
+		echo -e "${BOLD}${CYAN}FeatherTail Installation${NC}"
+		draw_hr
+		echo ""
+		echo -e "${YELLOW}This must be run on the Proxmox node you want to integrate with FeatherPanel.${NC}"
+		echo -e "${BLUE}Install method: ${BOLD}APT only${NC}${BLUE} (package Depends on pve-manager).${NC}"
+		echo ""
+		confirm_node=""
+		prompt "${BOLD}Are you on the Proxmox node right now?${NC} ${BLUE}(y/n)${NC}: " confirm_node
+		if [[ ! "$confirm_node" =~ ^[yY]$ ]]; then
+			log_warn "Installation cancelled. Please run this on your Proxmox node when ready."
+			return 0
+		fi
+	else
+		log_info "Skipping interactive Proxmox confirm (FP_TAIL_SKIP_CONFIRM / non-interactive)."
+	fi
+
+	if ! feathertail_require_proxmox_host; then
 		return 1
 	fi
 
-	mkdir -p /usr/share/novnc-pve
-	if ! run_with_spinner "Installing Proxmox VNC forwarding files" "Proxmox VNC forwarding files installed." \
-		bash -c "cp -r '$tmp_dir/usr/share/novnc-pve/'* /usr/share/novnc-pve/"; then
+	# FeatherTail is APT-only (no direct GitHub binary installs).
+	if ! prompt_daemon_install_method "FeatherTail" "FP_TAIL_METHOD" "FP_TAIL_CHANNEL" "apt_only"; then
 		return 1
 	fi
 
-	rm -f "$tmp_zip"
-	rm -rf "$tmp_dir"
+	if ! install_feathertail_apt; then
+		return 1
+	fi
 
-	log_success "Proxmox VNC agent installation completed."
-	log_info "If your Proxmox web UI is open, refresh the page to load updated noVNC assets."
+	log_success "FeatherTail installed successfully."
+	if [ -n "${FP_TAIL_TOKEN:-}" ]; then
+		log_info "Panel token applied to /etc/feathertail/feathertail.toml"
+	else
+		log_info "Edit /etc/feathertail/feathertail.toml (set api_token), then:"
+	fi
+	log_info "  systemctl status feathertail"
+	log_info "  journalctl -u feathertail -f"
+}
+
+uninstall_feathertail() {
+	log_step "Uninstalling FeatherTail..."
+
+	local apt_pkg
+	apt_pkg="$(feathertail_apt_package_name)"
+
+	systemctl stop feathertail >/dev/null 2>&1 || true
+	systemctl disable feathertail >/dev/null 2>&1 || true
+
+	if [ -n "$apt_pkg" ]; then
+		log_info "Removing APT package: ${apt_pkg}"
+		apt-get remove -y "$apt_pkg" >>"$LOG_FILE" 2>&1 || true
+		apt-get purge -y "$apt_pkg" >>"$LOG_FILE" 2>&1 || true
+	fi
+
+	rm -f /etc/systemd/system/feathertail.service
+	systemctl daemon-reload
+	rm -f /usr/local/bin/feathertail
+
+	remove_config="n"
+	prompt "Remove FeatherTail configuration (/etc/feathertail)? (y/n): " remove_config
+	if [[ "$remove_config" =~ ^[yY]$ ]]; then
+		rm -rf /etc/feathertail
+	fi
+
+	remove_data="n"
+	prompt "Remove FeatherTail data (/var/lib/feathertail)? (y/n): " remove_data
+	if [[ "$remove_data" =~ ^[yY]$ ]]; then
+		rm -rf /var/lib/feathertail
+	fi
+
+	log_success "FeatherTail uninstalled successfully."
+}
+
+update_feathertail() {
+	log_step "Updating FeatherTail..."
+	if ! feathertail_is_installed; then
+		log_error "FeatherTail is not installed. Please install it first."
+		return 1
+	fi
+
+	if ! mythicalsystems_apt_supported; then
+		log_error "FeatherTail updates are APT-only and require Debian/Ubuntu with apt-get."
+		return 1
+	fi
+
+	if ! feathertail_require_proxmox_host; then
+		return 1
+	fi
+
+	local apt_pkg
+	apt_pkg="$(feathertail_apt_package_name)"
+
+	if [ -z "$apt_pkg" ]; then
+		log_warn "Legacy/direct binary install detected. Migrating to the APT package..."
+		DAEMON_APT_CHANNEL="stable"
+		if [ "${PREFER_DEV:-no}" = "yes" ]; then
+			DAEMON_APT_CHANNEL="nightly"
+		fi
+		if ! install_feathertail_apt; then
+			return 1
+		fi
+		log_success "FeatherTail migrated to APT and updated successfully."
+		return 0
+	fi
+
+	log_info "Updating via APT package: ${apt_pkg}"
+	if ! setup_mythicalsystems_apt_repo; then
+		return 1
+	fi
+	if ! apt-get install --only-upgrade -y "$apt_pkg" >>"$LOG_FILE" 2>&1; then
+		apt-get install -y "$apt_pkg" >>"$LOG_FILE" 2>&1 || {
+			log_error "Failed to upgrade ${apt_pkg}."
+			return 1
+		}
+	fi
+	systemctl restart feathertail >/dev/null 2>&1 || systemctl start feathertail >/dev/null 2>&1 || true
+	log_success "FeatherTail updated successfully (APT: ${apt_pkg})."
 }
 
 # CLI installation functions
-install_feathercli() {
-	log_step "Installing FeatherPanel CLI..."
+feathercli_apt_package_name() {
+	if mythicalsystems_apt_package_installed feathercli-dev; then
+		echo "feathercli-dev"
+	elif mythicalsystems_apt_package_installed feathercli; then
+		echo "feathercli"
+	else
+		echo ""
+	fi
+}
 
-	# Detect architecture like Wings does
+install_feathercli_apt() {
+	local pkg="feathercli"
+	if [ "${DAEMON_APT_CHANNEL:-stable}" = "nightly" ]; then
+		pkg="feathercli-dev"
+	fi
+
+	if ! setup_mythicalsystems_apt_repo; then
+		return 1
+	fi
+
+	log_info "Installing APT package: ${pkg}"
+	if ! apt-get install -y "$pkg" >>"$LOG_FILE" 2>&1; then
+		log_error "Failed to install ${pkg} from MythicalSystems APT repository."
+		return 1
+	fi
+
+	log_success "Installed ${pkg} via APT."
+}
+
+install_feathercli_direct() {
+	local release="latest/download" name="feathercli"
+	if [ "${1:-stable}" = "nightly" ]; then
+		release="download/featherpanel-nightly"
+		name="feathercli-dev"
+	fi
+	log_step "Installing FeatherPanel CLI from GitHub release..."
+
 	ARCH=$(uname -m)
 	case "$ARCH" in
 	x86_64)
@@ -4311,37 +4803,48 @@ install_feathercli() {
 
 	log_info "Detected architecture: $ARCH ($ARCH_NAME)"
 
-	# Download using the correct format: feathercli-linux-{arch}
-	BINARY_NAME="feathercli-linux-${ARCH_NAME}"
-	DOWNLOAD_URL="https://github.com/MythicalLTD/FeatherPanel-CLI/releases/latest/download/${BINARY_NAME}"
+	local binary_name="feathercli-linux-${ARCH_NAME}"
+	local url="https://github.com/mythicalltd/featherpanel/releases/${release}/${binary_name}"
+	local target="/usr/local/bin/${name}"
 
-	log_info "Downloading: ${BINARY_NAME}"
-	if curl -L -f -o /usr/local/bin/feathercli "$DOWNLOAD_URL" 2>>"$LOG_FILE"; then
-		# Check if the downloaded file is actually a binary (not HTML error page)
-		if file /usr/local/bin/feathercli 2>/dev/null | grep -qE "(ELF|executable|binary)"; then
-			log_success "Downloaded CLI binary: ${BINARY_NAME}"
-		else
-			log_error "Downloaded file doesn't appear to be a binary."
-			rm -f /usr/local/bin/feathercli
-			log_error "Failed to download FeatherPanel CLI binary."
-			log_info "Please check the GitHub releases page for available binaries:"
-			log_info "https://github.com/MythicalLTD/FeatherPanel-CLI/releases"
-			return 1
-		fi
-	else
-		log_error "Failed to download FeatherPanel CLI binary."
-		log_info "Please check the GitHub releases page for available binaries:"
-		log_info "https://github.com/MythicalLTD/FeatherPanel-CLI/releases"
+	log_info "Downloading: ${binary_name} (${name})"
+	if ! (
+		tmp_binary="$(mktemp "${target}.XXXXXX")" || exit 1
+		trap 'rm -f -- "$tmp_binary"' EXIT
+		curl -fL -o "$tmp_binary" "$url" &&
+			file -b "$tmp_binary" | grep -q '^ELF ' &&
+			chmod 0755 "$tmp_binary" &&
+			mv -fT -- "$tmp_binary" "$target"
+	) >>"$LOG_FILE" 2>&1; then
+		log_error "Failed to install the ${name} binary from GitHub. See $LOG_FILE."
+		return 1
+	fi
+	log_success "Installed ${name} at ${target}."
+}
+
+install_feathercli() {
+	log_step "Installing FeatherPanel CLI..."
+
+	if ! prompt_daemon_install_method "FeatherCli" "FP_CLI_METHOD" "FP_CLI_CHANNEL"; then
 		return 1
 	fi
 
-	# Make it executable
-	chmod +x /usr/local/bin/feathercli
+	if [ "${DAEMON_INSTALL_METHOD:-apt}" = "apt" ]; then
+		if install_feathercli_apt; then
+			:
+		else
+			log_warn "APT install failed; falling back to GitHub release binary."
+			if ! install_feathercli_direct; then
+				return 1
+			fi
+		fi
+	else
+		if ! install_feathercli_direct; then
+			return 1
+		fi
+	fi
 
-	apt-get install -y libicu-dev
-
-	# Verify installation
-	if command -v feathercli >/dev/null 2>&1; then
+	if command -v feathercli >/dev/null 2>&1 || [ -x /usr/local/bin/feathercli ]; then
 		CLI_VERSION=$(feathercli --version 2>/dev/null || feathercli version 2>/dev/null || echo "unknown")
 		log_success "FeatherPanel CLI installed successfully."
 		if [ "$CLI_VERSION" != "unknown" ]; then
@@ -4349,7 +4852,7 @@ install_feathercli() {
 		fi
 		log_info "You can now use 'feathercli' command from anywhere."
 		log_info "Use cases:"
-		log_info "  • Migrate from Pterodactyl to FeatherPanel"
+		log_info "  • Migrate from Pterodactyl/Pelican to FeatherPanel"
 		log_info "  • Server management via CLI using FeatherPanel API"
 	else
 		log_warn "CLI binary installed but may not be in PATH."
@@ -4360,32 +4863,56 @@ install_feathercli() {
 uninstall_feathercli() {
 	log_step "Uninstalling FeatherPanel CLI..."
 
-	if [ ! -f /usr/local/bin/feathercli ]; then
+	local apt_pkg
+	apt_pkg="$(feathercli_apt_package_name)"
+	if [ -n "$apt_pkg" ]; then
+		apt-get remove -y "$apt_pkg" >>"$LOG_FILE" 2>&1 || true
+	fi
+
+	if [ ! -f /usr/local/bin/feathercli ] && [ -z "$apt_pkg" ]; then
 		log_warn "FeatherPanel CLI does not appear to be installed."
 		return 0
 	fi
 
-	# Remove binary
 	rm -f /usr/local/bin/feathercli
-
 	log_success "FeatherPanel CLI uninstalled successfully."
 }
 
 update_feathercli() {
 	log_step "Updating FeatherPanel CLI..."
 
-	if [ ! -f /usr/local/bin/feathercli ]; then
+	local apt_pkg
+	apt_pkg="$(feathercli_apt_package_name)"
+
+	if [ -n "$apt_pkg" ]; then
+		if ! setup_mythicalsystems_apt_repo; then
+			return 1
+		fi
+		CURRENT_VERSION=$(feathercli --version 2>/dev/null || feathercli version 2>/dev/null || echo "unknown")
+		if [ "$CURRENT_VERSION" != "unknown" ]; then
+			log_info "Current version: $CURRENT_VERSION"
+		fi
+		if apt-get install --only-upgrade -y "$apt_pkg" >>"$LOG_FILE" 2>&1; then
+			NEW_VERSION=$(feathercli --version 2>/dev/null || feathercli version 2>/dev/null || echo "unknown")
+			if [ "$NEW_VERSION" != "unknown" ]; then
+				log_info "Updated to version: $NEW_VERSION"
+			fi
+			log_success "FeatherPanel CLI updated successfully via APT."
+			return 0
+		fi
+		log_warn "APT upgrade failed; falling back to reinstall."
+	fi
+
+	if [ ! -f /usr/local/bin/feathercli ] && [ -z "$apt_pkg" ]; then
 		log_error "FeatherPanel CLI is not installed. Please install it first."
 		return 1
 	fi
 
-	# Get current version if available
 	CURRENT_VERSION=$(feathercli --version 2>/dev/null || feathercli version 2>/dev/null || echo "unknown")
 	if [ "$CURRENT_VERSION" != "unknown" ]; then
 		log_info "Current version: $CURRENT_VERSION"
 	fi
 
-	# Install latest version (same as install, but we know it exists)
 	if install_feathercli; then
 		NEW_VERSION=$(feathercli --version 2>/dev/null || feathercli version 2>/dev/null || echo "unknown")
 		if [ "$NEW_VERSION" != "unknown" ]; then
@@ -4461,7 +4988,7 @@ restart_nginx_after_standalone() {
 
 	log_warn "Nginx still cannot start; continuing. Reverse proxy setup will rewrite the site config next."
 	printf '%s\n' "$test_out" >&2
-	# Must not trip ERR trap — bare failure here previously aborted the whole install.
+	# Must not trip ERR trap - bare failure here previously aborted the whole install.
 	systemctl start nginx >/dev/null 2>&1 || true
 	return 0
 }
@@ -5089,7 +5616,7 @@ ensure_nginx_proxy_buffers() {
 	cat "$tmp" >"$site_file"
 	rm -f "$tmp"
 
-	# Avoid `nginx -t | tee` under pipefail — tee/log failures must not undo a good patch.
+	# Avoid `nginx -t | tee` under pipefail - tee/log failures must not undo a good patch.
 	nginx_test_out="$(nginx -t 2>&1)" || nginx_test_rc=$?
 	if [ -n "${LOG_FILE:-}" ]; then
 		printf '%s\n' "$nginx_test_out" >>"$LOG_FILE" || true
@@ -5189,7 +5716,7 @@ setup_nginx_reverse_proxy() {
 	ln -sf /etc/nginx/sites-available/featherpanel /etc/nginx/sites-enabled/featherpanel
 	# Remove legacy filename if present so only one FeatherPanel site is active
 	if [ -f /etc/nginx/sites-enabled/featherpanel.conf ] && [ ! -L /etc/nginx/sites-enabled/featherpanel.conf ]; then
-		log_warn "Found legacy /etc/nginx/sites-enabled/featherpanel.conf — disabling it to avoid duplicate servers."
+		log_warn "Found legacy /etc/nginx/sites-enabled/featherpanel.conf - disabling it to avoid duplicate servers."
 		mv /etc/nginx/sites-enabled/featherpanel.conf "/etc/nginx/sites-enabled/featherpanel.conf.bak.$(date +%Y%m%d%H%M%S)"
 	elif [ -L /etc/nginx/sites-enabled/featherpanel.conf ]; then
 		rm -f /etc/nginx/sites-enabled/featherpanel.conf
@@ -5393,7 +5920,7 @@ is_featherpanel_installed() {
 setup_remote_mysql_host() {
 	print_banner
 	draw_hr
-	print_centered "Remote Databases – MySQL/MariaDB Helper" "$CYAN"
+	print_centered "Remote Databases - MySQL/MariaDB Helper" "$CYAN"
 	draw_hr
 	echo ""
 	echo -e "  ${BLUE}This helper will:${NC}"
@@ -5433,7 +5960,7 @@ setup_remote_mysql_host() {
 		install_mariadb_now=""
 		prompt "${BOLD}Install MariaDB server now?${NC} ${BLUE}(y/n)${NC}: " install_mariadb_now
 		if [[ ! "$install_mariadb_now" =~ ^[yY]$ ]]; then
-			log_warn "Remote Database setup cancelled – no database server installed."
+			log_warn "Remote Database setup cancelled - no database server installed."
 			return 1
 		fi
 
@@ -6622,16 +7149,83 @@ get_registry_base() {
 	esac
 }
 
+# Returns 0 if ghcr.io/<repo>:<tag> is pullable anonymously.
+ghcr_tag_exists() {
+	local repo="$1"
+	local tag="$2"
+	local token code
+	local accept="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json"
+
+	token=$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull" 2>/dev/null | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+	if [ -z "$token" ]; then
+		return 1
+	fi
+
+	code=$(curl -s -o /dev/null -w "%{http_code}" \
+		-H "Authorization: Bearer ${token}" \
+		-H "Accept: ${accept}" \
+		"https://ghcr.io/v2/${repo}/manifests/${tag}" 2>/dev/null || echo "000")
+
+	[ "$code" = "200" ]
+}
+
+# Prefer the requested tag; if missing on GHCR, fall back to floating :dev (then :latest).
+resolve_published_image_tag() {
+	local image_name="$1"
+	local preferred_tag="$2"
+	local repo="mythicalltd/${image_name}"
+
+	# Stable / floating tags - trust as-is
+	case "$preferred_tag" in
+	latest | dev | main) echo "$preferred_tag"; return ;;
+	esac
+
+	# Only probe GHCR; other registries keep the preferred tag
+	if [ "$(get_registry_base)" != "ghcr.io" ]; then
+		echo "$preferred_tag"
+		return
+	fi
+
+	if ghcr_tag_exists "$repo" "$preferred_tag"; then
+		echo "$preferred_tag"
+		return
+	fi
+
+	if ghcr_tag_exists "$repo" "dev"; then
+		log_warn "Image ghcr.io/${repo}:${preferred_tag} not found; falling back to :dev"
+		echo "dev"
+		return
+	fi
+
+	if ghcr_tag_exists "$repo" "latest"; then
+		log_warn "Image ghcr.io/${repo}:${preferred_tag} not found; falling back to :latest"
+		echo "latest"
+		return
+	fi
+
+	log_warn "Could not verify ghcr.io/${repo}:${preferred_tag}; using requested tag anyway"
+	echo "$preferred_tag"
+}
+
 modify_compose_for_dev() {
 	local compose_file="$1"
 	local backend_tag="$2"
 	local frontend_tag="$3"
 	local registry_base
+	local resolved_backend resolved_frontend resolved_frontendv2 resolved_mcp resolved_runner
 	registry_base=$(get_registry_base)
 
+	resolved_backend=$(resolve_published_image_tag "featherpanel-backend" "$backend_tag")
+	resolved_frontend=$(resolve_published_image_tag "featherpanel-frontend" "$frontend_tag")
+	resolved_frontendv2=$(resolve_published_image_tag "featherpanel-frontendv2" "$frontend_tag")
+	resolved_mcp=$(resolve_published_image_tag "featherpanel-mcp" "$frontend_tag")
+	resolved_runner=$(resolve_published_image_tag "featherpanel-async-runner" "$frontend_tag")
+
 	log_info "Modifying docker-compose.yml to use dev images..."
-	log_info "Backend tag: $backend_tag"
-	log_info "Frontend tag: $frontend_tag"
+	log_info "Backend tag: $resolved_backend (requested: $backend_tag)"
+	log_info "Frontend tag: $resolved_frontendv2 (requested: $frontend_tag)"
+	log_info "MCP tag: $resolved_mcp (requested: $frontend_tag)"
+	log_info "Async-runner tag: $resolved_runner (requested: $frontend_tag)"
 	log_info "Registry: $registry_base"
 
 	# Backup original file
@@ -6641,24 +7235,24 @@ modify_compose_for_dev() {
 
 	# Use sed to replace image tags
 	# Replace backend image
-	sed -i "s|image: .*mythicalltd/featherpanel-backend:latest|image: ${registry_base}/mythicalltd/featherpanel-backend:${backend_tag}|g" "$compose_file"
-	sed -i "s|image: .*mythicalltd/featherpanel-backend:.*|image: ${registry_base}/mythicalltd/featherpanel-backend:${backend_tag}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-backend:latest|image: ${registry_base}/mythicalltd/featherpanel-backend:${resolved_backend}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-backend:.*|image: ${registry_base}/mythicalltd/featherpanel-backend:${resolved_backend}|g" "$compose_file"
 
 	# Replace legacy frontend image (pre-frontendv2 compose files)
-	sed -i "s|image: .*mythicalltd/featherpanel-frontend:latest|image: ${registry_base}/mythicalltd/featherpanel-frontend:${frontend_tag}|g" "$compose_file"
-	sed -i "s|image: .*mythicalltd/featherpanel-frontend:.*|image: ${registry_base}/mythicalltd/featherpanel-frontend:${frontend_tag}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-frontend:latest|image: ${registry_base}/mythicalltd/featherpanel-frontend:${resolved_frontend}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-frontend:.*|image: ${registry_base}/mythicalltd/featherpanel-frontend:${resolved_frontend}|g" "$compose_file"
 
 	# Replace frontendv2 image (current 1.4+ compose)
-	sed -i "s|image: .*mythicalltd/featherpanel-frontendv2:latest|image: ${registry_base}/mythicalltd/featherpanel-frontendv2:${frontend_tag}|g" "$compose_file"
-	sed -i "s|image: .*mythicalltd/featherpanel-frontendv2:.*|image: ${registry_base}/mythicalltd/featherpanel-frontendv2:${frontend_tag}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-frontendv2:latest|image: ${registry_base}/mythicalltd/featherpanel-frontendv2:${resolved_frontendv2}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-frontendv2:.*|image: ${registry_base}/mythicalltd/featherpanel-frontendv2:${resolved_frontendv2}|g" "$compose_file"
 
 	# Replace MCP image
-	sed -i "s|image: .*mythicalltd/featherpanel-mcp:latest|image: ${registry_base}/mythicalltd/featherpanel-mcp:${frontend_tag}|g" "$compose_file"
-	sed -i "s|image: .*mythicalltd/featherpanel-mcp:.*|image: ${registry_base}/mythicalltd/featherpanel-mcp:${frontend_tag}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-mcp:latest|image: ${registry_base}/mythicalltd/featherpanel-mcp:${resolved_mcp}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-mcp:.*|image: ${registry_base}/mythicalltd/featherpanel-mcp:${resolved_mcp}|g" "$compose_file"
 
 	# Replace async-runner image
-	sed -i "s|image: .*mythicalltd/featherpanel-async-runner:latest|image: ${registry_base}/mythicalltd/featherpanel-async-runner:${frontend_tag}|g" "$compose_file"
-	sed -i "s|image: .*mythicalltd/featherpanel-async-runner:.*|image: ${registry_base}/mythicalltd/featherpanel-async-runner:${frontend_tag}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-async-runner:latest|image: ${registry_base}/mythicalltd/featherpanel-async-runner:${resolved_runner}|g" "$compose_file"
+	sed -i "s|image: .*mythicalltd/featherpanel-async-runner:.*|image: ${registry_base}/mythicalltd/featherpanel-async-runner:${resolved_runner}|g" "$compose_file"
 
 	log_success "docker-compose.yml modified for dev images"
 }
@@ -6666,22 +7260,18 @@ modify_compose_for_dev() {
 # Function to determine dev image tag based on options
 get_dev_image_tag() {
 	local tag="dev"
+	local branch="${DEV_BRANCH:-develop}"
 
-	if [ -n "$DEV_BRANCH" ]; then
-		# Sanitize branch name (replace / with -)
-		local sanitized_branch
-		sanitized_branch=$(echo "$DEV_BRANCH" | sed 's/\//-/g')
-		tag="dev-${sanitized_branch}"
+	# Sanitize branch name (replace / with -)
+	local sanitized_branch
+	sanitized_branch=$(echo "$branch" | sed 's/\//-/g')
+	tag="dev-${sanitized_branch}"
 
-		if [ -n "$DEV_SHA" ]; then
-			# Use short SHA (first 7 characters)
-			local short_sha
-			short_sha=$(echo "$DEV_SHA" | cut -c1-7)
-			tag="dev-${sanitized_branch}-${short_sha}"
-		fi
-	else
-		# Default to main branch if no branch specified
-		tag="dev-main"
+	if [ -n "$DEV_SHA" ]; then
+		# Use short SHA (first 7 characters)
+		local short_sha
+		short_sha=$(echo "$DEV_SHA" | cut -c1-7)
+		tag="dev-${sanitized_branch}-${short_sha}"
 	fi
 
 	echo "$tag"
@@ -6695,10 +7285,8 @@ get_compose_file_url() {
 	# If dev mode is enabled, use docker-compose.v2.dev.yml
 	if [ "$USE_DEV" = true ]; then
 		compose_file="docker-compose.v2.dev.yml"
-		# Use DEV_BRANCH if set, otherwise default to main
-		if [ -n "$DEV_BRANCH" ]; then
-			branch="$DEV_BRANCH"
-		fi
+		# Dev images are published from develop by default
+		branch="${DEV_BRANCH:-develop}"
 	fi
 
 	echo "https://raw.githubusercontent.com/MythicalLTD/FeatherPanel/refs/heads/${branch}/${compose_file}"
@@ -6872,6 +7460,119 @@ if [ "$REFRESH_DOCKER_UPDATER_ONLY" = true ]; then
 	setup_host_docker_updater
 	log_success "Host Docker updater scripts refreshed."
 	exit 0
+fi
+
+if [ "$INSTALL_PANEL_COMMAND_ONLY" = true ]; then
+	install_featherpanel_command
+	exit 0
+fi
+
+install_feathercli_icu() {
+	local package
+	mythicalsystems_apt_supported || return 1
+	package="$(LC_ALL=C apt-cache depends libicu-dev 2>>"$LOG_FILE" |
+		sed -nE 's/^[[:space:]]*Depends: (libicu[0-9]+)$/\1/p')"
+	if [[ ! "$package" =~ ^libicu[0-9]+$ ]] || mythicalsystems_apt_package_installed "$package"; then
+		return 1
+	fi
+
+	log_info "FeatherCLI could not find ICU; installing ${package} from the configured APT sources."
+	apt-get install -y "$package" >>"$LOG_FILE" 2>&1
+}
+
+feathercli_installer_bin() {
+	local bin="$1" help attempt
+	[ -x "$bin" ] || return 1
+	for attempt in 1 2; do
+		if help="$( (ulimit -c 0; "$bin" install --help) 2>&1)"; then
+			# Older builds can return zero while displaying root help for an unknown command.
+			if grep -Eq '^[[:space:]]+[^[:space:]]+ install([[:space:]]|$)' <<<"$help"; then
+				FEATHERCLI_BIN="$bin"
+				return 0
+			fi
+			log_warn "${bin##*/} did not provide installer help."
+			return 1
+		fi
+
+		printf '[WARN] %s install --help failed:\n%s\n' "$bin" "$help" >>"$LOG_FILE"
+		if [ "$attempt" = 1 ] && [[ "$help" == *"Couldn't find a valid ICU package"* ]] &&
+			install_feathercli_icu; then
+			continue
+		fi
+		log_warn "${bin##*/} could not start:"
+		sed -n '1,4p' <<<"$help" >&2
+		return 1
+	done
+}
+
+install_feathercli_for_channel() {
+	local channel="$1" method="$2" pkg="feathercli" bin installed=false
+	[ "$channel" != "nightly" ] || pkg="feathercli-dev"
+	bin="$(command -v "$pkg" 2>/dev/null || printf '%s\n' "/usr/local/bin/${pkg}")"
+	if [ "$method" = "apt" ] && mythicalsystems_apt_package_installed "$pkg"; then
+		installed=true
+	fi
+	if [ "$installed" = false ] && feathercli_installer_bin "$bin"; then
+		return 0
+	fi
+	if [ "$method" = "apt" ]; then
+		if DAEMON_APT_CHANNEL="$channel" install_feathercli_apt || [ "$installed" = true ]; then
+			feathercli_installer_bin "/usr/local/bin/${pkg}"
+			return
+		fi
+		log_warn "APT could not install ${pkg}; trying the same channel on GitHub."
+	fi
+	install_feathercli_direct "$channel" && feathercli_installer_bin "/usr/local/bin/${pkg}"
+}
+
+ensure_feathercli_installer() {
+	local channel="${FP_CLI_CHANNEL:-}" method="${FP_CLI_METHOD:-apt}"
+	case "${channel,,}" in
+	nightly | dev | development) channel="nightly" ;;
+	stable | release) channel="stable" ;;
+	*)
+		channel="stable"
+		if [ "$USE_DEV" = true ] || [ "${PREFER_DEV:-no}" = yes ]; then
+			channel="nightly"
+		fi
+		;;
+	esac
+	case "${method,,}" in
+	direct | binary | github | manual) method="direct" ;;
+	*) method="apt" ;;
+	esac
+	mythicalsystems_apt_supported || method="direct"
+
+	if [ "$method" = "apt" ]; then
+		install_packages curl ca-certificates file
+	fi
+	if install_feathercli_for_channel "$channel" "$method"; then
+		return 0
+	fi
+	if [ "$channel" = "stable" ] && [ -z "${FP_CLI_CHANNEL:-}" ]; then
+		log_warn "The stable FeatherCLI installer is unavailable; trying nightly (feathercli-dev)."
+		install_feathercli_for_channel nightly "$method"
+		return
+	fi
+	return 1
+}
+
+if [ "$USE_CLI_INSTALLER" = true ]; then
+	# Consume the rest of the Bash script so curl can finish before we exit or exec FeatherCLI.
+	if [ -z "${BASH_SOURCE[0]:-}" ] && [ -p /dev/stdin ]; then
+		cat >/dev/null
+	fi
+	log_warn "The FeatherCLI installer is experimental. This bash installer stays the supported path."
+	if ensure_feathercli_installer; then
+		log_info "Starting: ${FEATHERCLI_BIN##*/} install ${CLI_SUBCOMMAND[*]} ${CLI_FORWARD_ARGS[*]}"
+		# curl | bash leaves stdin on the pipe; give the interactive UI the real terminal.
+		if [ ! -t 0 ] && { : </dev/tty; } 2>/dev/null; then
+			exec "$FEATHERCLI_BIN" install "${CLI_SUBCOMMAND[@]}" "${CLI_FORWARD_ARGS[@]}" </dev/tty
+		fi
+		exec "$FEATHERCLI_BIN" install "${CLI_SUBCOMMAND[@]}" "${CLI_FORWARD_ARGS[@]}"
+	fi
+	log_error "Could not start the FeatherCLI installer. See $LOG_FILE for details. The Bash installer was not started."
+	exit 1
 fi
 
 if [ -f /etc/os-release ]; then
@@ -7259,17 +7960,29 @@ if [ -f /etc/os-release ]; then
 		COMPONENT_TYPE="8"
 	fi
 
-	# Environment overrides for non-interactive mode
+	# Environment overrides for non-interactive mode (must run before menus).
+	# Do not clear COMPONENT_TYPE on empty FP_COMPONENT - --config may have set it.
 	case "${FP_COMPONENT:-}" in
 	panel) COMPONENT_TYPE="1" ;;
 	wings) COMPONENT_TYPE="2" ;;
 	cli) COMPONENT_TYPE="3" ;;
 	ssl) COMPONENT_TYPE="4" ;;
 	db | databases) COMPONENT_TYPE="5" ;;
-	proxmox) COMPONENT_TYPE="6" ;;
+	proxmox | feathertail | tail) COMPONENT_TYPE="6" ;;
 	featherquilld) COMPONENT_TYPE="7" ;;
 	config | configuration) COMPONENT_TYPE="8" ;;
-	*) COMPONENT_TYPE="" ;;
+	*) ;;
+	esac
+
+	case "${FP_ACTION:-}" in
+	install) INST_TYPE="1" ;;
+	uninstall) INST_TYPE="2" ;;
+	update) INST_TYPE="3" ;;
+	db_remote)
+		COMPONENT_TYPE="5"
+		INST_TYPE="1"
+		;;
+	*) ;;
 	esac
 
 	while [[ ! "$COMPONENT_TYPE" =~ ^[1-8]$ ]]; do
@@ -7427,6 +8140,38 @@ if [ -f /etc/os-release ]; then
 				sleep 2
 			fi
 		done
+	elif [ "$COMPONENT_TYPE" = "6" ]; then
+		while [[ ! "$INST_TYPE" =~ ^[1-3]$ ]]; do
+			show_feathertail_menu
+			echo ""
+			prompt "${BOLD}${CYAN}Select operation${NC} ${BLUE}(1/2/3)${NC}: " INST_TYPE
+			if [[ ! "$INST_TYPE" =~ ^[1-3]$ ]]; then
+				echo ""
+				echo -e "${RED}${BOLD}✗ Invalid input!${NC}"
+				echo -e "${YELLOW}Please enter ${BOLD}1${NC} (Install), ${BOLD}2${NC} (Uninstall), or ${BOLD}3${NC} (Update)${NC}"
+				echo ""
+				sleep 2
+			fi
+		done
+
+		if [ "$INST_TYPE" = "2" ]; then
+			echo ""
+			draw_hr
+			echo -e "${RED}${BOLD}⚠️  WARNING: Uninstall Operation${NC}"
+			draw_hr
+			echo -e "${YELLOW}This will permanently delete:${NC}"
+			echo -e "  ${RED}•${NC} FeatherTail systemd service"
+			echo -e "  ${RED}•${NC} FeatherTail binary / APT package"
+			echo -e "  ${RED}•${NC} Configuration and data (optional)"
+			echo ""
+			draw_hr
+			confirm_uninstall=""
+			prompt "${BOLD}${RED}Are you absolutely sure you want to uninstall?${NC} ${BLUE}(type 'yes' to confirm)${NC}: " confirm_uninstall
+			if [ "$confirm_uninstall" != "yes" ]; then
+				echo -e "${GREEN}Uninstallation cancelled.${NC}"
+				exit 0
+			fi
+		fi
 	elif [ "$COMPONENT_TYPE" = "7" ]; then
 		while [[ ! "$INST_TYPE" =~ ^[1-3]$ ]]; do
 			show_featherquilld_menu
@@ -7465,18 +8210,6 @@ if [ -f /etc/os-release ]; then
 		SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 		exec bash "$SCRIPT_PATH" "$@"
 	fi
-
-	# Environment overrides for non-interactive mode
-	case "${FP_ACTION:-}" in
-	install) INST_TYPE="1" ;;
-	uninstall) INST_TYPE="2" ;;
-	update) INST_TYPE="3" ;;
-	db_remote)
-		COMPONENT_TYPE="5"
-		INST_TYPE="1"
-		;;
-	*) ;;
-	esac
 
 	# Environment overrides for dev mode
 	if [ -n "${FP_DEV:-}" ] && [ "${FP_DEV}" = "true" ]; then
@@ -7644,8 +8377,8 @@ if [ -f /etc/os-release ]; then
 				;;
 			2)
 				USE_DEV=true
-				DEV_BRANCH="main"
-				log_info "Development build from main branch selected"
+				DEV_BRANCH="develop"
+				log_info "Development build from develop branch selected"
 				;;
 			3)
 				USE_DEV=true
@@ -7655,10 +8388,10 @@ if [ -f /etc/os-release ]; then
 				echo -e "${BOLD}${CYAN}Custom Development Build${NC}"
 				draw_hr
 				echo ""
-				echo -e "${BLUE}Enter the branch name (default: main)${NC}"
-				prompt "${BOLD}Branch name${NC} ${BLUE}(e.g., main, develop)${NC}: " DEV_BRANCH
+				echo -e "${BLUE}Enter the branch name (default: develop)${NC}"
+				prompt "${BOLD}Branch name${NC} ${BLUE}(e.g., develop, main)${NC}: " DEV_BRANCH
 				if [ -z "$DEV_BRANCH" ]; then
-					DEV_BRANCH="main"
+					DEV_BRANCH="develop"
 				fi
 
 				echo ""
@@ -7803,7 +8536,7 @@ if [ -f /etc/os-release ]; then
 			CF_TUNNEL_SETUP="n"
 			REVERSE_PROXY_TYPE="none"
 			panel_port=$(get_panel_port)
-			log_info "Direct access selected – no domain or SSL needed."
+			log_info "Direct access selected - no domain or SSL needed."
 			log_info "Access the Panel at http://YOUR_IP:${panel_port} (open port ${panel_port} in your firewall if needed)."
 			;;
 		esac
@@ -7905,7 +8638,7 @@ if [ -f /etc/os-release ]; then
 				if [ -n "$DEV_BRANCH" ]; then
 					echo -e "  ${CYAN}•${NC} Branch: ${BOLD}$DEV_BRANCH${NC}"
 				else
-					echo -e "  ${CYAN}•${NC} Branch: ${BOLD}main${NC} (default)"
+					echo -e "  ${CYAN}•${NC} Branch: ${BOLD}develop${NC} (default)"
 				fi
 				if [ -n "$DEV_SHA" ]; then
 					echo -e "  ${CYAN}•${NC} Commit: ${BOLD}$DEV_SHA${NC}"
@@ -8989,12 +9722,41 @@ if [ -f /etc/os-release ]; then
 			log_error "Remote Database host setup failed. See log at $LOG_FILE"
 			exit 1
 		fi
-	elif [ "$COMPONENT_TYPE" = "6" ]; then
-		# Proxmox VNC Agent install
-		if install_proxmox_vnc_agent; then
-			log_success "Proxmox VNC agent install finished. See log at $LOG_FILE"
+	elif [ "$COMPONENT_TYPE" = "6" ] && [ "$INST_TYPE" = "1" ]; then
+		if feathertail_is_installed; then
+			reinstall=""
+			prompt "FeatherTail appears to be already installed. Reinstall? (y/n): " reinstall
+			if [[ ! "$reinstall" =~ ^[yY]$ ]]; then
+				echo "Exiting installation."
+				exit 0
+			fi
+		fi
+		if install_feathertail; then
+			log_success "FeatherTail install finished. See log at $LOG_FILE"
 		else
-			log_error "Proxmox VNC agent install failed. See log at $LOG_FILE"
+			log_error "FeatherTail install failed. See log at $LOG_FILE"
+			exit 1
+		fi
+	elif [ "$COMPONENT_TYPE" = "6" ] && [ "$INST_TYPE" = "2" ]; then
+		if ! feathertail_is_installed; then
+			echo "FeatherTail does not appear to be installed. Nothing to uninstall."
+			exit 0
+		fi
+		if uninstall_feathertail; then
+			log_success "FeatherTail uninstall finished. See log at $LOG_FILE"
+		else
+			log_error "FeatherTail uninstall failed. See log at $LOG_FILE"
+			exit 1
+		fi
+	elif [ "$COMPONENT_TYPE" = "6" ] && [ "$INST_TYPE" = "3" ]; then
+		if ! feathertail_is_installed; then
+			echo "FeatherTail does not appear to be installed. Nothing to update."
+			exit 0
+		fi
+		if update_feathertail; then
+			log_success "FeatherTail update finished. See log at $LOG_FILE"
+		else
+			log_error "FeatherTail update failed. See log at $LOG_FILE"
 			exit 1
 		fi
 	elif [ "$COMPONENT_TYPE" = "7" ] && [ "$INST_TYPE" = "1" ]; then

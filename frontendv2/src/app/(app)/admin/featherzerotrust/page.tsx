@@ -15,11 +15,13 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import React, { useState } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { PageHeader } from '@/components/featherui/PageHeader';
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Tabs, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { ShieldCheck, Database, Eye, Settings } from 'lucide-react';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 
@@ -51,35 +53,39 @@ const FeatherZeroTrustPage = () => {
                 <PageHeader
                     title={t('admin.featherzerotrust.title')}
                     description={t('admin.featherzerotrust.description')}
+                    icon={ShieldCheck}
                 />
 
                 <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as typeof activeTab)}>
-                    <TabsList className='grid w-full grid-cols-4'>
+                    <ScrollableTabsList className='flex h-auto w-full md:grid md:grid-cols-4'>
                         {tabs.map((tab) => (
                             <TabsTrigger key={tab.id} value={tab.id} className='flex items-center gap-2'>
                                 <tab.icon className='h-4 w-4' />
                                 {tab.label}
                             </TabsTrigger>
                         ))}
-                    </TabsList>
+                    </ScrollableTabsList>
 
-                    <TabsContent value='scanner' className='mt-6'>
+                    <TabsContent value='scanner' className='mt-6 space-y-6'>
                         <ScannerTab />
                     </TabsContent>
 
-                    <TabsContent value='hashes' className='mt-6'>
+                    <TabsContent value='hashes' className='mt-6 space-y-6'>
                         <HashesTab />
                     </TabsContent>
 
-                    <TabsContent value='logs' className='mt-6'>
+                    <TabsContent value='logs' className='mt-6 space-y-6'>
                         <LogsTab />
                     </TabsContent>
 
-                    <TabsContent value='config' className='mt-6'>
+                    <TabsContent value='config' className='mt-6 space-y-6'>
                         <ConfigTab />
                     </TabsContent>
                 </Tabs>
+
+                <AdminPageTips page='featherzerotrust' />
             </div>
+
             <WidgetRenderer widgets={getWidgets('admin-featherzerotrust', 'bottom-of-page')} />
         </>
     );

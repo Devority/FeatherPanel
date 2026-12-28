@@ -15,11 +15,28 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
-import { Server, User, Lock, Mail, Hash, Users, Shield, Network, Database } from 'lucide-react';
+import {
+    Database,
+    Hash,
+    KeyRound,
+    Lock,
+    Mail,
+    Network,
+    Pencil,
+    Plus,
+    Server,
+    Shield,
+    Trash2,
+    User,
+    Users,
+} from 'lucide-react';
 import { PageHeader } from '@/components/featherui/PageHeader';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
+import { StatusBadge } from '@/components/servers/StatusBadge';
 import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
@@ -28,6 +45,8 @@ import { Switch } from '@/components/ui/switch';
 import { toast } from 'sonner';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 
 interface LdapProvider {
     uuid: string;
@@ -57,6 +76,7 @@ export default function LdapProvidersPage() {
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-ldap-providers');
     const [providers, setProviders] = useState<LdapProvider[]>([]);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
     const [testing, setTesting] = useState(false);
     const [editing, setEditing] = useState<LdapProvider | null>(null);
@@ -65,6 +85,7 @@ export default function LdapProvidersPage() {
     const fetchProviders = useCallback(async () => {
         setLoading(true);
         try {
+            setLoadError(null);
             const res = await fetch('/api/admin/ldap/providers', { cache: 'no-store' });
             const json = await res.json();
             if (json.success && Array.isArray(json.data?.providers)) {
@@ -73,7 +94,7 @@ export default function LdapProvidersPage() {
                 toast.error(getApiErrorMessageFromPayload(json, t, 'admin.ldapProviders.messages.fetch_failed'));
             }
         } catch (error) {
-            toast.error(getApiErrorMessage(error, t, 'admin.ldapProviders.messages.fetch_failed'));
+            setLoadError(getApiErrorMessage(error, t, 'admin.ldapProviders.messages.fetch_failed'));
         } finally {
             setLoading(false);
         }
@@ -223,137 +244,156 @@ export default function LdapProvidersPage() {
                     title={t('admin.ldapProviders.title')}
                     description={t('admin.ldapProviders.description')}
                     icon={Server}
+                    actions={
+                        !loading && providers.length > 0 ? (
+                            <Button onClick={handleCreateNew} data-fp-save-shortcut>
+                                <Plus className='mr-2 h-4 w-4' />
+                                {t('admin.ldapProviders.addProvider')}
+                            </Button>
+                        ) : undefined
+                    }
                 />
 
-                <PageCard
-                    title={t('admin.ldapProviders.configuredProviders')}
-                    icon={Server}
-                    action={
-                        <Button onClick={handleCreateNew} size='sm' data-fp-save-shortcut>
-                            {t('admin.ldapProviders.addProvider')}
-                        </Button>
-                    }
-                >
+                <div>
                     {loading ? (
                         <div className='text-muted-foreground py-8 text-center'>{t('admin.ldapProviders.loading')}</div>
+                    ) : loadError && providers.length === 0 ? (
+                        <ErrorState message={loadError} onRetry={() => void fetchProviders()} />
                     ) : providers.length === 0 ? (
-                        <div className='text-muted-foreground py-8 text-center'>
-                            {t('admin.ldapProviders.noProviders')}
-                        </div>
+                        <ListEmptyState
+                            icon={KeyRound}
+                            title={t('emptyStates.ldapProviders.title')}
+                            description={t('emptyStates.ldapProviders.description')}
+                            action={
+                                <Button onClick={handleCreateNew}>
+                                    <Plus className='mr-2 h-4 w-4' />
+                                    {t('admin.ldapProviders.createProvider')}
+                                </Button>
+                            }
+                        />
                     ) : (
-                        <div className='space-y-3'>
+                        <ResourceTable>
                             {providers.map((provider) => {
                                 const isEnabled = provider.enabled === 'true';
                                 const useTls = provider.use_tls === 'true';
                                 const useSsl = provider.use_ssl === 'true';
                                 const protocol = useSsl ? 'ldaps://' : 'ldap://';
                                 return (
-                                    <div
+                                    <ResourceCard
                                         key={provider.uuid}
-                                        className='border-border flex items-center justify-between rounded-lg border px-4 py-3'
-                                    >
-                                        <div>
-                                            <div className='flex items-center gap-2 font-medium'>
-                                                <Server className='text-primary h-4 w-4' />
-                                                <span>{provider.name}</span>
-                                            </div>
-                                            <div className='text-muted-foreground text-xs'>
-                                                {protocol}
-                                                {provider.host}:{provider.port}
-                                                {useTls && !useSsl && ' (TLS)'}
-                                            </div>
-                                            <div className='text-muted-foreground mt-0.5 text-xs'>
-                                                {t('admin.ldapProviders.baseDn')}: {provider.base_dn}
-                                            </div>
-                                            <div className='mt-1 flex items-center gap-2'>
-                                                <span
-                                                    className={
-                                                        'inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ' +
-                                                        (isEnabled
-                                                            ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
-                                                            : 'bg-muted text-muted-foreground border-border/60 border')
+                                        icon={Server}
+                                        title={provider.name}
+                                        subtitle={
+                                            <>
+                                                <div className='text-muted-foreground text-xs'>
+                                                    {protocol}
+                                                    {provider.host}:{provider.port}
+                                                    {useTls && !useSsl && ' (TLS)'}
+                                                </div>
+                                                <div className='text-muted-foreground mt-0.5 text-xs'>
+                                                    {t('admin.ldapProviders.baseDn')}: {provider.base_dn}
+                                                </div>
+                                            </>
+                                        }
+                                        badges={
+                                            <>
+                                                <StatusBadge
+                                                    status={isEnabled ? 'enabled' : 'disabled'}
+                                                    label={
+                                                        isEnabled
+                                                            ? t('admin.ldapProviders.enabled')
+                                                            : t('admin.ldapProviders.disabled')
                                                     }
-                                                >
-                                                    {isEnabled
-                                                        ? t('admin.ldapProviders.enabled')
-                                                        : t('admin.ldapProviders.disabled')}
-                                                </span>
+                                                />
                                                 {provider.auto_provision === 'true' && (
-                                                    <span className='inline-flex items-center rounded-full border border-blue-500/40 bg-blue-500/10 px-2 py-0.5 text-xs font-medium text-blue-400'>
+                                                    <span className='border-border text-foreground/80 inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium'>
                                                         {t('admin.ldapProviders.autoProvision')}
                                                     </span>
                                                 )}
-                                            </div>
-                                        </div>
-                                        <div className='flex items-center gap-2'>
-                                            <Button
-                                                variant='outline'
-                                                size='sm'
-                                                onClick={() => handleTestConnection(provider)}
-                                                loading={testing}
-                                            >
-                                                {t('admin.ldapProviders.testConnection')}
-                                            </Button>
-                                            <Button variant='outline' size='sm' onClick={() => handleEdit(provider)}>
-                                                {t('admin.ldapProviders.edit')}
-                                            </Button>
-                                            <Button
-                                                variant='outline'
-                                                size='sm'
-                                                onClick={async () => {
-                                                    const next = isEnabled ? 'false' : 'true';
-                                                    try {
-                                                        const res = await fetch(
-                                                            `/api/admin/ldap/providers/${provider.uuid}`,
-                                                            {
-                                                                method: 'POST',
-                                                                headers: {
-                                                                    'Content-Type': 'application/json',
+                                            </>
+                                        }
+                                        actions={
+                                            <div className='flex items-center gap-2'>
+                                                <Button
+                                                    variant='outline'
+                                                    size='sm'
+                                                    onClick={() => handleTestConnection(provider)}
+                                                    loading={testing}
+                                                >
+                                                    {t('admin.ldapProviders.testConnection')}
+                                                </Button>
+
+                                                <Button
+                                                    variant='ghost'
+                                                    size='sm'
+                                                    onClick={async () => {
+                                                        const next = isEnabled ? 'false' : 'true';
+                                                        try {
+                                                            const res = await fetch(
+                                                                `/api/admin/ldap/providers/${provider.uuid}`,
+                                                                {
+                                                                    method: 'POST',
+                                                                    headers: {
+                                                                        'Content-Type': 'application/json',
+                                                                    },
+                                                                    body: JSON.stringify({ enabled: next }),
                                                                 },
-                                                                body: JSON.stringify({ enabled: next }),
-                                                            },
-                                                        );
-                                                        const json = await res.json();
-                                                        if (json.success) {
-                                                            fetchProviders();
-                                                        } else {
+                                                            );
+                                                            const json = await res.json();
+                                                            if (json.success) {
+                                                                fetchProviders();
+                                                            } else {
+                                                                toast.error(
+                                                                    getApiErrorMessageFromPayload(
+                                                                        json,
+                                                                        t,
+                                                                        'admin.ldapProviders.messages.toggle_failed',
+                                                                    ),
+                                                                );
+                                                            }
+                                                        } catch (error) {
                                                             toast.error(
-                                                                getApiErrorMessageFromPayload(
-                                                                    json,
+                                                                getApiErrorMessage(
+                                                                    error,
                                                                     t,
                                                                     'admin.ldapProviders.messages.toggle_failed',
                                                                 ),
                                                             );
                                                         }
-                                                    } catch (error) {
-                                                        toast.error(
-                                                            getApiErrorMessage(
-                                                                error,
-                                                                t,
-                                                                'admin.ldapProviders.messages.toggle_failed',
-                                                            ),
-                                                        );
-                                                    }
-                                                }}
-                                            >
-                                                {isEnabled
-                                                    ? t('admin.ldapProviders.disable')
-                                                    : t('admin.ldapProviders.enable')}
-                                            </Button>
-                                            <Button
-                                                variant='destructive'
-                                                size='sm'
-                                                onClick={() => handleDelete(provider)}
-                                            >
-                                                {t('admin.ldapProviders.delete')}
-                                            </Button>
-                                        </div>
-                                    </div>
+                                                    }}
+                                                >
+                                                    {isEnabled
+                                                        ? t('admin.ldapProviders.disable')
+                                                        : t('admin.ldapProviders.enable')}
+                                                </Button>
+                                                <Button
+                                                    variant='ghost'
+                                                    size='sm'
+                                                    className='h-8 w-8 p-0'
+                                                    onClick={() => handleEdit(provider)}
+                                                    aria-label={t('admin.ldapProviders.edit')}
+                                                    title={t('admin.ldapProviders.edit')}
+                                                >
+                                                    <Pencil className='h-4 w-4' />
+                                                </Button>
+                                                <Button
+                                                    variant='ghost'
+                                                    size='sm'
+                                                    className='hover:bg-destructive/10 hover:text-destructive h-8 w-8 p-0'
+                                                    onClick={() => handleDelete(provider)}
+                                                    aria-label={t('admin.ldapProviders.delete')}
+                                                    title={t('admin.ldapProviders.delete')}
+                                                >
+                                                    <Trash2 className='h-4 w-4' />
+                                                </Button>
+                                            </div>
+                                        }
+                                    />
                                 );
                             })}
-                        </div>
+                        </ResourceTable>
                     )}
-                </PageCard>
+                </div>
 
                 {editing && (
                     <PageCard
@@ -770,7 +810,9 @@ export default function LdapProvidersPage() {
                         </div>
                     </PageCard>
                 )}
+                <AdminPageTips page='ldap-providers' />
             </div>
+
             <WidgetRenderer widgets={getWidgets('admin-ldap-providers', 'bottom-of-page')} />
         </>
     );

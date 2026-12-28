@@ -29,6 +29,7 @@ const STATIC_PUBLIC_ROUTES = [
     '/auth/verify-2fa',
     '/auth/logout',
     '/maintenance',
+    '/privacy',
 ];
 
 function normalizePathname(pathname: string): string {
@@ -70,7 +71,7 @@ async function getEnabledPluginPublicPaths(request: NextRequest): Promise<string
         const settingsRes = await fetch(`${origin}/api/system/plugin-public-pages`, {
             headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
             // Short TTL plugin install/settings can change without redeploy.
-            next: { revalidate: 30 },
+            ...(process.env.NODE_ENV === 'development' ? { cache: 'no-store' as const } : { next: { revalidate: 30 } }),
         });
 
         if (!settingsRes.ok) {
@@ -98,6 +99,8 @@ function isPluginPublicRoute(pathname: string, pluginPaths: string[]): boolean {
     return pluginPaths.some((path) => normalized === path || normalized.startsWith(path + '/'));
 }
 
+const STATUS_PAGE_CSP_BASE = "object-src 'none'; base-uri 'self'";
+
 async function applyStatusPageIframeHeaders(request: NextRequest, response: NextResponse): Promise<NextResponse> {
     try {
         const origin = request.nextUrl.origin;
@@ -112,15 +115,21 @@ async function applyStatusPageIframeHeaders(request: NextRequest, response: Next
 
             if (allowIframe) {
                 response.headers.delete('X-Frame-Options');
-                response.headers.set('Content-Security-Policy', 'frame-ancestors *');
+                response.headers.set('Content-Security-Policy', `frame-ancestors *; ${STATUS_PAGE_CSP_BASE}`);
             } else {
                 response.headers.set('X-Frame-Options', 'SAMEORIGIN');
+                response.headers.set('Content-Security-Policy', `frame-ancestors 'self'; ${STATUS_PAGE_CSP_BASE}`);
             }
+        } else {
+            response.headers.set('Content-Security-Policy', `frame-ancestors 'self'; ${STATUS_PAGE_CSP_BASE}`);
         }
     } catch {
         // On error, keep default SAMEORIGIN behavior
         response.headers.set('X-Frame-Options', 'SAMEORIGIN');
+        response.headers.set('Content-Security-Policy', `frame-ancestors 'self'; ${STATUS_PAGE_CSP_BASE}`);
     }
+    response.headers.set('X-Content-Type-Options', 'nosniff');
+    response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
 
     return response;
 }
@@ -150,7 +159,14 @@ export async function proxy(request: NextRequest) {
 
     /* If the requested route is a public route (non-authenticated route) then we can pass the request onto further logic. */
     if (isPublicRoute) {
-        const response = NextResponse.next();
+        // Tell the RSC layout this page only renders anonymous chrome: it then ships a
+        // trimmed translation catalog instead of the whole ~1.4 MB bundle in every
+        // page payload (the client backfills the full catalog after hydration).
+        const requestHeaders = new Headers(request.headers);
+        if (isStaticPublicRoute(normalizedPath)) {
+            requestHeaders.set('x-feather-public-route', '1');
+        }
+        const response = NextResponse.next({ request: { headers: requestHeaders } });
 
         // For the public status page, conditionally control X-Frame-Options
         // to support iframe embedding when the admin has enabled it.
@@ -183,6 +199,6 @@ export async function proxy(request: NextRequest) {
 export const config = {
     /* Allow known asset/cdn paths and plugin static assets without auth gating. */
     matcher: [
-        '/((?!api|mcp|oauth|authorize|token|register|revoke|\\.well-known|_next/static|_next/image|favicon.ico|locales/|components/|addons/|attachments/).*)',
+        '/((?!api|mcp|oauth|authorize|token|register|revoke|\\.well-known|_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|locales/|components/|addons/|attachments/|pma/|webmail/).*)',
     ],
 };

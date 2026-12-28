@@ -30,6 +30,34 @@ export type { BackgroundAnimatedVariant };
 export type BackgroundImageFit = 'cover' | 'contain' | 'fill';
 /** Controls animations and transitions app-wide. */
 export type MotionLevel = 'full' | 'reduced' | 'none';
+/** Layout density: scales Tailwind spacing (padding, gaps, control heights). */
+export type UiDensity = 'compact' | 'comfortable' | 'spacious';
+/** UI scale: root font size, so text and rem-based sizes scale together. */
+export type UiScale = 'sm' | 'md' | 'lg' | 'xl';
+
+export const UI_DENSITIES: readonly UiDensity[] = ['compact', 'comfortable', 'spacious'];
+export const UI_SCALES: readonly UiScale[] = ['sm', 'md', 'lg', 'xl'];
+
+function isUiDensity(value: unknown): value is UiDensity {
+    return typeof value === 'string' && (UI_DENSITIES as readonly string[]).includes(value);
+}
+
+function isUiScale(value: unknown): value is UiScale {
+    return typeof value === 'string' && (UI_SCALES as readonly string[]).includes(value);
+}
+
+/** Mirrors the boot script in app layout: default values remove the attribute. */
+function applyUiDensity(density: UiDensity) {
+    const root = document.documentElement;
+    if (density === 'comfortable') delete root.dataset.density;
+    else root.dataset.density = density;
+}
+
+function applyUiScale(scale: UiScale) {
+    const root = document.documentElement;
+    if (scale === 'md') delete root.dataset.uiScale;
+    else root.dataset.uiScale = scale;
+}
 /** UI font family preference. */
 type FontFamily = AppFontFamily;
 
@@ -120,12 +148,16 @@ interface ThemeContextType {
     backgroundImage: string;
     /** Backdrop blur in pixels (0, 4, 8, 12, 16, 24). */
     backdropBlur: number;
-    /** Backdrop dark overlay opacity 0–100. */
+    /** Backdrop dark overlay opacity 0-100. */
     backdropDarken: number;
     /** How custom background image fits (cover, contain, fill). */
     backgroundImageFit: BackgroundImageFit;
     /** Animations and transitions: full, reduced, or none. */
     motionLevel: MotionLevel;
+    /** Layout density (compact, comfortable, spacious). */
+    density: UiDensity;
+    /** UI scale (root font size). */
+    uiScale: UiScale;
     /** UI font family preference (system, Inter, rounded). */
     fontFamily: FontFamily;
     /** Active plugin theme pack id (`default` or `plugin:id`). */
@@ -134,7 +166,7 @@ interface ThemeContextType {
     themePack: PluginThemePack | null;
     /** Available theme packs from plugins. */
     themePacks: PluginThemePack[];
-    setTheme: (theme: Theme) => void;
+    setTheme: (theme: Theme, options?: { markUserOverride?: boolean }) => void;
     setAccentColor: (color: string) => void;
     setBackgroundType: (type: BackgroundType) => void;
     setBackgroundAnimatedVariant: (variant: BackgroundAnimatedVariant) => void;
@@ -143,6 +175,8 @@ interface ThemeContextType {
     setBackdropDarken: (percent: number) => void;
     setBackgroundImageFit: (fit: BackgroundImageFit) => void;
     setMotionLevel: (level: MotionLevel) => void;
+    setDensity: (density: UiDensity) => void;
+    setUiScale: (scale: UiScale) => void;
     setFontFamily: (font: FontFamily) => void;
     setThemePackId: (id: string) => void;
     toggleTheme: () => void;
@@ -165,11 +199,21 @@ function hasUserOverride(key: keyof typeof USER_OVERRIDE_KEYS): boolean {
     return localStorage.getItem(USER_OVERRIDE_KEYS[key]) === 'true';
 }
 
+/** Light mode only supports opaque, non-WebGL backgrounds. */
+function isLightSafeBackgroundType(type: BackgroundType): boolean {
+    return type === 'solid' || type === 'pattern';
+}
+
+/** Dot-grid (`pattern`) is retired; map it to a flat solid background. */
+function normalizeBackgroundType(type: BackgroundType): BackgroundType {
+    return type === 'pattern' ? 'solid' : type;
+}
+
 export function ThemeProvider({ children }: { children: ReactNode }) {
     const [mounted, setMounted] = useState(false);
     const [theme, setThemeState] = useState<Theme>('dark');
     const [accentColor, setAccentColorState] = useState('purple');
-    const [backgroundType, setBackgroundTypeState] = useState<BackgroundType>('pattern');
+    const [backgroundType, setBackgroundTypeState] = useState<BackgroundType>('solid');
     const [backgroundAnimatedVariant, setBackgroundAnimatedVariantState] =
         useState<BackgroundAnimatedVariant>('aurora');
     const [backgroundImage, setBackgroundImageState] = useState('');
@@ -177,6 +221,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const [backdropDarken, setBackdropDarkenState] = useState(0);
     const [backgroundImageFit, setBackgroundImageFitState] = useState<BackgroundImageFit>('cover');
     const [motionLevel, setMotionLevelState] = useState<MotionLevel>('full');
+    const [density, setDensityState] = useState<UiDensity>('comfortable');
+    const [uiScale, setUiScaleState] = useState<UiScale>('md');
     const [fontFamily, setFontFamilyState] = useState<FontFamily>('inter');
     const [themePackId, setThemePackIdState] = useState('default');
     const { settings } = useSettings();
@@ -208,17 +254,26 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
         // Load initial values from localStorage until public admin settings are available.
-        setThemeState(saved || (prefersDark ? 'dark' : 'light'));
-        setAccentColorState(savedAccent && isValidAccentValue(savedAccent) ? savedAccent : 'purple');
-        setBackgroundTypeState(
+        const initialTheme: Theme = saved === 'light' || saved === 'dark' ? saved : prefersDark ? 'dark' : 'light';
+        const parsedBgType: BackgroundType = normalizeBackgroundType(
             savedBgType === 'aurora' ||
                 savedBgType === 'gradient' ||
                 savedBgType === 'solid' ||
                 savedBgType === 'image' ||
                 savedBgType === 'pattern'
                 ? savedBgType
-                : 'pattern',
+                : 'solid',
         );
+        // Light tokens + aurora/image canvas = dark page with dark text. Coerce immediately.
+        const initialBgType: BackgroundType =
+            initialTheme === 'light' && !isLightSafeBackgroundType(parsedBgType) ? 'solid' : parsedBgType;
+        if (initialBgType !== savedBgType) {
+            localStorage.setItem('backgroundType', initialBgType);
+        }
+
+        setThemeState(initialTheme);
+        setAccentColorState(savedAccent && isValidAccentValue(savedAccent) ? savedAccent : 'purple');
+        setBackgroundTypeState(initialBgType);
         setBackgroundAnimatedVariantState(
             isBackgroundAnimatedVariant(savedAnimatedVariant) ? savedAnimatedVariant : 'aurora',
         );
@@ -234,6 +289,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
                   : 'full';
         setMotionLevelState(initialMotion);
         localStorage.setItem('motionLevel', initialMotion);
+
+        const savedDensity = localStorage.getItem('uiDensity');
+        const initialDensity: UiDensity = isUiDensity(savedDensity) ? savedDensity : 'comfortable';
+        setDensityState(initialDensity);
+        applyUiDensity(initialDensity);
+        const savedScale = localStorage.getItem('uiScale');
+        const initialScale: UiScale = isUiScale(savedScale) ? savedScale : 'md';
+        setUiScaleState(initialScale);
+        applyUiScale(initialScale);
 
         const initialFont: FontFamily = isAppFontFamily(savedFontFamily) ? savedFontFamily : 'inter';
         setFontFamilyState(initialFont);
@@ -252,14 +316,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         const imageLock = settings.app_background_lock === 'true';
         const forcedTheme = settings.app_theme_default as Theme;
         const forcedAccent = settings.app_accent_color_default;
-        const forcedBgType = settings.app_background_type_default as BackgroundType;
+        const forcedBgType = normalizeBackgroundType(
+            (settings.app_background_type_default as BackgroundType) || 'solid',
+        );
         const forcedBlur = parseAndClamp(settings.app_backdrop_blur_default ?? '0', 0, 24, 0);
         const forcedDarken = parseAndClamp(settings.app_backdrop_darken_default ?? '0', 0, 100, 0);
         const rawFit = (settings.app_background_image_fit_default ?? 'cover').toLowerCase();
         const forcedFit: BackgroundImageFit =
             rawFit === 'contain' || rawFit === 'fill' ? (rawFit as BackgroundImageFit) : 'cover';
         const validThemes: Theme[] = ['light', 'dark'];
-        const validBgTypes: BackgroundType[] = ['aurora', 'gradient', 'solid', 'image', 'pattern'];
+        const validBgTypes: BackgroundType[] = ['aurora', 'gradient', 'solid', 'image'];
 
         // Locked settings always win; unlocked settings use admin defaults until the user chooses otherwise.
         const shouldUseThemeDefault = settings.app_theme_lock === 'true' || !hasUserOverride('theme');
@@ -291,10 +357,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
         // Enforce background type: light mode limits and forced image when background URL is locked.
         const mustUseImageForLockedBg = imageLock && adminBgUrl !== '';
-        if (theme === 'light') {
-            if (backgroundType !== 'pattern' && backgroundType !== 'solid') {
-                setBackgroundTypeState('pattern');
-                localStorage.setItem('backgroundType', 'pattern');
+        if (backgroundType === 'pattern') {
+            setBackgroundTypeState('solid');
+            localStorage.setItem('backgroundType', 'solid');
+        } else if (theme === 'light') {
+            if (!isLightSafeBackgroundType(backgroundType)) {
+                setBackgroundTypeState('solid');
+                localStorage.setItem('backgroundType', 'solid');
             }
         } else if (shouldUseBackgroundTypeDefault || mustUseImageForLockedBg) {
             const targetType: BackgroundType | null = mustUseImageForLockedBg
@@ -368,6 +437,26 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         localStorage.setItem(THEME_PACK_LS_KEY, themePackId);
     }, [theme, accentColor, fontFamily, mounted, themePack, themePackId]);
 
+    // <html> also carries React-managed font classes from the root layout. When that layout
+    // re-renders (server refresh, preference reload), React rewrites the class list and the
+    // theme class is lost, which drops the page to the light :root palette (white background
+    // after changing the font). Put the active theme class back whenever it goes missing.
+    useEffect(() => {
+        if (!mounted || typeof MutationObserver === 'undefined') return;
+        const root = document.documentElement;
+        const other = theme === 'dark' ? 'light' : 'dark';
+        const ensure = () => {
+            if (!root.classList.contains(theme) || root.classList.contains(other)) {
+                root.classList.remove(other);
+                root.classList.add(theme);
+            }
+        };
+        ensure();
+        const observer = new MutationObserver(ensure);
+        observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+        return () => observer.disconnect();
+    }, [theme, mounted]);
+
     // Locks are still enforced inside setter functions so user controls cannot
     // move away from admin-restricted values between settings refreshes.
 
@@ -376,13 +465,22 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         document.documentElement.dataset.motion = motionLevel;
     }, [motionLevel, mounted]);
 
-    const setTheme = (newTheme: Theme) => {
+    const setTheme = (newTheme: Theme, options?: { markUserOverride?: boolean }) => {
         // If admin locked theme, ignore user changes.
         if (settings?.app_theme_lock === 'true') return;
         if (newTheme !== theme) reportPanelInteraction('panel.preference.change', 'theme');
         setThemeState(newTheme);
         localStorage.setItem('theme', newTheme);
-        localStorage.setItem(USER_OVERRIDE_KEYS.theme, 'true');
+        // System / OS-shell sync can update the live theme without claiming a user override
+        // (so admin defaults and the user's real choice still apply after leaving FeatherOS).
+        if (options?.markUserOverride !== false) {
+            localStorage.setItem(USER_OVERRIDE_KEYS.theme, 'true');
+        }
+        // Sync-coerce so light tokens never paint over aurora/image/black WebGL canvases.
+        if (newTheme === 'light' && !isLightSafeBackgroundType(backgroundType)) {
+            setBackgroundTypeState('solid');
+            localStorage.setItem('backgroundType', 'solid');
+        }
     };
 
     const setAccentColor = (color: string) => {
@@ -395,24 +493,31 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     };
 
     const setBackgroundType = (type: BackgroundType) => {
+        const nextType = normalizeBackgroundType(type);
         const adminUrl = (settings?.app_background_image_url ?? '').trim();
         const imageLocked = settings?.app_background_lock === 'true';
         const mustUseImageForLockedBg = Boolean(imageLocked && adminUrl);
-        if (mustUseImageForLockedBg && type !== 'image') {
+        // Light mode cannot host dark-first animated/image canvases.
+        if (theme === 'light' && !isLightSafeBackgroundType(nextType)) {
+            return;
+        }
+        if (mustUseImageForLockedBg && nextType !== 'image') {
             return;
         }
         if (settings?.app_background_type_lock === 'true') {
             if (!mustUseImageForLockedBg) {
-                const forced = settings.app_background_type_default as BackgroundType;
-                const validBgTypes: BackgroundType[] = ['aurora', 'gradient', 'solid', 'image', 'pattern'];
-                if (!forced || !validBgTypes.includes(forced) || type !== forced) {
+                const forced = normalizeBackgroundType(
+                    (settings.app_background_type_default as BackgroundType) || 'solid',
+                );
+                const validBgTypes: BackgroundType[] = ['aurora', 'gradient', 'solid', 'image'];
+                if (!validBgTypes.includes(forced) || nextType !== forced) {
                     return;
                 }
             }
         }
-        if (type !== backgroundType) reportPanelInteraction('panel.preference.change', 'background');
-        setBackgroundTypeState(type);
-        localStorage.setItem('backgroundType', type);
+        if (nextType !== backgroundType) reportPanelInteraction('panel.preference.change', 'background');
+        setBackgroundTypeState(nextType);
+        localStorage.setItem('backgroundType', nextType);
         localStorage.setItem(USER_OVERRIDE_KEYS.backgroundType, 'true');
     };
 
@@ -480,6 +585,30 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         localStorage.setItem('motionLevel', level);
     };
 
+    const setDensity = (next: UiDensity) => {
+        if (!isUiDensity(next)) return;
+        if (next !== density) reportPanelInteraction('panel.preference.change', 'density');
+        setDensityState(next);
+        applyUiDensity(next);
+        try {
+            localStorage.setItem('uiDensity', next);
+        } catch {
+            // Storage full or blocked (private mode): keep the choice for this session only.
+        }
+    };
+
+    const setUiScale = (next: UiScale) => {
+        if (!isUiScale(next)) return;
+        if (next !== uiScale) reportPanelInteraction('panel.preference.change', 'ui-scale');
+        setUiScaleState(next);
+        applyUiScale(next);
+        try {
+            localStorage.setItem('uiScale', next);
+        } catch {
+            // Storage full or blocked (private mode): keep the choice for this session only.
+        }
+    };
+
     const setFontFamily = (font: FontFamily) => {
         if (font !== fontFamily) reportPanelInteraction('panel.preference.change', 'font');
         setFontFamilyState(font);
@@ -512,6 +641,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
                 backdropDarken,
                 backgroundImageFit,
                 motionLevel,
+                density,
+                uiScale,
                 fontFamily,
                 themePackId,
                 themePack,
@@ -525,6 +656,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
                 setBackdropDarken,
                 setBackgroundImageFit,
                 setMotionLevel,
+                setDensity,
+                setUiScale,
                 setFontFamily,
                 setThemePackId,
                 toggleTheme,

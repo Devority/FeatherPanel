@@ -29,9 +29,11 @@
   "editor.detectIndentation": false,
   "git.autoRepositoryDetection": false,
   "git.enableNestedRepositories": false,
+  // CI force-moves the featherpanel-nightly tag on every nightly build; take the remote one on pull.
+  "git.replaceTagsWhenPull": true,
   "workbench.iconTheme": "material-icon-theme",
   "workbench.productIconTheme": "material-product-icons",
-  "workbench.preferredDarkColorTheme": "Default Dark Modern",
+  "workbench.preferredDarkColorTheme": "Dark Modern",
 
   "editor.fontFamily": "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace",
   "editor.fontLigatures": true,

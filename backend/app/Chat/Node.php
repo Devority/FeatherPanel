@@ -28,6 +28,12 @@ use App\Helpers\DaemonCapabilities;
 class Node
 {
     /**
+     * Backends accepted for the allocation firewall. FeatherWings reserves
+     * nftables, ufw and firewalld for later versions, so they are not offered.
+     */
+    public const ALLOCATION_FIREWALL_BACKENDS = ['auto', 'iptables'];
+
+    /**
      * @var string The nodes table name
      */
     private static string $table = 'featherpanel_nodes';
@@ -56,12 +62,24 @@ class Node
         'daemonListen',
         'daemonSFTP',
         'fastdl_port',
+        'wings_check_install_exit_code',
+        'wings_cpu_shares',
+        'allocation_firewall_enabled',
+        'allocation_firewall_backend',
         'daemonBase',
         'daemon_type',
         'public_ip_v4',
         'public_ip_v6',
         'sftp_subdomain',
     ];
+
+    /**
+     * Get the name of the table.
+     */
+    public static function getTableName(): string
+    {
+        return self::$table;
+    }
 
     /**
      * Validate required fields and types for node creation/update.
@@ -72,13 +90,13 @@ class Node
 
         // Check required fields
         foreach ($requiredFields as $field) {
-            if (!isset($data[$field]) || trim((string) $data[$field]) === '') {
+            if (!isset($data[$field]) || !is_scalar($data[$field]) || trim((string) $data[$field]) === '') {
                 $errors[] = "Missing required field: $field";
             }
         }
 
         // Type and format validations
-        if (isset($data['uuid']) && !self::isValidUuid($data['uuid'])) {
+        if (isset($data['uuid']) && (!is_string($data['uuid']) || !self::isValidUuid($data['uuid']))) {
             $errors[] = 'Invalid UUID format';
         }
 
@@ -114,6 +132,18 @@ class Node
             $errors[] = 'FastDL port must be a number between 1 and 65535';
         }
 
+        if (isset($data['wings_cpu_shares']) && (!is_numeric($data['wings_cpu_shares']) || (int) $data['wings_cpu_shares'] < 0 || (int) $data['wings_cpu_shares'] > 262144)) {
+            $errors[] = 'CPU shares must be a number between 0 and 262144';
+        }
+
+        if (array_key_exists('allocation_firewall_enabled', $data) && !in_array($data['allocation_firewall_enabled'], [0, 1, '0', '1', true, false], true)) {
+            $errors[] = 'allocation_firewall_enabled must be a boolean';
+        }
+
+        if (array_key_exists('allocation_firewall_backend', $data) && !in_array($data['allocation_firewall_backend'], self::ALLOCATION_FIREWALL_BACKENDS, true)) {
+            $errors[] = 'allocation_firewall_backend must be one of: ' . implode(', ', self::ALLOCATION_FIREWALL_BACKENDS);
+        }
+
         if (isset($data['daemon_type']) && !DaemonCapabilities::isValidType((string) $data['daemon_type'])) {
             $errors[] = 'daemon_type must be one of: ' . implode(', ', DaemonCapabilities::VALID_TYPES);
         }
@@ -130,7 +160,7 @@ class Node
             }
         }
 
-        if (isset($data['sftp_subdomain']) && !self::isValidSubdomain($data['sftp_subdomain'])) {
+        if (isset($data['sftp_subdomain']) && (!is_string($data['sftp_subdomain']) || !self::isValidSubdomain($data['sftp_subdomain']))) {
             $errors[] = 'SFTP subdomain must be a valid DNS hostname (alphanumeric, hyphens, dots only)';
         }
 
@@ -208,7 +238,7 @@ class Node
         }
 
         // Convert boolean values to integers for database compatibility
-        $booleanFields = ['public', 'behind_proxy', 'maintenance_mode'];
+        $booleanFields = ['public', 'behind_proxy', 'maintenance_mode', 'allocation_firewall_enabled'];
         foreach ($booleanFields as $field) {
             if (isset($data[$field])) {
                 $data[$field] = $data[$field] ? 1 : 0;
@@ -411,6 +441,7 @@ class Node
         string $sortOrder = 'ASC',
         ?int $locationId = null,
         ?int $excludeNodeId = null,
+        ?array $allowedNodeIds = null,
     ): array {
         $pdo = Database::getPdoConnection();
         $offset = ($page - 1) * $limit;
@@ -433,6 +464,21 @@ class Node
         if ($excludeNodeId !== null) {
             $sql .= ' AND n.id != :exclude_node_id';
             $params['exclude_node_id'] = $excludeNodeId;
+        }
+
+        if ($allowedNodeIds !== null) {
+            $allowedNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedNodeIds === []) {
+                $sql .= ' AND 1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedNodeIds as $index => $nodeId) {
+                    $key = 'allowed_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $sql .= ' AND n.id IN (' . implode(',', $holders) . ')';
+            }
         }
 
         $sql .= ' ORDER BY n.' . self::sanitizeSortColumn($sortBy) . ' ' . (strtoupper($sortOrder) === 'DESC' ? 'DESC' : 'ASC');
@@ -461,6 +507,7 @@ class Node
         string $search = '',
         ?int $locationId = null,
         ?int $excludeNodeId = null,
+        ?array $allowedNodeIds = null,
     ): int {
         $pdo = Database::getPdoConnection();
         $params = [];
@@ -482,6 +529,21 @@ class Node
             $params['exclude_node_id'] = $excludeNodeId;
         }
 
+        if ($allowedNodeIds !== null) {
+            $allowedNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedNodeIds === []) {
+                $sql .= ' AND 1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedNodeIds as $index => $nodeId) {
+                    $key = 'allowed_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $sql .= ' AND id IN (' . implode(',', $holders) . ')';
+            }
+        }
+
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
 
@@ -494,20 +556,20 @@ class Node
     public static function updateNode(string $uuid, array $data): bool
     {
         if (!self::isValidUuid($uuid)) {
-            App::getInstance(true)->getLogger()->error('Invalid UUID: ' . $uuid . ' for node: ' . $data['name'] . ' with data: ' . json_encode($data));
+            App::getInstance(true)->getLogger()->error('Invalid UUID: ' . $uuid . ' for node: ' . $data['name'] . ' with data: ' . \App\Helpers\LogRedactor::json($data));
 
             return false;
         }
 
         // Validate location_id if provided
         if (isset($data['location_id']) && !Location::getById($data['location_id'])) {
-            App::getInstance(true)->getLogger()->error('Invalid location_id: ' . $data['location_id'] . ' for node: ' . $data['name'] . ' with data: ' . json_encode($data));
+            App::getInstance(true)->getLogger()->error('Invalid location_id: ' . $data['location_id'] . ' for node: ' . $data['name'] . ' with data: ' . \App\Helpers\LogRedactor::json($data));
 
             return false;
         }
 
         // Convert boolean values to integers for database compatibility
-        $booleanFields = ['public', 'behind_proxy', 'maintenance_mode'];
+        $booleanFields = ['public', 'behind_proxy', 'maintenance_mode', 'allocation_firewall_enabled'];
         foreach ($booleanFields as $field) {
             if (isset($data[$field])) {
                 $data[$field] = $data[$field] ? 1 : 0;
@@ -548,20 +610,20 @@ class Node
     public static function updateNodeById(int $id, array $data): bool
     {
         if ($id <= 0) {
-            App::getInstance(true)->getLogger()->error('Invalid ID: ' . $id . ' for node: ' . $data['name'] . ' with data: ' . json_encode($data));
+            App::getInstance(true)->getLogger()->error('Invalid ID: ' . $id . ' for node: ' . $data['name'] . ' with data: ' . \App\Helpers\LogRedactor::json($data));
 
             return false;
         }
 
         // Validate location_id if provided
         if (isset($data['location_id']) && !Location::getById($data['location_id'])) {
-            App::getInstance(true)->getLogger()->error('Invalid location_id: ' . $data['location_id'] . ' for node: ' . $data['name'] . ' with data: ' . json_encode($data));
+            App::getInstance(true)->getLogger()->error('Invalid location_id: ' . $data['location_id'] . ' for node: ' . $data['name'] . ' with data: ' . \App\Helpers\LogRedactor::json($data));
 
             return false;
         }
 
         // Convert boolean values to integers for database compatibility
-        $booleanFields = ['public', 'behind_proxy', 'maintenance_mode'];
+        $booleanFields = ['public', 'behind_proxy', 'maintenance_mode', 'allocation_firewall_enabled'];
         foreach ($booleanFields as $field) {
             if (isset($data[$field])) {
                 $data[$field] = $data[$field] ? 1 : 0;
@@ -618,11 +680,7 @@ class Node
      */
     public static function getColumns(): array
     {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('DESCRIBE ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        return Database::getTableColumnDefinitions(self::$table);
     }
 
     /**
@@ -797,11 +855,11 @@ class Node
             $cachedNodeId = Cache::get($cacheKey);
             if (is_numeric($cachedNodeId) && (int) $cachedNodeId > 0) {
                 $cachedNode = self::getNodeById((int) $cachedNodeId);
-                // getNodeById already decrypts tokens — compare plaintext
+                // getNodeById already decrypts tokens - compare plaintext
                 if (
                     $cachedNode !== null
-                    && ($cachedNode['daemon_token_id'] ?? '') === $tokenId
-                    && ($cachedNode['daemon_token'] ?? '') === $tokenSecret
+                    && hash_equals($tokenId, (string) ($cachedNode['daemon_token_id'] ?? ''))
+                    && hash_equals($tokenSecret, (string) ($cachedNode['daemon_token'] ?? ''))
                 ) {
                     return $cachedNode;
                 }
@@ -820,7 +878,7 @@ class Node
                     continue;
                 }
 
-                if ($storedId === $tokenId && $storedSecret === $tokenSecret) {
+                if (hash_equals($tokenId, (string) $storedId) && hash_equals($tokenSecret, (string) $storedSecret)) {
                     Cache::put($cacheKey, (int) $row['id'], 5);
 
                     return self::decryptSensitiveFields($row);
@@ -840,6 +898,9 @@ class Node
 
     public static function count(array $conditions = []): int
     {
+        if (Database::unknownColumns(self::$table, $conditions) !== []) {
+            return 0;
+        }
         $pdo = Database::getPdoConnection();
         if ($conditions === []) {
             $stmt = $pdo->query('SELECT COUNT(*) FROM ' . self::$table);
@@ -847,10 +908,44 @@ class Node
             return (int) $stmt->fetchColumn();
         }
 
-        $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . self::$table . ' WHERE ' . implode(' AND ', array_map(fn ($k) => "$k = :$k", array_keys($conditions))));
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . self::$table . ' WHERE ' . implode(' AND ', array_map(fn ($k) => "`$k` = :$k", array_keys($conditions))));
         $stmt->execute($conditions);
 
         return (int) $stmt->fetchColumn();
+    }
+
+    /**
+     * Panel-managed config values sent to the daemon through POST /api/update.
+     * Mirrors the corresponding keys of generateWingsConfigYaml().
+     *
+     * @param array<string, mixed> $node
+     *
+     * @return array<string, mixed>
+     */
+    public static function buildPanelConfigurationPayload(array $node): array
+    {
+        $fqdn = (string) ($node['fqdn'] ?? 'localhost');
+
+        return [
+            'uuid' => (string) ($node['uuid'] ?? ''),
+            'token_id' => (string) ($node['daemon_token_id'] ?? ''),
+            'token' => (string) ($node['daemon_token'] ?? ''),
+            'api' => [
+                'host' => '0.0.0.0',
+                'port' => (int) ($node['daemonListen'] ?? 8443),
+                'ssl' => [
+                    'enabled' => ($node['scheme'] ?? 'https') === 'https',
+                    'cert' => '/etc/letsencrypt/live/' . $fqdn . '/fullchain.pem',
+                    'key' => '/etc/letsencrypt/live/' . $fqdn . '/privkey.pem',
+                ],
+                'upload_limit' => (int) ($node['upload_size'] ?? 100),
+            ],
+            'system' => [
+                'sftp' => [
+                    'bind_port' => (int) ($node['daemonSFTP'] ?? 2022),
+                ],
+            ],
+        ];
     }
 
     /**
@@ -906,11 +1001,35 @@ class Node
             $yaml .= '    public_hostname: ' . $fqdn . "\n";
             $yaml .= "    nginx_config_path: /etc/nginx/sites-available/featherwings-fastdl\n";
         }
+        if ($caps->supports(DaemonCapabilities::FEATURE_INSTALL_EXIT_CODE)) {
+            $yaml .= '  check_install_exit_code: ' . (!empty($node['wings_check_install_exit_code']) ? 'true' : 'false') . "\n";
+        }
+        if ($caps->supports(DaemonCapabilities::FEATURE_ALLOC_FIREWALL)) {
+            $yaml .= "  allocation_firewall:\n";
+            $yaml .= '    enabled: ' . (!empty($node['allocation_firewall_enabled']) ? 'true' : 'false') . "\n";
+            $yaml .= '    backend: ' . self::allocationFirewallBackend($node) . "\n";
+        }
+        if ($caps->supports(DaemonCapabilities::FEATURE_CPU_SHARES)) {
+            $yaml .= "docker:\n";
+            $yaml .= '  cpu_shares: ' . max(0, (int) ($node['wings_cpu_shares'] ?? 1024)) . "\n";
+        }
         $allowedMounts = Mount::getAllowedSourcesForNode((int) ($node['id'] ?? 0));
         $yaml .= rtrim(Yaml::dump(['allowed_mounts' => $allowedMounts], 3, 2, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE)) . "\n";
         $yaml .= "remote: '" . $remote . "'\n";
 
         return $yaml;
+    }
+
+    /**
+     * Backend written to system.allocation_firewall.backend for a node row.
+     *
+     * @param array<string, mixed> $node
+     */
+    public static function allocationFirewallBackend(array $node): string
+    {
+        $backend = strtolower(trim((string) ($node['allocation_firewall_backend'] ?? 'auto')));
+
+        return in_array($backend, self::ALLOCATION_FIREWALL_BACKENDS, true) ? $backend : 'auto';
     }
 
     /**

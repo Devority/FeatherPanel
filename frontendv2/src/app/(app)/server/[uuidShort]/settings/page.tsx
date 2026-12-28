@@ -15,13 +15,19 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { BlockedState } from '@/components/featherui/BlockedState';
 import * as React from 'react';
 import { useParams, useRouter, usePathname } from 'next/navigation';
 import axios from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { formatBackupLimitLabel } from '@/lib/server-utils';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
+import { ServerPageTips } from '@/components/server/ServerPageTips';
 import { PageCard } from '@/components/featherui/PageCard';
+import { CrashAutoRestartSetting } from '@/components/server/ServerCrashCard';
+import { ServerDevicesCard } from '@/components/server/ServerDevicesCard';
+import { ServerPrivateNetworksCard } from '@/components/server/ServerPrivateNetworksCard';
+import { HideIpsToggle } from '@/components/preferences/HideIpsToggle';
 import { Switch } from '@/components/ui/switch';
 import {
     Save,
@@ -34,11 +40,10 @@ import {
     User,
     KeyRound,
     Info,
-    Settings,
     Archive,
     AlertTriangle,
     Loader2,
-    Lock,
+    EyeOff,
     Link as LinkIcon,
     OctagonX,
     Power,
@@ -46,7 +51,8 @@ import {
 import { copyToClipboard } from '@/lib/utils';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { Checkbox } from '@/components/ui/checkbox';
+import { Checkbox, CheckboxField } from '@/components/ui/checkbox';
+import { KeepBackupsNotice, nothingToKeep, useKeepBackupsInfo } from '@/components/server/backup/KeepBackupsNotice';
 import { Label } from '@/components/ui/label';
 import { getApiErrorMessage } from '@/lib/api-errors';
 import {
@@ -67,6 +73,11 @@ import { isEnabled } from '@/lib/utils';
 import { supportsDaemonFeature } from '@/lib/daemonCapabilities';
 import { filesApi } from '@/lib/files-api';
 import { PageLoading } from '@/components/featherui/PageLoading';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { Sensitive } from '@/components/common/Sensitive';
+import { ServiceExpiryChip } from '@/components/common/ServiceExpiryChip';
+import { useDateFormatOptions } from '@/contexts/PreferencesContext';
+import { formatExpiryAbsolute } from '@/lib/service-expiry';
 
 interface SftpDetails {
     host: string;
@@ -89,6 +100,7 @@ export default function ServerSettingsPage() {
     const router = useRouter();
     const pathname = usePathname();
     const { t } = useTranslation();
+    const dateOpts = useDateFormatOptions();
     const { loading: settingsLoading, settings } = useSettings();
     const { hasPermission, loading: permissionsLoading } = useServerPermissions(uuidShort);
     const { getWidgets } = usePluginWidgets('server-settings');
@@ -126,6 +138,12 @@ export default function ServerSettingsPage() {
     const [mathQuestion, setMathQuestion] = React.useState({ num1: 0, num2: 0 });
     const [mathAnswer, setMathAnswer] = React.useState('');
     const [confirmServerName, setConfirmServerName] = React.useState('');
+    const [keepBackupsOnDelete, setKeepBackupsOnDelete] = React.useState(false);
+    const keepInfo = useKeepBackupsInfo(
+        showDeleteDialog && deleteStep === 4 && server && !server.is_subuser
+            ? `/api/user/servers/${uuidShort}/keep-backups`
+            : null,
+    );
 
     const generateMathQuestion = React.useCallback(() => {
         setMathQuestion({
@@ -235,8 +253,14 @@ export default function ServerSettingsPage() {
     const handleDelete = async () => {
         setDeleting(true);
         try {
-            await axios.delete(`/api/user/servers/${uuidShort}`);
+            const keep = keepBackupsOnDelete && !nothingToKeep(keepInfo);
+            const { data } = await axios.delete(`/api/user/servers/${uuidShort}`, {
+                params: keep ? { keep_backups: 1 } : undefined,
+            });
             toast.success(t('serverSettings.serverDeleted'));
+            if (keep) {
+                toast.info(t('keptBackups.keptAfterDelete', { count: String(Number(data?.data?.kept_backups ?? 0)) }));
+            }
             router.push('/dashboard');
         } catch (error) {
             console.error(error);
@@ -245,7 +269,7 @@ export default function ServerSettingsPage() {
         }
     };
 
-    const hasChanges = server?.name !== name || (server?.description || '') !== description;
+    const hasChanges = Boolean(server) && (server?.name !== name || (server?.description || '') !== description);
     const canEditBackupPolicy =
         Boolean(server && !server.is_subuser) && isEnabled(settings?.server_allow_user_backup_policy_edit ?? 'true');
     const canEditAutoStart = canRename && isEnabled(settings?.server_allow_user_auto_start ?? 'false');
@@ -296,6 +320,50 @@ export default function ServerSettingsPage() {
             setSavingAutoStart(false);
         }
     };
+    const generalDirty = canRename && hasChanges;
+    const backupDirty = canEditBackupPolicy && Boolean(hasBackupPolicyChanges);
+    const autoStartDirty = canEditAutoStart && Boolean(hasAutoStartChanges);
+    const unsaved = generalDirty || backupDirty || autoStartDirty;
+    const savingAny = saving || savingBackupPolicy || savingAutoStart;
+
+    // One request for every pending section: saving them one by one would refetch in between and
+    // drop the edits of the sections not saved yet.
+    const handleSaveAllPending = async () => {
+        if (!server || !unsaved) return;
+        const payload: Record<string, unknown> = {};
+        if (generalDirty) Object.assign(payload, { name, description });
+        if (backupDirty) payload.backup_retention_mode = backupRetentionMode === 'inherit' ? null : backupRetentionMode;
+        if (autoStartDirty) {
+            Object.assign(payload, {
+                auto_start: autoStart,
+                auto_start_delay: Math.max(0, Math.min(3600, autoStartDelay)),
+            });
+        }
+        setSaving(true);
+        try {
+            const { data } = await axios.put(`/api/user/servers/${uuidShort}`, payload);
+            if (data.success) {
+                toast.success(t('serverSettings.saveSuccess'));
+                await fetchData();
+            }
+        } catch (error) {
+            console.error(error);
+            toast.error(getApiErrorMessage(error, t, 'serverSettings.saveError'));
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const handleDiscardAll = () => {
+        if (!server) return;
+        setName(server.name);
+        setDescription(server.description || '');
+        const br = server.backup_retention_mode;
+        setBackupRetentionMode(br === 'fifo_rolling' || br === 'hard_limit' ? br : 'inherit');
+        setAutoStart(Boolean(server.auto_start));
+        setAutoStartDelay(Number(server.auto_start_delay) || 0);
+    };
+
     const resolvedSftpHost = server?.node?.sftp_subdomain || server?.sftp?.host || '';
     const resolvedSftpPort = server?.sftp?.port;
     const resolvedSftpUsername = server?.sftp?.username || '';
@@ -309,42 +377,23 @@ export default function ServerSettingsPage() {
     }
 
     if (loading && !server) {
-        return (
-            <div className='flex flex-col items-center justify-center py-24'>
-                <Loader2 className='text-primary h-12 w-12 animate-spin opacity-50' />
-                <p className='text-muted-foreground mt-4 font-medium'>{t('common.loading')}</p>
-            </div>
-        );
+        return <PageLoading />;
     }
 
     if (!canRename && !canReinstall && !canViewSftp) {
         return (
-            <div className='bg-card/40 border-border/5 flex flex-col items-center justify-center space-y-8 rounded-3xl border py-24 text-center backdrop-blur-3xl'>
-                <div className='relative'>
-                    <div className='absolute inset-0 scale-150 rounded-full bg-red-500/20 blur-3xl' />
-                    <div className='relative flex h-32 w-32 rotate-3 items-center justify-center rounded-3xl border-2 border-red-500/20 bg-red-500/10'>
-                        <Lock className='h-16 w-16 text-red-500' />
-                    </div>
-                </div>
-                <div className='max-w-md space-y-3 px-4'>
-                    <h2 className='text-3xl font-black tracking-tight uppercase'>{t('serverSettings.accessDenied')}</h2>
-                </div>
-                <Button
-                    variant='outline'
-                    size='default'
-                    className='mt-8 h-14 rounded-2xl px-10'
-                    onClick={() => router.push(`/server/${uuidShort}`)}
-                >
-                    {t('common.goBack')}
-                </Button>
-            </div>
+            <BlockedState
+                title={t('serverSettings.accessDenied')}
+                actionLabel={t('common.goBack')}
+                onAction={() => router.push(`/server/${uuidShort}`)}
+            />
         );
     }
 
     return (
-        <div key={pathname} className='mx-auto max-w-6xl space-y-8 pb-16 font-sans'>
+        <div key={pathname} className='space-y-6 pb-12 font-sans'>
             <WidgetRenderer widgets={getWidgets('server-settings', 'top-of-page')} />
-            <PageHeader title={t('serverSettings.title')} description={t('serverSettings.description')} />
+            <ServerPageHeader title={t('serverSettings.title')} description={t('serverSettings.description')} />
             <WidgetRenderer widgets={getWidgets('server-settings', 'after-header')} />
 
             <div className='grid min-w-0 grid-cols-1 gap-8 lg:grid-cols-12'>
@@ -356,27 +405,38 @@ export default function ServerSettingsPage() {
                     >
                         <div className='space-y-4'>
                             <div className='space-y-2'>
-                                <Label className='text-muted-foreground ml-1 text-xs font-bold tracking-wider uppercase'>
-                                    {t('serverSettings.serverName')}
-                                </Label>
+                                <Label className='text-sm font-medium'>{t('serverSettings.serverName')}</Label>
                                 <Input
                                     value={name}
                                     onChange={(e) => setName(e.target.value)}
                                     disabled={!canRename || saving}
-                                    className='bg-secondary/50 border-border/10 focus:border-primary/50 h-12 rounded-xl text-base font-medium'
+                                    className='bg-secondary/50 border-border/10 h-9 text-sm font-medium'
                                 />
                             </div>
                             <div className='space-y-2'>
-                                <Label className='text-muted-foreground ml-1 text-xs font-bold tracking-wider uppercase'>
-                                    {t('serverSettings.serverDescription')}
-                                </Label>
+                                <Label className='text-sm font-medium'>{t('serverSettings.serverDescription')}</Label>
                                 <Input
                                     value={description}
                                     onChange={(e) => setDescription(e.target.value)}
                                     disabled={!canRename || saving}
-                                    className='bg-secondary/50 border-border/10 focus:border-primary/50 h-12 rounded-xl text-base font-medium'
+                                    className='bg-secondary/50 border-border/10 h-9 text-sm font-medium'
                                 />
                             </div>
+
+                            {server?.expires_at ? (
+                                <div className='space-y-2'>
+                                    <Label className='text-sm font-medium'>{t('service_expiry.label')}</Label>
+                                    <div className='fp-surface-inset flex min-h-12 flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-2'>
+                                        <span className='text-sm font-medium tabular-nums'>
+                                            {formatExpiryAbsolute(server.expires_at, dateOpts)}
+                                        </span>
+                                        <ServiceExpiryChip expiresAt={server.expires_at} compact />
+                                    </div>
+                                    <p className='text-muted-foreground ml-1 text-xs break-words'>
+                                        {t('service_expiry.settings_help')}
+                                    </p>
+                                </div>
+                            ) : null}
 
                             {canRename && (
                                 <div className='flex gap-3 pt-2'>
@@ -401,7 +461,7 @@ export default function ServerSettingsPage() {
                                             setDescription(server?.description || '');
                                         }}
                                         disabled={saving || !hasChanges}
-                                        className='text-muted-foreground hover:text-foreground h-10 rounded-xl border-white/10 bg-transparent px-4 transition-all hover:bg-white/5'
+                                        className='text-muted-foreground hover:text-foreground border-border/60 hover:bg-muted/60 h-10 rounded-lg bg-transparent px-4 transition-all'
                                     >
                                         <RotateCcw className='mr-2 h-4 w-4' />
                                         {t('serverSettings.reset')}
@@ -419,24 +479,24 @@ export default function ServerSettingsPage() {
                         >
                             <div className='grid min-w-0 grid-cols-1 gap-6 md:grid-cols-2'>
                                 <div className='min-w-0 space-y-2'>
-                                    <Label className='text-muted-foreground ml-1 text-xs font-bold tracking-wider uppercase'>
+                                    <Label className='text-sm font-medium'>
                                         {t('serverSettings.backupLimitReadOnlyLabel')}
                                     </Label>
-                                    <div className='border-border/10 bg-muted/40 flex h-12 items-center rounded-xl border px-4 text-sm font-medium'>
+                                    <div className='fp-surface-inset flex h-9 items-center rounded-md border px-4 text-sm font-medium'>
                                         {server?.backup_limit != null
                                             ? formatBackupLimitLabel(server.backup_limit, t('common.disabled'))
-                                            : '-'}
+                                            : '—'}
                                     </div>
                                     <p className='text-muted-foreground ml-1 text-xs break-words'>
                                         {t('serverSettings.backupLimitReadOnlyHelp')}
                                     </p>
                                 </div>
                                 <div className='min-w-0 space-y-2'>
-                                    <Label className='text-muted-foreground ml-1 text-xs font-bold tracking-wider uppercase'>
+                                    <Label className='text-sm font-medium'>
                                         {t('admin.servers.form.backup_retention_mode')}
                                     </Label>
                                     <select
-                                        className='border-border/10 bg-secondary/50 h-12 w-full rounded-xl border px-3 text-sm'
+                                        className='fp-field w-full'
                                         value={backupRetentionMode}
                                         onChange={(e) =>
                                             setBackupRetentionMode(
@@ -495,7 +555,7 @@ export default function ServerSettingsPage() {
                             icon={Power}
                         >
                             <div className='space-y-6'>
-                                <div className='bg-muted/20 border-border/50 flex items-center justify-between rounded-xl border p-4'>
+                                <div className='fp-surface-inset flex items-center justify-between rounded-lg border p-4'>
                                     <div className='space-y-0.5 pr-4'>
                                         <Label>{t('serverSettings.autoStartLabel')}</Label>
                                     </div>
@@ -503,10 +563,11 @@ export default function ServerSettingsPage() {
                                         checked={autoStart}
                                         onCheckedChange={setAutoStart}
                                         disabled={savingAutoStart}
+                                        aria-label={t('serverSettings.autoStartLabel')}
                                     />
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-muted-foreground ml-1 text-xs font-bold tracking-wider uppercase'>
+                                    <Label className='text-sm font-medium'>
                                         {t('serverSettings.autoStartDelayLabel')}
                                     </Label>
                                     <Input
@@ -520,7 +581,6 @@ export default function ServerSettingsPage() {
                                                 Math.max(0, Math.min(3600, parseInt(e.target.value) || 0)),
                                             )
                                         }
-                                        className='h-12'
                                     />
                                     <p className='text-muted-foreground ml-1 text-xs'>
                                         {t('serverSettings.autoStartDelayHelp')}
@@ -545,7 +605,23 @@ export default function ServerSettingsPage() {
                         </PageCard>
                     )}
 
+                    {hasPermission('control.console') && (
+                        <CrashAutoRestartSetting uuidShort={uuidShort} canToggle={hasPermission('control.restart')} />
+                    )}
+
+                    {canReinstall && <ServerDevicesCard uuidShort={uuidShort} />}
+
+                    {canReinstall && <ServerPrivateNetworksCard uuidShort={uuidShort} />}
+
                     <WidgetRenderer widgets={getWidgets('server-settings', 'after-server-info')} />
+
+                    <PageCard
+                        title={t('privacy.serverCardTitle')}
+                        description={t('privacy.serverCardDescription')}
+                        icon={EyeOff}
+                    >
+                        <HideIpsToggle />
+                    </PageCard>
 
                     <PageCard
                         title={t('serverSettings.sftpDetails')}
@@ -554,18 +630,23 @@ export default function ServerSettingsPage() {
                     >
                         <div className='grid grid-cols-1 gap-6 md:grid-cols-2'>
                             <div className='space-y-2'>
-                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-[10px] font-black tracking-widest uppercase'>
+                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-xs font-semibold'>
                                     <ServerIcon className='h-3 w-3' />
                                     {t('serverSettings.sftpHost')}
                                 </Label>
-                                <div className='bg-secondary/50 border-border/10 group/input flex items-center gap-2 rounded-xl border p-1 pr-1 pl-4 transition-colors hover:border-blue-500/30'>
+                                <div className='bg-secondary/50 border-border/10 group/input flex items-center gap-2 rounded-lg border p-1 pr-1 pl-4 transition-colors hover:border-sky-500/30'>
                                     <code className='text-foreground/80 flex-1 truncate font-mono text-xs'>
-                                        {resolvedSftpHost ? `sftp://${resolvedSftpHost}` : t('common.nA')}
+                                        {resolvedSftpHost ? (
+                                            <Sensitive>{`sftp://${resolvedSftpHost}`}</Sensitive>
+                                        ) : (
+                                            t('common.nA')
+                                        )}
                                     </code>
                                     <Button
+                                        aria-label={t('common.copy')}
                                         variant='ghost'
                                         size='sm'
-                                        className='text-muted-foreground h-8 w-8 rounded-lg p-0 hover:bg-white/10 hover:text-blue-400'
+                                        className='text-muted-foreground hover:bg-muted/70 h-8 w-8 p-0 hover:text-sky-400'
                                         onClick={() =>
                                             copyToClipboard(resolvedSftpHost ? `sftp://${resolvedSftpHost}` : '')
                                         }
@@ -576,18 +657,23 @@ export default function ServerSettingsPage() {
                             </div>
 
                             <div className='space-y-2'>
-                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-[10px] font-black tracking-widest uppercase'>
+                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-xs font-semibold'>
                                     <Hash className='h-3 w-3' />
                                     {t('serverSettings.sftpPort')}
                                 </Label>
-                                <div className='bg-secondary/50 border-border/10 group/input flex items-center gap-2 rounded-xl border p-1 pr-1 pl-4 transition-colors hover:border-blue-500/30'>
+                                <div className='bg-secondary/50 border-border/10 group/input flex items-center gap-2 rounded-lg border p-1 pr-1 pl-4 transition-colors hover:border-sky-500/30'>
                                     <code className='text-foreground/80 flex-1 truncate font-mono text-xs'>
-                                        {server?.sftp?.port || t('common.nA')}
+                                        {server?.sftp?.port ? (
+                                            <Sensitive>{server.sftp.port}</Sensitive>
+                                        ) : (
+                                            t('common.nA')
+                                        )}
                                     </code>
                                     <Button
+                                        aria-label={t('common.copy')}
                                         variant='ghost'
                                         size='sm'
-                                        className='text-muted-foreground h-8 w-8 rounded-lg p-0 hover:bg-white/10 hover:text-blue-400'
+                                        className='text-muted-foreground hover:bg-muted/70 h-8 w-8 p-0 hover:text-sky-400'
                                         onClick={() => copyToClipboard(server?.sftp?.port?.toString() || '')}
                                     >
                                         <Copy className='h-3.5 w-3.5' />
@@ -596,18 +682,23 @@ export default function ServerSettingsPage() {
                             </div>
 
                             <div className='space-y-2'>
-                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-[10px] font-black tracking-widest uppercase'>
+                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-xs font-semibold'>
                                     <User className='h-3 w-3' />
                                     {t('serverSettings.sftpUsername')}
                                 </Label>
-                                <div className='bg-secondary/50 border-border/10 group/input flex items-center gap-2 rounded-xl border p-1 pr-1 pl-4 transition-colors hover:border-blue-500/30'>
+                                <div className='bg-secondary/50 border-border/10 group/input flex items-center gap-2 rounded-lg border p-1 pr-1 pl-4 transition-colors hover:border-sky-500/30'>
                                     <code className='text-foreground/80 flex-1 truncate font-mono text-xs'>
-                                        {server?.sftp?.username || t('common.nA')}
+                                        {server?.sftp?.username ? (
+                                            <Sensitive>{server.sftp.username}</Sensitive>
+                                        ) : (
+                                            t('common.nA')
+                                        )}
                                     </code>
                                     <Button
+                                        aria-label={t('common.copy')}
                                         variant='ghost'
                                         size='sm'
-                                        className='text-muted-foreground h-8 w-8 rounded-lg p-0 hover:bg-white/10 hover:text-blue-400'
+                                        className='text-muted-foreground hover:bg-muted/70 h-8 w-8 p-0 hover:text-sky-400'
                                         onClick={() => copyToClipboard(server?.sftp?.username || '')}
                                     >
                                         <Copy className='h-3.5 w-3.5' />
@@ -616,12 +707,12 @@ export default function ServerSettingsPage() {
                             </div>
 
                             <div className='space-y-2'>
-                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-[10px] font-black tracking-widest uppercase'>
+                                <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-xs font-semibold'>
                                     <KeyRound className='h-3 w-3' />
                                     {t('serverSettings.sftpPassword')}
                                 </Label>
-                                <div className='bg-secondary/50 border-border/10 flex h-10.5 items-center gap-2 rounded-xl border border-dashed px-4'>
-                                    <span className='text-muted-foreground/60 text-xs italic'>
+                                <div className='bg-secondary/50 border-border/10 flex h-10.5 items-center gap-2 rounded-lg border border-dashed px-4'>
+                                    <span className='text-muted-foreground text-xs'>
                                         {t('serverSettings.sftpPasswordPlaceholder')}
                                     </span>
                                 </div>
@@ -629,26 +720,28 @@ export default function ServerSettingsPage() {
                         </div>
 
                         <div className='space-y-2 pt-6'>
-                            <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-[10px] font-black tracking-widest uppercase'>
+                            <Label className='text-muted-foreground ml-1 flex items-center gap-2 text-xs font-semibold'>
                                 <LinkIcon className='h-3 w-3' />
                                 {t('serverSettings.sftpUrl')}
                             </Label>
-                            <div className='group/input flex items-center gap-2 rounded-xl border border-white/5 bg-white/5 p-1 pr-1 pl-4 transition-colors hover:border-blue-500/30'>
+                            <div className='group/input border-border/50 bg-muted/40 flex items-center gap-2 rounded-lg border p-1 pr-1 pl-4 transition-colors hover:border-sky-500/30'>
                                 <code className='text-foreground/80 flex-1 truncate font-mono text-xs'>
-                                    {resolvedSftpUrl || t('common.nA')}
+                                    {resolvedSftpUrl ? <Sensitive>{resolvedSftpUrl}</Sensitive> : t('common.nA')}
                                 </code>
                                 <Button
+                                    aria-label={t('common.copy')}
                                     variant='ghost'
                                     size='sm'
-                                    className='text-muted-foreground h-8 w-8 rounded-lg p-0 hover:bg-white/10 hover:text-blue-400'
+                                    className='text-muted-foreground hover:bg-muted/70 h-8 w-8 p-0 hover:text-sky-400'
                                     onClick={() => copyToClipboard(resolvedSftpUrl || '')}
                                 >
                                     <Copy className='h-3.5 w-3.5' />
                                 </Button>
                                 <Button
+                                    aria-label={t('common.open')}
                                     variant='ghost'
                                     size='sm'
-                                    className='text-muted-foreground h-8 w-8 rounded-lg p-0 hover:bg-white/10 hover:text-blue-400'
+                                    className='text-muted-foreground hover:bg-muted/70 h-8 w-8 p-0 hover:text-sky-400'
                                     onClick={() => {
                                         if (resolvedSftpUrl) {
                                             window.open(resolvedSftpUrl, '_blank');
@@ -660,11 +753,11 @@ export default function ServerSettingsPage() {
                             </div>
                         </div>
 
-                        <div className='mt-6 rounded-2xl border border-blue-500/10 bg-blue-500/5 p-4'>
+                        <div className='mt-6 rounded-lg border border-sky-500/30 p-3.5'>
                             <div className='flex items-start gap-3'>
-                                <Info className='mt-0.5 h-5 w-5 shrink-0 text-blue-500' />
+                                <Info className='mt-0.5 h-4 w-4 shrink-0 text-sky-500' />
                                 <div className='space-y-2'>
-                                    <h4 className='text-sm font-bold tracking-wide text-blue-500 uppercase'>
+                                    <h4 className='text-foreground text-sm font-medium'>
                                         {t('serverSettings.sftpInfoTitle')}
                                     </h4>
                                     <p className='text-muted-foreground text-xs leading-relaxed'>
@@ -680,12 +773,12 @@ export default function ServerSettingsPage() {
                 <div className='min-w-0 space-y-8 lg:col-span-4'>
                     {canAbortInstall && (
                         <PageCard title={t('serverSettings.abortInstall')} icon={OctagonX} variant='warning'>
-                            <p className='text-xs leading-relaxed font-medium text-orange-200/60'>
+                            <p className='text-muted-foreground text-sm leading-relaxed'>
                                 {t('serverSettings.abortInstallDescription')}
                             </p>
                             <Button
-                                variant='destructive'
-                                className='mt-4 h-12 w-full rounded-xl border border-orange-500/20 bg-orange-500/10 text-xs font-black tracking-widest text-orange-500 uppercase hover:border-orange-500/50 hover:bg-orange-500/20'
+                                variant='outline'
+                                className='mt-4 w-full'
                                 loading={abortingInstall}
                                 onClick={handleAbortInstall}
                             >
@@ -697,14 +790,14 @@ export default function ServerSettingsPage() {
 
                     {canReinstall && (
                         <>
-                            <PageCard title={t('serverSettings.reinstallServer')} icon={Settings} variant='warning'>
-                                <p className='text-xs leading-relaxed font-medium text-orange-200/60'>
+                            <PageCard title={t('serverSettings.reinstallServer')} icon={RotateCcw}>
+                                <p className='text-muted-foreground text-sm leading-relaxed'>
                                     {t('serverSettings.reinstallWarning')}
                                 </p>
 
                                 <Button
-                                    variant='destructive'
-                                    className='mt-4 h-12 w-full rounded-xl border border-orange-500/20 bg-orange-500/10 text-xs font-black tracking-widest text-orange-500 uppercase hover:border-orange-500/50 hover:bg-orange-500/20'
+                                    variant='outline'
+                                    className='mt-4 w-full'
                                     onClick={() => setShowReinstallDialog(true)}
                                 >
                                     {t('serverSettings.reinstallServer')}
@@ -716,13 +809,13 @@ export default function ServerSettingsPage() {
 
                     {canDeleteServer && (
                         <PageCard title={t('serverSettings.deleteServer')} icon={AlertTriangle} variant='danger'>
-                            <p className='text-xs leading-relaxed font-medium text-red-200/60'>
+                            <p className='text-muted-foreground text-sm leading-relaxed'>
                                 {t('serverSettings.deleteServerDescription')}
                             </p>
 
                             <Button
                                 variant='destructive'
-                                className='mt-4 h-12 w-full rounded-xl border border-red-500/20 bg-red-500/10 text-xs font-black tracking-widest text-red-500 uppercase hover:border-red-500/50 hover:bg-red-500/20'
+                                className='mt-4 w-full'
                                 onClick={() => {
                                     setShowDeleteDialog(true);
                                     setDeleteStep(1);
@@ -760,13 +853,13 @@ export default function ServerSettingsPage() {
                                 {t('serverSettings.typeReinstallToConfirm')}
                             </p>
                         </div>
-                        <div className='flex items-center gap-2 rounded-xl border border-orange-500/20 bg-orange-500/5 p-4'>
+                        <div className='fp-surface-inset flex items-center gap-2 rounded-lg border p-4'>
                             <Checkbox
                                 id='wipeFiles'
                                 checked={wipeFilesOnReinstall}
                                 onCheckedChange={setWipeFilesOnReinstall}
                             />
-                            <Label htmlFor='wipeFiles' className='cursor-pointer text-sm text-orange-200'>
+                            <Label htmlFor='wipeFiles' className='cursor-pointer text-sm'>
                                 {t('serverSettings.wipeFiles')}
                             </Label>
                         </div>
@@ -790,17 +883,17 @@ export default function ServerSettingsPage() {
             <Dialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>
                 <DialogContent className='sm:max-w-md'>
                     <DialogHeader>
-                        <DialogTitle className='flex items-center gap-2 text-red-500'>
+                        <DialogTitle className='flex items-center gap-2'>
                             <AlertTriangle className='h-5 w-5' />
-                            {t('serverSettings.deleteServer')} (Step {deleteStep}/4)
+                            {t('serverSettings.deleteServer')} {t('ui.server.settings.step')} {deleteStep}/4)
                         </DialogTitle>
                     </DialogHeader>
 
                     <div className='py-4'>
                         {deleteStep === 1 && (
                             <div className='space-y-4'>
-                                <div className='space-y-2 rounded-xl border border-red-500/20 bg-red-500/5 p-4 text-sm text-red-200'>
-                                    <p className='font-bold'>{t('serverSettings.deleteServerStep1Title')}</p>
+                                <div className='space-y-2 rounded-lg border border-red-500/25 bg-red-500/10 p-4 text-sm text-red-700 dark:text-red-400'>
+                                    <p className='font-semibold'>{t('serverSettings.deleteServerStep1Title')}</p>
                                     <p>{t('serverSettings.deleteServerStep1Description')}</p>
                                 </div>
                             </div>
@@ -840,7 +933,7 @@ export default function ServerSettingsPage() {
                                         type='number'
                                         value={mathAnswer}
                                         onChange={(e) => setMathAnswer(e.target.value)}
-                                        placeholder='Answer'
+                                        placeholder={t('ui.server.settings.answer')}
                                     />
                                 </div>
                             </div>
@@ -852,7 +945,7 @@ export default function ServerSettingsPage() {
                                     {t('serverSettings.deleteServerStep4Description')}
                                 </p>
                                 <div className='space-y-2'>
-                                    <p className='rounded border border-white/10 bg-white/5 p-2 font-mono text-xs'>
+                                    <p className='border-border/60 bg-muted/40 rounded border p-2 font-mono text-xs'>
                                         {server?.name}
                                     </p>
                                     <Input
@@ -861,11 +954,24 @@ export default function ServerSettingsPage() {
                                         placeholder={t('serverSettings.deleteServerStep4Placeholder')}
                                     />
                                 </div>
+                                <CheckboxField
+                                    className='fp-surface-inset rounded-lg border p-3'
+                                    checked={keepBackupsOnDelete && !nothingToKeep(keepInfo)}
+                                    onCheckedChange={setKeepBackupsOnDelete}
+                                    disabled={nothingToKeep(keepInfo)}
+                                    label={t('serverSettings.keepBackupsOnDelete')}
+                                    description={
+                                        nothingToKeep(keepInfo)
+                                            ? t('keptBackups.nothingToKeep')
+                                            : t('serverSettings.keepBackupsOnDeleteHint')
+                                    }
+                                />
+                                <KeepBackupsNotice info={keepInfo} checked={keepBackupsOnDelete} />
                             </div>
                         )}
                     </div>
 
-                    <DialogFooter className='gap-2 sm:gap-0'>
+                    <DialogFooter className='gap-2'>
                         <Button variant='ghost' onClick={() => setShowDeleteDialog(false)}>
                             {t('common.cancel')}
                         </Button>
@@ -897,6 +1003,14 @@ export default function ServerSettingsPage() {
                     </DialogFooter>
                 </DialogContent>
             </Dialog>
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                onSave={() => void handleSaveAllPending()}
+                onDiscard={handleDiscardAll}
+                saving={savingAny}
+            />
+            <ServerPageTips page='settings' />
         </div>
     );
 }

@@ -49,7 +49,7 @@ Sections merged by the panel: **`server`**, **`vds`**, **`webspace`**, **`client
 
 ⚠️ Keys like `"dashboard"` (seen in some minecraft addons) are **silently ignored**.
 
-### Real example — discordplus (admin)
+### Real example - discordplus (admin)
 
 ```json
 {
@@ -70,7 +70,7 @@ Sections merged by the panel: **`server`**, **`vds`**, **`webspace`**, **`client
 }
 ```
 
-### Real example — minecraftutils (server group)
+### Real example - minecraftutils (server group)
 
 ```json
 {
@@ -96,7 +96,7 @@ Server items may be filtered by spell IDs via settings (`plugin-sidebar-server-a
 
 Array of objects. Required: `id`, `page`, `location`, `component`.
 
-### Real example — discordplus (truncated)
+### Real example - discordplus (truncated)
 
 ```json
 [
@@ -155,7 +155,7 @@ const res = await fetch('/api/user/discordplus/status', {
 });
 ```
 
-Or use `window.FeatherPanel.api` / postMessage bridge — [power-sdk.md](./power-sdk.md).
+Or use `window.FeatherPanel.api` / postMessage bridge - [power-sdk.md](./power-sdk.md).
 
 ## `index.js` patterns (real)
 
@@ -166,3 +166,39 @@ Or use `window.FeatherPanel.api` / postMessage bridge — [power-sdk.md](./power
 ## Related docs
 
 - [public-pages.md](./public-pages.md) · [themes.md](./themes.md) · [ui-packs.md](./ui-packs.md) · [power-sdk.md](./power-sdk.md) · [examples.md](./examples.md)
+
+
+## Official iframe SDK
+
+Widget and page iframes can load `/components/_sdk/featherpanel-plugin.js` for theme sync, host toasts, navigation, confirm dialogs, context, and automatic height reporting. See [iframe-sdk.md](./iframe-sdk.md).
+
+
+## File manager context menu
+
+Host plugins can append items to a file row's context menu by registering a middleware hook on `fp:files:contextmenu` (`FP_ACTIONS.FILES_CONTEXTMENU`) from `Frontend/index.js`:
+
+```js
+window.FeatherPanel.actions.register('fp:files:contextmenu', {
+  id: 'myplugin-file-action',
+  handler: async (ctx, next) => {
+    const items = Array.isArray(ctx.items) ? ctx.items : [];
+    items.push({
+      key: 'plugin-myplugin-scan',
+      label: 'Scan file',
+      onSelect: () => window.FeatherPanel.toast.info('Scanning ' + (ctx.path || '')),
+    });
+    ctx.items = items;
+    await next();
+  },
+});
+```
+
+The context includes `file`, `path`, `directory`, `serverUuid`, and `items`. Returning items with a `label` is enough; the host uses a generic icon when none is provided.
+
+## Extra host slots
+
+In addition to the existing widget locations, the panel now ships these `PluginSlot` ids:
+
+- `toolbar.vds-header` and `toolbar.vds-console` on the VDS console (same idea as `toolbar.server-header` / `toolbar.server-console`)
+- `shell.topbar-actions` next to the user menu in the top bar
+- `shell.user-menu` inside the user menu dropdown, above the footer

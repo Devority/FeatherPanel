@@ -42,6 +42,54 @@ export function escapeHtml(value) {
         .replaceAll("'", '&#39;');
 }
 
+export function escapeMarkdownTableCell(value) {
+    let escaped = '';
+
+    for (const character of String(value ?? '')) {
+        switch (character) {
+            case '\\':
+                escaped += '\\\\';
+                break;
+            case '|':
+                escaped += '\\|';
+                break;
+            case '<':
+                escaped += '&lt;';
+                break;
+            case '>':
+                escaped += '&gt;';
+                break;
+            case '&':
+                escaped += '&amp;';
+                break;
+            case '`':
+                escaped += '\\`';
+                break;
+            case '[':
+                escaped += '\\[';
+                break;
+            case ']':
+                escaped += '\\]';
+                break;
+            case '*':
+                escaped += '\\*';
+                break;
+            case '_':
+                escaped += '\\_';
+                break;
+            case '\r':
+                break;
+            case '\n':
+                escaped += '<br>';
+                break;
+            default:
+                escaped += character;
+        }
+    }
+
+    return escaped;
+}
+
 export function ensureDir(dir) {
     fs.mkdirSync(dir, { recursive: true });
 }
@@ -82,7 +130,7 @@ export function renderDocsPage({ title, description = '', active = 'home', body,
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>${escapeHtml(title)} — FeatherPanel Docs</title>
+  <title>${escapeHtml(title)} - FeatherPanel Docs</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />${descTag}
   <link rel="stylesheet" href="${DOCS_BASE}/assets/docs.css" />
 </head>

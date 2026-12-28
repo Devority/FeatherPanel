@@ -27,6 +27,13 @@ class FeatherQuilldClient
     public const DEFAULT_TIMEOUT = 30;
 
     /**
+     * Test hook: when set, replaces the HTTP call and gets (webNode, method, path, jsonBody).
+     *
+     * @var (\Closure(array<string, mixed>, string, string, ?array<string, mixed>): array{ok: bool, status: int, body: mixed, error: ?string})|null
+     */
+    public static ?\Closure $sender = null;
+
+    /**
      * @param array<string, mixed> $webNode decrypted web node row
      * @param array<string, mixed>|null $jsonBody
      *
@@ -39,6 +46,9 @@ class FeatherQuilldClient
         ?array $jsonBody = null,
         int $timeout = self::DEFAULT_TIMEOUT,
     ): array {
+        if (self::$sender !== null) {
+            return (self::$sender)($webNode, $method, $path, $jsonBody);
+        }
         $baseUrl = WingsUrlHelper::buildFromNode($webNode);
         $tokenId = trim((string) ($webNode['daemon_token_id'] ?? ''));
         $token = trim((string) ($webNode['daemon_token'] ?? ''));
@@ -447,6 +457,22 @@ class FeatherQuilldClient
      *
      * @return array{ok: bool, status: int, body: mixed, error: ?string}
      */
+    public static function getWebSpaceImageCache(array $webNode, string $uuid): array
+    {
+        return self::request($webNode, 'GET', '/api/webspaces/' . $uuid . '/image-cache', null, 15);
+    }
+
+    /**
+     * @param array<string, mixed> $webNode
+     * @param list<string> $paths empty = purge the whole site cache
+     *
+     * @return array{ok: bool, status: int, body: mixed, error: ?string}
+     */
+    public static function purgeWebSpaceImageCache(array $webNode, string $uuid, array $paths = []): array
+    {
+        return self::request($webNode, 'POST', '/api/webspaces/' . $uuid . '/image-cache/purge', ['paths' => array_values($paths)], 60);
+    }
+
     public static function getWebSpaceRedis(array $webNode, string $uuid): array
     {
         return self::request($webNode, 'GET', '/api/webspaces/' . $uuid . '/redis', null, 30);
@@ -658,6 +684,16 @@ class FeatherQuilldClient
     public static function getWebSpaceUtilization(array $webNode, string $uuid): array
     {
         return self::request($webNode, 'GET', '/api/webspaces/' . $uuid . '/utilization', null, 15);
+    }
+
+    /**
+     * @param array<string, mixed> $webNode
+     *
+     * @return array{ok: bool, status: int, body: mixed, error: ?string}
+     */
+    public static function getWebSpaceUtilizationHistory(array $webNode, string $uuid, int $minutes): array
+    {
+        return self::request($webNode, 'GET', '/api/webspaces/' . $uuid . '/utilization/history?minutes=' . max(1, min(1440, $minutes)), null, 15);
     }
 
     /**
@@ -1274,6 +1310,18 @@ class FeatherQuilldClient
         return self::request($webNode, 'GET', '/api/webspaces/' . $uuid . '/proxy-logs?' . http_build_query($queryParams));
     }
 
+    /**
+     * Firewall dashboard numbers (overview + recent events) computed by the daemon for one WebSpace.
+     *
+     * @return array{ok: bool, status: int, body: mixed, error: ?string}
+     */
+    public static function getWebSpaceWafStats(array $webNode, string $uuid, string $range = '24h', int $events = 50): array
+    {
+        $query = ['range' => $range, 'events' => max(1, min(200, $events))];
+
+        return self::request($webNode, 'GET', '/api/webspaces/' . $uuid . '/waf/stats?' . http_build_query($query), null, 20);
+    }
+
     /** @return array{ok: bool, status: int, body: mixed, error: ?string} */
     public static function rotateWebSpaceProxyLogs(array $webNode, string $uuid, ?string $domain = null): array
     {
@@ -1528,7 +1576,7 @@ class FeatherQuilldClient
     /** @return array{ok: bool, status: int, body: mixed, error: ?string} */
     public static function syncWebSpaceSchedules(array $webNode, string $uuid): array
     {
-        // Keep this short — panel CRUD must not hang waiting on a slow/unreachable daemon.
+        // Keep this short - panel CRUD must not hang waiting on a slow/unreachable daemon.
         return self::request($webNode, 'POST', '/api/webspaces/' . $uuid . '/schedules/sync', null, 10);
     }
 

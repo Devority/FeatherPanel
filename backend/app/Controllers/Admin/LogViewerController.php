@@ -173,6 +173,7 @@ class LogViewerController
         } catch (\Exception $e) {
             return ApiResponse::error(
                 'Failed to fetch logs: ' . $e->getMessage(),
+                'INTERNAL_SERVER_ERROR',
                 500,
             );
         }
@@ -241,6 +242,7 @@ class LogViewerController
         } catch (\Exception $e) {
             return ApiResponse::error(
                 'Failed to clear logs: ' . $e->getMessage(),
+                'INTERNAL_SERVER_ERROR',
                 500,
             );
         }
@@ -318,6 +320,7 @@ class LogViewerController
         } catch (\Exception $e) {
             return ApiResponse::error(
                 'Failed to fetch log files: ' . $e->getMessage(),
+                'INTERNAL_SERVER_ERROR',
                 500,
             );
         }
@@ -443,7 +446,7 @@ class LogViewerController
                 );
                 $results['web'] = LogHelper::uploadPaste($webContent, 'featherpanel-web');
             } else {
-                // Do not fail the whole upload if web logs are missing – this is expected on some setups.
+                // Do not fail the whole upload if web logs are missing - this is expected on some setups.
                 $results['web'] = [
                     'success' => false,
                     'error' => 'Web log file not found (this is normal when web server logs are external)',
@@ -509,6 +512,7 @@ class LogViewerController
         } catch (\Exception $e) {
             return ApiResponse::error(
                 'Failed to upload logs: ' . $e->getMessage(),
+                'INTERNAL_SERVER_ERROR',
                 500,
             );
         }

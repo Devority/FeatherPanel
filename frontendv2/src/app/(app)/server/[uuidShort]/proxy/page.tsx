@@ -30,13 +30,14 @@ import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { cn, isEnabled } from '@/lib/utils';
 import type { Proxy, ProxiesResponse } from '@/types/server';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
 import { EmptyState } from '@/components/featherui/EmptyState';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
 import { safeBack } from '@/lib/safe-back';
 import { supportsDaemonFeature } from '@/lib/daemonCapabilities';
 import { PageLoading } from '@/components/featherui/PageLoading';
 import { getApiErrorMessage } from '@/lib/api-errors';
+import { Sensitive } from '@/components/common/Sensitive';
 
 export default function ServerProxyPage() {
     const { uuidShort } = useParams();
@@ -134,52 +135,50 @@ export default function ServerProxyPage() {
 
     if (!proxyEnabled) {
         return (
-            <EmptyState
-                title={t('serverProxy.featureDisabled')}
-                description={t('serverProxy.featureDisabledDescription')}
-                icon={ArrowRightLeft}
-                action={
-                    <Button variant='secondary' onClick={() => safeBack(router)}>
-                        {t('common.goBack')}
-                    </Button>
-                }
-            />
-        );
-    }
-
-    if (loading && proxies.length === 0) {
-        return (
-            <div key={pathname} className='flex flex-col items-center justify-center py-24'>
-                <Loader2 className='text-primary h-12 w-12 animate-spin opacity-50' />
-                <p className='text-muted-foreground mt-4 animate-pulse font-medium'>{t('common.loading')}</p>
+            <div className='space-y-6'>
+                <ServerPageHeader title={t('serverProxy.title')} description={t('serverProxy.description')} />
+                <EmptyState
+                    title={t('serverProxy.featureDisabled')}
+                    description={t('serverProxy.featureDisabledDescription')}
+                    icon={ArrowRightLeft}
+                    action={
+                        <Button variant='secondary' onClick={() => safeBack(router)}>
+                            {t('common.goBack')}
+                        </Button>
+                    }
+                />
             </div>
         );
     }
 
+    if (loading && proxies.length === 0) {
+        return <PageLoading />;
+    }
+
     return (
-        <div key={pathname} className='space-y-8 pb-12'>
+        <div key={pathname} className='space-y-6 pb-12'>
             <WidgetRenderer widgets={getWidgets('server-proxy', 'top-of-page')} />
 
-            <PageHeader
+            <ServerPageHeader
                 title={t('serverProxy.title')}
                 description={
                     <>
                         {t('serverProxy.description')}
-                        <span className='ml-2 rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-sm font-bold'>
+                        <span className='border-border/60 bg-muted/40 ml-2 rounded-md border px-2 py-0.5 text-sm font-semibold'>
                             {proxies.length} / {maxProxies > 0 ? maxProxies : '∞'}
                         </span>
                     </>
                 }
                 actions={
-                    <div className='flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3'>
+                    <div className='flex w-full flex-wrap gap-2 sm:w-auto sm:flex-nowrap sm:items-center sm:gap-3'>
                         {showHeaderCreateAction && (
                             <Button
                                 size='default'
                                 onClick={() => router.push(`/server/${uuidShort}/proxy/new`)}
                                 disabled={isMaxReached || loading}
-                                className='order-1 w-full sm:order-2 sm:w-auto'
+                                className='order-1 min-w-0 flex-1 sm:order-2 sm:flex-none'
                             >
-                                <Plus className='mr-2 h-5 w-5' />
+                                <Plus className='mr-2 h-4 w-4' />
                                 {t('serverProxy.createProxy')}
                             </Button>
                         )}
@@ -191,7 +190,7 @@ export default function ServerProxyPage() {
                             className='order-2 sm:order-1'
                             aria-label={t('serverProxy.refresh')}
                         >
-                            <RefreshCw className={cn('h-5 w-5 sm:mr-2', loading && 'animate-spin')} />
+                            <RefreshCw className={cn('h-4 w-4 sm:mr-2', loading && 'animate-spin')} />
                             <span className='hidden sm:inline'>{t('serverProxy.refresh')}</span>
                         </Button>
                     </div>
@@ -199,18 +198,14 @@ export default function ServerProxyPage() {
             />
             <WidgetRenderer widgets={getWidgets('server-proxy', 'after-header')} />
 
-            <div className='animate-in slide-in-from-top relative overflow-hidden rounded-3xl border border-blue-500/20 bg-blue-500/10 p-6 backdrop-blur-xl duration-500'>
-                <div className='relative z-10 flex items-start gap-5'>
-                    <div className='flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-blue-500/30 bg-blue-500/20'>
-                        <Info className='h-6 w-6 text-blue-500' />
+            <div className='rounded-lg border border-sky-500/30 px-3.5 py-3 text-sm'>
+                <div className='flex items-start gap-3'>
+                    <div className='mt-0.5 shrink-0'>
+                        <Info className='h-4 w-4 text-sky-500' />
                     </div>
                     <div className='space-y-1'>
-                        <h3 className='text-lg leading-none font-bold tracking-tight text-blue-500 uppercase'>
-                            {t('serverProxy.infoTitle')}
-                        </h3>
-                        <p className='text-sm leading-relaxed font-medium text-blue-500/80'>
-                            {t('serverProxy.infoDescription')}
-                        </p>
+                        <h3 className='text-foreground font-medium'>{t('serverProxy.infoTitle')}</h3>
+                        <p className='text-muted-foreground'>{t('serverProxy.infoDescription')}</p>
                     </div>
                 </div>
             </div>
@@ -236,22 +231,24 @@ export default function ServerProxyPage() {
                     }
                 />
             ) : (
-                <div className='grid grid-cols-1 gap-4'>
+                <ResourceTable>
                     {proxies.map((proxy) => (
                         <ResourceCard
                             key={proxy.id}
                             icon={proxy.ssl ? CheckCircle : ArrowRightLeft}
                             iconWrapperClassName={
                                 proxy.ssl
-                                    ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-500'
-                                    : 'bg-white/5 border-white/10 text-muted-foreground'
+                                    ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-400'
+                                    : 'bg-muted/40 border-border/60 text-muted-foreground'
                             }
                             title={proxy.domain}
                             description={
                                 <div className='flex flex-col gap-1'>
                                     <div className='text-muted-foreground flex items-center gap-2'>
                                         <Network className='h-3 w-3 opacity-50' />
-                                        <span className='text-foreground/70 text-xs font-bold'>{proxy.ip}</span>
+                                        <span className='text-foreground/70 text-xs font-semibold'>
+                                            <Sensitive>{proxy.ip}</Sensitive>
+                                        </span>
                                     </div>
                                     <div className='text-muted-foreground flex items-center gap-2'>
                                         <Globe className='h-3 w-3 opacity-50' />
@@ -273,7 +270,7 @@ export default function ServerProxyPage() {
                                           {
                                               label: t('serverProxy.sslEnabled'),
                                               className:
-                                                  'bg-emerald-500/10 text-emerald-500 border border-emerald-500/20',
+                                                  'border bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-400',
                                           },
                                       ]
                                     : []),
@@ -282,18 +279,21 @@ export default function ServerProxyPage() {
                                 canManage && (
                                     <div className='flex items-center gap-3'>
                                         <Button
-                                            variant='destructive'
+                                            aria-label={t('common.delete')}
+                                            title={t('common.delete')}
+                                            variant='ghost'
+                                            size='sm'
                                             onClick={() => promptDelete(proxy)}
-                                            className='h-10 w-10 rounded-xl p-0'
+                                            className='hover:bg-destructive/10 hover:text-destructive h-8 w-8 p-0'
                                         >
-                                            <Trash2 className='h-5 w-5 stroke-2' />
+                                            <Trash2 className='h-4 w-4' />
                                         </Button>
                                     </div>
                                 )
                             }
                         />
                     ))}
-                </div>
+                </ResourceTable>
             )}
 
             <WidgetRenderer widgets={getWidgets('server-proxy', 'after-proxies-list')} />

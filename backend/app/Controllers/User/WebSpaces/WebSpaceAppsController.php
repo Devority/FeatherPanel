@@ -19,14 +19,20 @@ namespace App\Controllers\User\WebSpaces;
 
 use App\Chat\WebNode;
 use App\Helpers\ApiResponse;
+use App\Chat\WebSpaceDatabase;
+use App\Config\ConfigInterface;
+use App\Helpers\WebSpaceLimits;
 use App\Helpers\WebSpaceGateway;
 use App\WebSpaceSubuserPermissions;
 use App\Helpers\FeatherQuilldClient;
 use App\Helpers\WebSpaceAppsCatalog;
 use App\Helpers\WebSpacePluginEvents;
 use App\Helpers\WebSpaceActivityLogger;
+use App\Helpers\WebSpaceGhostInstaller;
 use App\Helpers\CheckWebSpacePermission;
+use App\Helpers\WebSpaceMagentoInstaller;
 use App\Helpers\WebSpaceWordPressInstaller;
+use App\Helpers\WebSpacePrestaShopInstaller;
 use App\Plugins\Events\Events\WebSpaceEvent;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -727,7 +733,7 @@ class WebSpaceAppsController
 
         $config = \App\Helpers\WebSpaceGitDeployer::loadWebhookConfig($space, $webNode);
         $app = \App\App::getInstance(true);
-        $appUrl = rtrim((string) $app->getConfig()->getSetting('APP_URL', ''), '/');
+        $appUrl = rtrim((string) $app->getConfig()->getSetting(ConfigInterface::APP_URL, ''), '/');
         $uuid = (string) $space['uuid'];
 
         return ApiResponse::success([
@@ -767,7 +773,7 @@ class WebSpaceAppsController
         }
 
         $app = \App\App::getInstance(true);
-        $appUrl = rtrim((string) $app->getConfig()->getSetting('APP_URL', ''), '/');
+        $appUrl = rtrim((string) $app->getConfig()->getSetting(ConfigInterface::APP_URL, ''), '/');
 
         return ApiResponse::success([
             'config' => $config,
@@ -857,6 +863,17 @@ class WebSpaceAppsController
         $denied = CheckWebSpacePermission::require($request, $space, WebSpaceSubuserPermissions::DATABASE_CREATE);
         if ($denied instanceof Response) {
             return $denied;
+        }
+
+        try {
+            WebSpaceAppsCatalog::requireApp($space, $appId);
+        } catch (\Throwable $e) {
+            return ApiResponse::error($e->getMessage(), $errorPrefix . '_UNSUPPORTED', 400);
+        }
+
+        $databaseLimit = (int) ($space['database_limit'] ?? 1);
+        if (WebSpaceLimits::isLimitReached($databaseLimit, WebSpaceDatabase::countByWebSpaceId((int) $space['id']))) {
+            return ApiResponse::error('Database limit reached', 'DATABASE_LIMIT_REACHED', 400);
         }
 
         $webNode = WebNode::getWebNodeById((int) $space['web_node_id']);

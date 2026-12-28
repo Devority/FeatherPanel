@@ -38,6 +38,8 @@ class NodeStatusHelper
      *
      * @param bool $includePlayerCount Include cached player counts when available
      * @param bool $onlyVisibleOnStatus When true, hide servers with show_on_status disabled
+     * @param array<string, array<string, mixed>>|null $resourcesByUuid Live usage keyed by lowercase server UUID
+     *                                                                  (see ServerResourcesHelper); adds a "resources" entry
      *
      * @return array<int, array<string, mixed>>
      */
@@ -45,6 +47,7 @@ class NodeStatusHelper
         int $nodeId,
         bool $includePlayerCount = false,
         bool $onlyVisibleOnStatus = false,
+        ?array $resourcesByUuid = null,
     ): array {
         if ($nodeId <= 0) {
             return [];
@@ -60,6 +63,22 @@ class NodeStatusHelper
                 'uuid_short' => $server['uuidShort'] ?? '',
                 'status' => $server['status'] ?? 'offline',
             ];
+
+            if ($resourcesByUuid !== null) {
+                $usage = $resourcesByUuid[strtolower((string) ($server['uuid'] ?? ''))] ?? null;
+                $entry['resources'] = $usage === null ? null : [
+                    'state' => $usage['state'],
+                    'cpu_absolute' => $usage['cpu_absolute'],
+                    'memory_bytes' => $usage['memory_bytes'],
+                    'disk_bytes' => $usage['disk_bytes'],
+                    'uptime' => $usage['uptime'],
+                ];
+                $entry['limits'] = [
+                    'memory' => (int) ($server['memory'] ?? 0),
+                    'disk' => (int) ($server['disk'] ?? 0),
+                    'cpu' => (int) ($server['cpu'] ?? 0),
+                ];
+            }
 
             if ($includePlayerCount) {
                 $uuidShort = $server['uuidShort'] ?? '';
@@ -88,13 +107,14 @@ class NodeStatusHelper
      * @param array<int, array<string, mixed>> $nodes Node database rows
      * @param int $timeout Per-request timeout in seconds
      *
-     * @return array<int, array{status: string, utilization: ?array, error: ?string}>
+     * @return array<int, array{status: string, utilization: ?array, error: ?string, latency_ms: ?int}>
      */
     public static function probeNodesUtilization(array $nodes, int $timeout = self::STATUS_PROBE_TIMEOUT): array
     {
         $results = [];
         $promises = [];
         $clients = [];
+        $startedAt = [];
 
         foreach ($nodes as $node) {
             $nodeId = (int) ($node['id'] ?? 0);
@@ -106,11 +126,13 @@ class NodeStatusHelper
                 'status' => 'unhealthy',
                 'utilization' => null,
                 'error' => null,
+                'latency_ms' => null,
             ];
 
             try {
                 $wings = Wings::fromNode($node, $timeout);
                 $clients[$nodeId] = $wings;
+                $startedAt[$nodeId] = microtime(true);
                 $promises[$nodeId] = $wings->getConnection()->getAsync('/api/system/utilization');
             } catch (\Throwable $e) {
                 $results[$nodeId]['error'] = $e->getMessage();
@@ -126,6 +148,7 @@ class NodeStatusHelper
 
         foreach ($settled as $nodeId => $outcome) {
             $nodeId = (int) $nodeId;
+            self::recordProbeLatency($results, $startedAt, $nodeId);
 
             if (($outcome['state'] ?? '') === 'fulfilled') {
                 $utilization = $outcome['value'] ?? null;
@@ -140,8 +163,9 @@ class NodeStatusHelper
 
             $reason = $outcome['reason'] ?? null;
 
-            // FeatherWings /utilization may be missing — try Calagopus /stats first.
+            // FeatherWings /utilization may be missing - try Calagopus /stats first.
             if ($reason instanceof WingsRequestException && (int) $reason->getCode() === 404 && isset($clients[$nodeId])) {
+                $startedAt[$nodeId] = microtime(true);
                 $fallbackPromises[$nodeId] = $clients[$nodeId]->getConnection()->getAsync('/api/system/stats');
                 continue;
             }
@@ -157,6 +181,7 @@ class NodeStatusHelper
 
             foreach ($fallbackSettled as $nodeId => $outcome) {
                 $nodeId = (int) $nodeId;
+                self::recordProbeLatency($results, $startedAt, $nodeId);
 
                 if (($outcome['state'] ?? '') === 'fulfilled' && is_array($outcome['value'] ?? null)) {
                     $results[$nodeId]['status'] = 'healthy';
@@ -167,10 +192,11 @@ class NodeStatusHelper
 
                 $reason = $outcome['reason'] ?? null;
 
-                // Stats missing too (stock Pterodactyl Wings) — last resort /api/system?v=2.
+                // Stats missing too (stock Pterodactyl Wings) - last resort /api/system?v=2.
                 // Only escalate on a 404 (endpoint missing); other errors should stop here
                 // to avoid burning an extra timeout window on a probe that won't help.
                 if ($reason instanceof WingsRequestException && (int) $reason->getCode() === 404 && isset($clients[$nodeId])) {
+                    $startedAt[$nodeId] = microtime(true);
                     $systemFallbackPromises[$nodeId] = $clients[$nodeId]->getConnection()->getAsync('/api/system?v=2');
                     continue;
                 }
@@ -185,6 +211,7 @@ class NodeStatusHelper
 
                 foreach ($systemSettled as $nodeId => $outcome) {
                     $nodeId = (int) $nodeId;
+                    self::recordProbeLatency($results, $startedAt, $nodeId);
 
                     if (($outcome['state'] ?? '') === 'fulfilled' && is_array($outcome['value'] ?? null)) {
                         $results[$nodeId]['status'] = 'healthy';
@@ -216,5 +243,21 @@ class NodeStatusHelper
         }
 
         return $total;
+    }
+
+    /**
+     * Record panel→Wings RTT for a settled probe (successful or failed).
+     *
+     * @param array<int, array<string, mixed>> $results
+     * @param array<int, float> $startedAt
+     */
+    private static function recordProbeLatency(array &$results, array &$startedAt, int $nodeId): void
+    {
+        if (!isset($startedAt[$nodeId], $results[$nodeId])) {
+            return;
+        }
+
+        $results[$nodeId]['latency_ms'] = (int) max(0, round((microtime(true) - $startedAt[$nodeId]) * 1000));
+        unset($startedAt[$nodeId]);
     }
 }

@@ -15,16 +15,19 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { MAIL_FRAME_SANDBOX } from '@/components/common/MailHtmlFrame';
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { Dialog, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+import { EmptyState } from '@/components/featherui/EmptyState';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { cn } from '@/lib/utils';
-import { Mail, RefreshCw, Clock, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-react';
+import { Mail, RefreshCw, Clock, RotateCcw } from 'lucide-react';
 import axios from 'axios';
 import { toast } from 'sonner';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface MailItem {
     id: number;
@@ -128,6 +131,7 @@ export default function MailTab() {
 			<head>
 				<meta charset="utf-8">
 				<meta name="viewport" content="width=device-width, initial-scale=1.0">
+				<base target="_blank">
 				<style>
 					body {
 						font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
@@ -152,11 +156,11 @@ export default function MailTab() {
     const getStatusVariant = (status: string) => {
         switch (status) {
             case 'sent':
-                return 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200';
+                return 'border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400';
             case 'failed':
-                return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200';
+                return 'border border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-400';
             default:
-                return 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200';
+                return 'border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400';
         }
     };
 
@@ -224,12 +228,12 @@ export default function MailTab() {
 
     return (
         <div className='space-y-5'>
-            <div className='flex items-center justify-between'>
-                <div className='border-border/50 bg-muted/20 flex-1 rounded-xl border p-4'>
-                    <h3 className='text-foreground text-lg font-semibold'>{t('account.mail.title')}</h3>
+            <div className='border-border flex items-center justify-between gap-3 border-b pb-4'>
+                <div className='min-w-0 flex-1'>
+                    <h3 className='text-foreground text-base font-semibold'>{t('account.mail.title')}</h3>
                     <p className='text-muted-foreground mt-1 text-sm'>{t('account.mail.description')}</p>
                 </div>
-                <Button onClick={() => fetchMails(currentPage)} variant='outline' size='sm' className='ml-3'>
+                <Button onClick={() => fetchMails(currentPage)} variant='outline' size='sm' className='shrink-0'>
                     <RefreshCw className='mr-2 h-4 w-4' />
                     {t('account.mail.refresh')}
                 </Button>
@@ -244,55 +248,34 @@ export default function MailTab() {
                 />
             </div>
 
-            <div className='text-muted-foreground text-center text-sm'>
-                {pagination ? (
-                    <span>
-                        {t('account.mail.showingMails', {
-                            from: String(pagination.from),
-                            to: String(pagination.to),
-                            total: String(pagination.total_records),
-                        })}
-                    </span>
-                ) : (
-                    <span>{t('account.mail.totalMailsCount', { count: String(mails.length) })}</span>
-                )}
-            </div>
+            {mails.length > 0 && (
+                <div className='text-muted-foreground text-sm'>
+                    {pagination ? (
+                        <span>
+                            {t('account.mail.showingMails', {
+                                from: String(pagination.from),
+                                to: String(pagination.to),
+                                total: String(pagination.total_records),
+                            })}
+                        </span>
+                    ) : (
+                        <span>{t('account.mail.totalMailsCount', { count: String(mails.length) })}</span>
+                    )}
+                </div>
+            )}
 
             {pagination && pagination.total_pages > 1 && (
-                <div className='border-border bg-card/50 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.has_prev}
-                        onClick={() => fetchMails(pagination.current_page - 1)}
-                        className='gap-1.5'
-                    >
-                        <ChevronLeft className='h-4 w-4' />
-                        {t('common.previous')}
-                    </Button>
-                    <span className='text-sm font-medium'>
-                        {pagination.current_page} / {pagination.total_pages}
-                    </span>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.has_next}
-                        onClick={() => fetchMails(pagination.current_page + 1)}
-                        className='gap-1.5'
-                    >
-                        {t('common.next')}
-                        <ChevronRight className='h-4 w-4' />
-                    </Button>
-                </div>
+                <ListPagination
+                    page={pagination.current_page}
+                    totalPages={pagination.total_pages}
+                    onPageChange={(nextPage) => fetchMails(nextPage)}
+                />
             )}
 
             {mails.length > 0 ? (
                 <div className='space-y-4'>
                     {mails.map((mail) => (
-                        <div
-                            key={mail.id}
-                            className='border-border/50 bg-card/50 rounded-lg border p-4 backdrop-blur-xl transition-colors'
-                        >
+                        <div key={mail.id} className='fp-surface-inset rounded-lg border p-4 transition-colors'>
                             <div className='mb-3 flex items-start justify-between gap-3'>
                                 <div className='flex-1'>
                                     <h4 className='text-foreground mb-2 text-sm font-semibold'>{mail.subject}</h4>
@@ -336,15 +319,13 @@ export default function MailTab() {
                     ))}
                 </div>
             ) : (
-                <div className='py-12 text-center'>
-                    <Mail className='text-muted-foreground mx-auto mb-4 h-12 w-12' />
-                    <h4 className='text-foreground mb-2 text-sm font-semibold'>
-                        {searchQuery ? t('account.mail.noSearchResults') : t('account.mail.noMails')}
-                    </h4>
-                    <p className='text-muted-foreground text-sm'>
-                        {searchQuery ? t('account.mail.tryDifferentSearch') : t('account.mail.noMailsDescription')}
-                    </p>
-                </div>
+                <EmptyState
+                    icon={Mail}
+                    title={searchQuery ? t('account.mail.noSearchResults') : t('account.mail.noMails')}
+                    description={
+                        searchQuery ? t('account.mail.tryDifferentSearch') : t('account.mail.noMailsDescription')
+                    }
+                />
             )}
 
             {pagination && pagination.total_pages > 1 && (
@@ -352,7 +333,7 @@ export default function MailTab() {
                     {visiblePages().map((page) => (
                         <Button
                             key={page}
-                            variant={page === pagination.current_page ? 'default' : 'outline'}
+                            variant={page === pagination.current_page ? 'selected' : 'outline'}
                             size='sm'
                             onClick={() => fetchMails(page)}
                         >
@@ -368,7 +349,7 @@ export default function MailTab() {
                 className='flex max-h-[90vh] max-w-5xl flex-col'
             >
                 <DialogHeader>
-                    <DialogTitle className='text-xl'>{selectedMail?.subject}</DialogTitle>
+                    <DialogTitle>{selectedMail?.subject}</DialogTitle>
                     <div className='text-muted-foreground mt-2 flex items-center gap-4 text-sm'>
                         <div className='flex items-center gap-2'>
                             <Clock className='h-4 w-4' />
@@ -390,7 +371,7 @@ export default function MailTab() {
                         <iframe
                             srcDoc={getIframeContent(selectedMail.body)}
                             className='h-full min-h-[60vh] w-full rounded border-0 bg-white'
-                            sandbox='allow-same-origin'
+                            sandbox={MAIL_FRAME_SANDBOX}
                             title={t('account.mail.mailContent')}
                         />
                     )}

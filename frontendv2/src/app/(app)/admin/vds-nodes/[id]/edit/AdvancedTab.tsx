@@ -57,6 +57,7 @@ function KeyValueList({
     onAdd,
     onRemove,
 }: KeyValueListProps) {
+    const { t } = useTranslation();
     return (
         <PageCard title={title} icon={Settings} description={description}>
             <TabSection
@@ -68,15 +69,15 @@ function KeyValueList({
                 }
             >
                 {pairs.length === 0 ? (
-                    <div className='border-border/60 bg-card/20 rounded-2xl border border-dashed px-4 py-8 text-center'>
-                        <p className='text-muted-foreground text-xs italic'>{emptyLabel}</p>
+                    <div className='fp-surface rounded-lg border border-dashed px-4 py-8 text-center'>
+                        <p className='text-muted-foreground text-xs'>{emptyLabel}</p>
                     </div>
                 ) : (
                     <div className='space-y-3'>
                         {pairs.map((pair, index) => (
                             <div
                                 key={index}
-                                className='border-border/40 bg-background/40 grid grid-cols-1 gap-3 rounded-2xl border p-3 md:grid-cols-[1fr_1fr_auto] md:items-center'
+                                className='fp-surface-inset grid grid-cols-1 gap-3 rounded-lg border p-3 md:grid-cols-[1fr_1fr_auto] md:items-center'
                             >
                                 <Input
                                     className='flex-1'
@@ -93,10 +94,11 @@ function KeyValueList({
                                     onChange={(e) => onChange(index, 'value', e.target.value)}
                                 />
                                 <Button
+                                    aria-label={t('common.delete')}
                                     type='button'
                                     size='icon'
                                     variant='ghost'
-                                    className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                    className='hover:text-destructive hover:bg-destructive/10'
                                     onClick={() => onRemove(index)}
                                 >
                                     <Trash2 className='h-4 w-4' />
@@ -151,17 +153,15 @@ export function AdvancedTab({
                     }
                 >
                     {params.length === 0 ? (
-                        <div className='border-border/60 bg-card/20 rounded-2xl border border-dashed px-4 py-8 text-center'>
-                            <p className='text-muted-foreground text-xs italic'>
-                                {t('admin.vdsNodes.advanced.no_params')}
-                            </p>
+                        <div className='fp-surface rounded-lg border border-dashed px-4 py-8 text-center'>
+                            <p className='text-muted-foreground text-xs'>{t('admin.vdsNodes.advanced.no_params')}</p>
                         </div>
                     ) : (
                         <div className='space-y-3'>
                             {params.map((pair, index) => (
                                 <div
                                     key={index}
-                                    className='border-border/40 bg-background/40 grid grid-cols-1 gap-3 rounded-2xl border p-3 md:grid-cols-[1fr_1fr_auto] md:items-center'
+                                    className='fp-surface-inset grid grid-cols-1 gap-3 rounded-lg border p-3 md:grid-cols-[1fr_1fr_auto] md:items-center'
                                 >
                                     <Input
                                         className='flex-1'
@@ -178,10 +178,11 @@ export function AdvancedTab({
                                         onChange={(e) => onParamChange(index, 'value', e.target.value)}
                                     />
                                     <Button
+                                        aria-label={t('common.delete')}
                                         type='button'
                                         size='icon'
                                         variant='ghost'
-                                        className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                        className='hover:text-destructive hover:bg-destructive/10'
                                         onClick={() => onRemoveParam(index)}
                                     >
                                         <Trash2 className='h-4 w-4' />

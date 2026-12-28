@@ -20,13 +20,19 @@ namespace App\Controllers\User\Auth;
 use App\App;
 use App\Chat\User;
 use App\Cache\Cache;
+use App\Chat\SsoIdentity;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
 use App\Config\ConfigInterface;
+use App\Helpers\OAuthStateCookie;
 use App\Helpers\PanelIpBlockGuard;
 use App\CloudFlare\CloudFlareRealIP;
+use App\Helpers\OidcIdTokenVerifier;
 use App\Helpers\EmailDomainValidator;
+use App\Services\Auth\OAuthRoleMapper;
+use App\Services\Webhooks\WebhookPayloads;
 use App\Helpers\AbuseIPDBRegistrationGuard;
+use App\Services\Webhooks\WebhookDispatcher;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\RedirectResponse;
@@ -99,7 +105,7 @@ class OidcController
         }
 
         $cached = Cache::get('oidc_state_' . $state);
-        if (!is_array($cached) || !isset($cached['nonce'], $cached['provider_uuid'])) {
+        if (!is_array($cached) || !isset($cached['nonce'], $cached['provider_uuid']) || !OAuthStateCookie::matches($request, $state)) {
             return new RedirectResponse('/auth/login?error=oidc_invalid_state');
         }
 
@@ -148,6 +154,9 @@ class OidcController
             'code' => $code,
             'redirect_uri' => $redirectUri,
         ];
+        if (isset($cached['code_verifier']) && is_string($cached['code_verifier']) && $cached['code_verifier'] !== '') {
+            $basePostFields['code_verifier'] = $cached['code_verifier'];
+        }
 
         $supportedTokenAuthMethods = $discovery['token_endpoint_auth_methods_supported'] ?? null;
         $tokenAuthMethods = ['client_secret_basic'];
@@ -228,9 +237,42 @@ class OidcController
         }
 
         $idToken = $tokenData['id_token'];
-        $claims = $this->decodeJwtWithoutVerification($idToken);
+        if (!is_string($idToken)) {
+            return $this->oidcErrorRedirect('oidc_invalid_id_token', $isLinkFlow);
+        }
+
+        // FP-6: verify the signature against the JWKS of the issuer (and the
+        // exp/iat/nbf claims) before the claims are used at all. If the token
+        // cannot be checked (no jwks_uri, unsupported algorithm, JWKS down) the
+        // login keeps working like before, but the fact that the signature stayed
+        // unverified is logged loudly.
+        $tokenVerification = OidcIdTokenVerifier::verify(
+            $idToken,
+            is_array($discovery) ? $discovery : [],
+            $clientSecret
+        );
+        $claims = $tokenVerification['claims'];
         if (!is_array($claims)) {
             return $this->oidcErrorRedirect('oidc_invalid_id_token', $isLinkFlow);
+        }
+        if ($tokenVerification['verdict'] === OidcIdTokenVerifier::VERDICT_INVALID) {
+            $app->getLogger()->warning(
+                'OIDC id_token rejected: ' . $tokenVerification['reason'] . ' - provider: ' . $providerUuid
+            );
+
+            return $this->oidcErrorRedirect('oidc_invalid_id_token', $isLinkFlow);
+        }
+        if ($tokenVerification['verdict'] === OidcIdTokenVerifier::VERDICT_UNVERIFIABLE) {
+            // A token whose signature cannot be checked is not an identity proof: the
+            // claims would rest on TLS of the token endpoint alone. Providers without a
+            // usable JWKS are an operator decision, not a silent default.
+            $app->getLogger()->warning(
+                'OIDC id_token signature was NOT verified: '
+                . $tokenVerification['reason'] . ' - provider: ' . $providerUuid
+            );
+            if ($app->getConfig()->getSetting(ConfigInterface::OIDC_ALLOW_UNVERIFIED_ID_TOKEN, 'false') !== 'true') {
+                return $this->oidcErrorRedirect('oidc_unverified_id_token', $isLinkFlow);
+            }
         }
 
         if (!isset($claims['iss']) || !is_string($claims['iss']) || rtrim($claims['iss'], '/') !== $issuerUrl) {
@@ -245,6 +287,23 @@ class OidcController
         }
         if (is_array($aud) && !in_array($clientId, $aud, true)) {
             return $this->oidcErrorRedirect('oidc_invalid_audience', $isLinkFlow);
+        }
+
+        // FP-16: the nonce that was sent with the authorization request must come
+        // back unchanged, otherwise an id_token (e.g. one observed earlier) is
+        // being replayed against this state.
+        $expectedNonce = isset($cached['nonce']) && is_string($cached['nonce']) ? $cached['nonce'] : '';
+        $tokenNonce = isset($claims['nonce']) && is_string($claims['nonce']) ? $claims['nonce'] : '';
+        if ($tokenNonce === '') {
+            $app->getLogger()->warning(
+                'OIDC id_token does not contain a nonce claim (replay protection limited) - provider: ' . $providerUuid
+            );
+        } elseif (!OidcIdTokenVerifier::nonceMatches($expectedNonce, $tokenNonce)) {
+            $app->getLogger()->warning(
+                'OIDC id_token nonce mismatch, login rejected - provider: ' . $providerUuid
+            );
+
+            return $this->oidcErrorRedirect('oidc_invalid_id_token', $isLinkFlow);
         }
 
         $emailClaimKey = (string) ($provider['email_claim'] ?? 'email');
@@ -288,22 +347,34 @@ class OidcController
 
         $providerId = $providerUuid;
 
+        if (!SsoController::emailDomainAllowed(is_string($email) ? $email : null)) {
+            return $this->oidcErrorRedirect('sso_email_domain_not_allowed', $isLinkFlow);
+        }
+
         if ($isLinkFlow) {
             return $this->completeAccountLink($cached['link_user_uuid'], $providerId, $subject, $email);
         }
 
         $user = $this->findUserByOidcSubject($providerId, $subject);
-        if (!$user && $email && $emailVerifiedStrict) {
+        if (!$user) {
+            $identity = SsoIdentity::findByProviderSubject('oidc:' . $providerId, $subject);
+            $user = $identity !== null ? User::getUserById((int) $identity['user_id']) : null;
+        }
+        // Linking by email is opt in (Settings > OAuth > auto-link by verified email).
+        if (!$user && $email && $emailVerifiedStrict && SsoController::autoLinkEnabled()) {
             $user = User::getUserByEmail($email);
         }
 
-        $autoProvision = ($provider['auto_provision'] ?? 'false') === 'true';
+        $autoProvision = ($provider['auto_provision'] ?? 'false') === 'true'
+            && $app->getConfig()->getSetting(ConfigInterface::REGISTRATION_ENABLED, 'true') === 'true';
 
         if (!$user && !$autoProvision) {
             return new RedirectResponse('/auth/login?error=oidc_user_not_found');
         }
 
+        $isNewUser = false;
         if (!$user) {
+            $isNewUser = true;
             $user = $this->autoProvisionUser($claims, $email, $providerId, $subject);
             if (!$user) {
                 return new RedirectResponse('/auth/login?error=oidc_provision_failed');
@@ -322,9 +393,20 @@ class OidcController
             ]);
         }
 
-        $loginController = new LoginController();
+        if (($user['deleted'] ?? 'false') !== 'true' && ($user['banned'] ?? 'false') !== 'true') {
+            SsoIdentity::link((int) $user['id'], 'oidc:' . $providerId, $subject, is_string($email) ? $email : null);
+        }
 
-        return $loginController->completeLogin($user, '/dashboard');
+        // Claim to role rules (Admin > OAuth role mappings): always on first login, later only with sync on login.
+        if (
+            ($user['deleted'] ?? 'false') !== 'true' && ($user['banned'] ?? 'false') !== 'true'
+            && OAuthRoleMapper::apply($user, 'oidc:' . $providerId, $claims, $isNewUser) !== null
+        ) {
+            $user = User::getUserByUuid((string) $user['uuid']) ?? $user;
+        }
+
+        // The login page finishes the sign-in so two factor, ban and deletion checks apply.
+        return SsoController::loginHandoff($user, 'oidc:' . $providerId);
     }
 
     /**
@@ -339,6 +421,11 @@ class OidcController
             return ApiResponse::error('Unauthorized', 'UNAUTHORIZED', 401);
         }
 
+        $linkedProvider = (string) ($user['oidc_provider'] ?? '');
+        if ($linkedProvider !== '' && !empty($user['id']) && SsoController::isLastLoginMethod($user, 'oidc:' . $linkedProvider)) {
+            return ApiResponse::error('Set a password or link another provider before removing your last sign-in method', 'SSO_LAST_LOGIN_METHOD', 409);
+        }
+
         $updated = User::updateUser((string) $user['uuid'], [
             'oidc_provider' => null,
             'oidc_subject' => null,
@@ -347,6 +434,10 @@ class OidcController
 
         if (!$updated) {
             return ApiResponse::error('Failed to unlink OIDC account', 'OIDC_UNLINK_FAILED', 500);
+        }
+        if ($linkedProvider !== '' && !empty($user['id'])) {
+            SsoIdentity::unlink((int) $user['id'], 'oidc:' . $linkedProvider);
+            SsoController::audit((string) $user['uuid'], 'sso_unlink', 'Unlinked OIDC sign-in');
         }
 
         return ApiResponse::success([], 'OIDC account unlinked successfully', 200);
@@ -382,9 +473,11 @@ class OidcController
 
         $state = bin2hex(random_bytes(16));
         $nonce = bin2hex(random_bytes(16));
+        [$codeVerifier, $codeChallenge] = SsoController::pkcePair();
         $stateData = [
             'nonce' => $nonce,
             'provider_uuid' => $providerUuid,
+            'code_verifier' => $codeVerifier,
         ];
         if ($linkUserUuid !== null) {
             $stateData['link_user_uuid'] = $linkUserUuid;
@@ -400,9 +493,14 @@ class OidcController
             'scope' => $scopes,
             'state' => $state,
             'nonce' => $nonce,
+            'code_challenge' => $codeChallenge,
+            'code_challenge_method' => 'S256',
         ]);
 
-        return new RedirectResponse($discovery['authorization_endpoint'] . '?' . $query);
+        $response = new RedirectResponse($discovery['authorization_endpoint'] . '?' . $query);
+        OAuthStateCookie::attach($response, $state);
+
+        return $response;
     }
 
     private function oidcErrorRedirect(string $errorCode, bool $accountSettings): RedirectResponse
@@ -433,6 +531,12 @@ class OidcController
         if (!$updated) {
             return new RedirectResponse('/dashboard/account?tab=settings&error=oidc_link_failed');
         }
+        $previous = (string) ($user['oidc_provider'] ?? '');
+        if ($previous !== '' && $previous !== $providerId) {
+            SsoIdentity::unlink((int) $user['id'], 'oidc:' . $previous);
+        }
+        SsoIdentity::link((int) $user['id'], 'oidc:' . $providerId, $subject, $email);
+        SsoController::audit($userUuid, 'sso_link', 'Linked OIDC sign-in');
 
         return new RedirectResponse('/dashboard/account?tab=settings&linked=oidc');
     }
@@ -504,7 +608,7 @@ class OidcController
 
         $uuid = User::generateUuid();
         $password = bin2hex(random_bytes(32));
-        $hashedPassword = password_hash($password, PASSWORD_BCRYPT);
+        $hashedPassword = \App\Helpers\PasswordHasher::hash($password);
         $ip = CloudFlareRealIP::getRealIP();
 
         if (PanelIpBlockGuard::isBlocked($ip)) {
@@ -568,7 +672,13 @@ class OidcController
             return null;
         }
 
+        User::updateUser($uuid, ['password_set' => 'false']);
         AbuseIPDBRegistrationGuard::applyAutoBanIfNeeded($uuid, $abuseDecision);
+        WebhookDispatcher::dispatch('user.created', static fn (): array => [
+            'user' => WebhookPayloads::user(User::getUserByUuid($uuid)),
+            'source' => 'oidc',
+            'actor' => null,
+        ]);
 
         return User::getUserByUuid($uuid);
     }
@@ -591,32 +701,6 @@ class OidcController
             return null;
         }
         $data = json_decode($response, true);
-
-        return is_array($data) ? $data : null;
-    }
-
-    /**
-     * Decode a JWT without verifying the signature.
-     *
-     * This is intentional for now to avoid pulling in additional dependencies.
-     * The token is still validated for issuer and audience.
-     */
-    private function decodeJwtWithoutVerification(string $jwt): ?array
-    {
-        $parts = explode('.', $jwt);
-        if (count($parts) !== 3) {
-            return null;
-        }
-
-        $payload = $parts[1] ?? '';
-        $payload .= str_repeat('=', (4 - strlen($payload) % 4) % 4);
-        $decoded = base64_decode(strtr($payload, '-_', '+/'), true);
-
-        if ($decoded === false) {
-            return null;
-        }
-
-        $data = json_decode($decoded, true);
 
         return is_array($data) ? $data : null;
     }

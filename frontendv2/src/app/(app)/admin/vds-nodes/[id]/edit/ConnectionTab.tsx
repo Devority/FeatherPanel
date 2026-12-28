@@ -18,7 +18,7 @@ import { PageCard } from '@/components/featherui/PageCard';
 import { Input } from '@/components/featherui/Input';
 import { Label } from '@/components/ui/label';
 import { Select } from '@/components/ui/select-native';
-import { Network } from 'lucide-react';
+import { Monitor, Network } from 'lucide-react';
 import type { VdsNodeForm } from './page';
 import { TabHintCard } from './TabPrimitives';
 
@@ -37,33 +37,30 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                 <div className='space-y-8'>
                     <div className='space-y-6'>
                         <div>
-                            <Label className='mb-2 block text-sm font-semibold'>{t('admin.vdsNodes.form.user')}</Label>
+                            <Label className='mb-1.5 block text-sm font-medium'>{t('admin.vdsNodes.form.user')}</Label>
                             <Input
                                 placeholder='root@pam'
                                 value={form.user}
                                 onChange={(e) => setForm({ ...form, user: e.target.value })}
                                 error={!!errors.user}
-                                className='text-base'
                             />
-                            {errors.user && (
-                                <p className='mt-2 text-[10px] font-bold text-red-500 uppercase'>{errors.user}</p>
-                            )}
+                            {errors.user && <p className='mt-2 text-xs font-medium text-red-500'>{errors.user}</p>}
                             <p className='text-muted-foreground mt-2 text-xs'>{t('admin.vdsNodes.form.user_help')}</p>
                         </div>
 
                         <div>
-                            <Label className='mb-2 block text-sm font-semibold'>
+                            <Label className='mb-1.5 block text-sm font-medium'>
                                 {t('admin.vdsNodes.form.token_id')}
                             </Label>
                             <Input
                                 placeholder='mytoken'
+                                data-fp-sensitive=''
                                 value={form.token_id}
                                 onChange={(e) => setForm({ ...form, token_id: e.target.value })}
                                 error={!!errors.token_id}
-                                className='text-base'
                             />
                             {errors.token_id && (
-                                <p className='mt-2 text-[10px] font-bold text-red-500 uppercase'>{errors.token_id}</p>
+                                <p className='mt-2 text-xs font-medium text-red-500'>{errors.token_id}</p>
                             )}
                             <p className='text-muted-foreground mt-2 text-xs'>
                                 {t('admin.vdsNodes.form.token_id_help')}
@@ -71,15 +68,15 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                         </div>
 
                         <div>
-                            <Label className='mb-2 block text-sm font-semibold'>
+                            <Label className='mb-1.5 block text-sm font-medium'>
                                 {t('admin.vdsNodes.form.secret')}
                             </Label>
                             <Input
                                 type='password'
                                 placeholder='••••••••'
+                                data-fp-sensitive=''
                                 value={form.secret}
                                 onChange={(e) => setForm({ ...form, secret: e.target.value })}
-                                className='text-base'
                             />
                             <p className='text-muted-foreground mt-2 text-xs'>{t('admin.vdsNodes.form.secret_help')}</p>
                         </div>
@@ -88,24 +85,22 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                     <div className='border-border/50 border-t pt-8'>
                         <div className='space-y-6'>
                             <div>
-                                <Label className='mb-2 block text-sm font-semibold'>
+                                <Label className='mb-1.5 block text-sm font-medium'>
                                     {t('admin.vdsNodes.form.fqdn')}
                                 </Label>
                                 <Input
                                     placeholder='proxmox.example.com'
+                                    data-fp-sensitive=''
                                     value={form.fqdn}
                                     onChange={(e) => setForm({ ...form, fqdn: e.target.value })}
                                     error={!!errors.fqdn}
-                                    className='text-base'
                                 />
-                                {errors.fqdn && (
-                                    <p className='mt-2 text-[10px] font-bold text-red-500 uppercase'>{errors.fqdn}</p>
-                                )}
+                                {errors.fqdn && <p className='mt-2 text-xs font-medium text-red-500'>{errors.fqdn}</p>}
                             </div>
 
                             <div className='grid grid-cols-2 gap-4'>
                                 <div>
-                                    <Label className='mb-2 block text-sm font-semibold'>
+                                    <Label className='mb-1.5 block text-sm font-medium'>
                                         {t('admin.vdsNodes.form.scheme')}
                                     </Label>
                                     <Select
@@ -120,7 +115,7 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                                     </Select>
                                 </div>
                                 <div>
-                                    <Label className='mb-2 block text-sm font-semibold'>
+                                    <Label className='mb-1.5 block text-sm font-medium'>
                                         {t('admin.vdsNodes.form.port')}
                                     </Label>
                                     <Input
@@ -128,18 +123,15 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                                         value={form.port}
                                         onChange={(e) => setForm({ ...form, port: parseInt(e.target.value, 10) || 0 })}
                                         error={!!errors.port}
-                                        className='text-base'
                                     />
                                     {errors.port && (
-                                        <p className='mt-2 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.port}
-                                        </p>
+                                        <p className='mt-2 text-xs font-medium text-red-500'>{errors.port}</p>
                                     )}
                                 </div>
                             </div>
 
                             <div>
-                                <Label className='mb-2 block text-sm font-semibold'>
+                                <Label className='mb-1.5 block text-sm font-medium'>
                                     {t('admin.vdsNodes.form.tls_no_verify')}
                                 </Label>
                                 <Select
@@ -155,7 +147,7 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                             </div>
 
                             <div>
-                                <Label className='mb-2 block text-sm font-semibold'>
+                                <Label className='mb-1.5 block text-sm font-medium'>
                                     {t('admin.vdsNodes.form.timeout')}
                                 </Label>
                                 <Input
@@ -163,12 +155,9 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                                     value={form.timeout}
                                     onChange={(e) => setForm({ ...form, timeout: parseInt(e.target.value, 10) || 0 })}
                                     error={!!errors.timeout}
-                                    className='text-base'
                                 />
                                 {errors.timeout && (
-                                    <p className='mt-2 text-[10px] font-bold text-red-500 uppercase'>
-                                        {errors.timeout}
-                                    </p>
+                                    <p className='mt-2 text-xs font-medium text-red-500'>{errors.timeout}</p>
                                 )}
                             </div>
                         </div>
@@ -179,6 +168,77 @@ export function ConnectionTab({ form, setForm, errors }: ConnectionTabProps) {
                         title={t('admin.vdsNodes.connection.token_setup_reminder_title')}
                         description={t('admin.vdsNodes.connection.token_setup_reminder_description')}
                     />
+                </div>
+            </PageCard>
+
+            <PageCard
+                title={t('admin.vdsNodes.connection.vnc_upstream_title')}
+                icon={Monitor}
+                description={t('admin.vdsNodes.connection.vnc_upstream_description')}
+            >
+                <div className='space-y-6'>
+                    <TabHintCard
+                        icon={Monitor}
+                        title={t('admin.vdsNodes.connection.vnc_upstream_hint_title')}
+                        description={t('admin.vdsNodes.connection.vnc_upstream_hint_description')}
+                        className='border-amber-500/20 bg-amber-500/5'
+                    />
+
+                    <div>
+                        <Label className='mb-1.5 block text-sm font-medium'>
+                            {t('admin.vdsNodes.connection.vnc_upstream_host')}
+                        </Label>
+                        <Input
+                            placeholder={t('admin.vdsNodes.connection.vnc_upstream_host_placeholder')}
+                            data-fp-sensitive=''
+                            value={form.vnc_upstream_host}
+                            onChange={(e) => setForm({ ...form, vnc_upstream_host: e.target.value })}
+                        />
+                        <p className='text-muted-foreground mt-2 text-xs'>
+                            {t('admin.vdsNodes.connection.vnc_upstream_host_help')}
+                        </p>
+                    </div>
+
+                    <div className='grid grid-cols-2 gap-4'>
+                        <div>
+                            <Label className='mb-1.5 block text-sm font-medium'>
+                                {t('admin.vdsNodes.connection.vnc_upstream_scheme')}
+                            </Label>
+                            <Select
+                                value={form.vnc_upstream_scheme || 'https'}
+                                onChange={(e) =>
+                                    setForm({
+                                        ...form,
+                                        vnc_upstream_scheme: e.target.value as 'http' | 'https',
+                                    })
+                                }
+                                disabled={!form.vnc_upstream_host.trim()}
+                                className='h-11 rounded-lg px-3 text-base'
+                            >
+                                <option value='https'>{t('admin.vdsNodes.form.scheme_https')}</option>
+                                <option value='http'>{t('admin.vdsNodes.form.scheme_http')}</option>
+                            </Select>
+                        </div>
+                        <div>
+                            <Label className='mb-1.5 block text-sm font-medium'>
+                                {t('admin.vdsNodes.connection.vnc_upstream_port')}
+                            </Label>
+                            <Input
+                                type='number'
+                                value={form.vnc_upstream_port}
+                                onChange={(e) =>
+                                    setForm({
+                                        ...form,
+                                        vnc_upstream_port: parseInt(e.target.value, 10) || 8006,
+                                    })
+                                }
+                                disabled={!form.vnc_upstream_host.trim()}
+                            />
+                            <p className='text-muted-foreground mt-2 text-xs'>
+                                {t('admin.vdsNodes.connection.vnc_upstream_port_help')}
+                            </p>
+                        </div>
+                    </div>
                 </div>
             </PageCard>
         </div>

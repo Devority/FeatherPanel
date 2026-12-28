@@ -23,10 +23,14 @@ import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Dialog, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Checkbox } from '@/components/ui/checkbox';
+import { RestorePowerStateOption } from '@/components/admin/RestorePowerStateOption';
 import { toast } from 'sonner';
 import { AlertTriangle, ArrowLeftRight, ChevronRight, Loader2, Search, ShieldCheck } from 'lucide-react';
 import { ApiAllocation, ApiNode, ApiServer } from '@/types/adminServerTypes';
 import { supportsDaemonFeature, type DaemonCapabilitiesMap, type DaemonType } from '@/lib/daemonCapabilities';
+import { useIpMask } from '@/hooks/useIpMask';
+import { Sensitive } from '@/components/common/Sensitive';
+import { maskEndpoint } from '@/lib/ip-mask';
 
 interface TransferServerDialogProps {
     server: ApiServer | null;
@@ -37,6 +41,7 @@ interface TransferServerDialogProps {
 
 export function TransferServerDialog({ server, open, onOpenChange, onCompleted }: TransferServerDialogProps) {
     const { t } = useTranslation();
+    const ipMask = useIpMask();
 
     const [nodes, setNodes] = useState<ApiNode[]>([]);
     const [nodeSearch, setNodeSearch] = useState('');
@@ -54,6 +59,7 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
     const [autoOpenPorts, setAutoOpenPorts] = useState(false);
     const [includeBackups, setIncludeBackups] = useState(false);
     const [deleteBackups, setDeleteBackups] = useState(false);
+    const [restorePowerState, setRestorePowerState] = useState(true);
     const [sourceDaemonType, setSourceDaemonType] = useState<DaemonType | null>(null);
     const [sourceCapabilities, setSourceCapabilities] = useState<DaemonCapabilitiesMap | null>(null);
 
@@ -202,9 +208,11 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                 auto_open_ports?: boolean;
                 include_all_backups?: boolean;
                 delete_backups?: boolean;
+                restore_power_state: boolean;
             } = {
                 destination_node_id: selectedNode.id,
                 auto_allocate: autoAllocate,
+                restore_power_state: restorePowerState,
             };
             if (autoAllocate && autoOpenPorts) {
                 payload.auto_open_ports = true;
@@ -253,7 +261,7 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                         <p className='text-muted-foreground text-sm'>
                             <span className='text-foreground font-medium'>{server.name}</span>
                             <span className='text-muted-foreground/50 mx-2'>·</span>
-                            {server.node?.name || 'Unknown'}
+                            {server.node?.name || t('common.unknown')}
                         </p>
                     )}
 
@@ -261,7 +269,7 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                         <label className='text-sm font-medium'>{t('admin.servers.transfer.destination_node')}</label>
                         <Button
                             variant='outline'
-                            className='h-11 w-full justify-between px-4'
+                            className='w-full justify-between px-4'
                             onClick={() => {
                                 fetchNodes();
                                 setNodeModalOpen(true);
@@ -269,9 +277,13 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                             disabled={submitting}
                         >
                             <span className={selectedNode ? 'text-foreground font-medium' : 'text-muted-foreground'}>
-                                {selectedNode
-                                    ? `${selectedNode.name} (${selectedNode.fqdn})`
-                                    : t('admin.servers.transfer.select_node')}
+                                {selectedNode ? (
+                                    <>
+                                        {selectedNode.name} (<Sensitive>{selectedNode.fqdn}</Sensitive>)
+                                    </>
+                                ) : (
+                                    t('admin.servers.transfer.select_node')
+                                )}
                             </span>
                             <ChevronRight className='text-muted-foreground h-4 w-4' />
                         </Button>
@@ -351,6 +363,12 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                             </label>
                         )}
 
+                        <RestorePowerStateOption
+                            checked={restorePowerState}
+                            onChange={setRestorePowerState}
+                            disabled={submitting}
+                        />
+
                         {canTransferBackups && (
                             <>
                                 <label className='flex cursor-pointer items-start gap-3'>
@@ -404,7 +422,7 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                             </label>
                             <Button
                                 variant='outline'
-                                className='h-11 w-full justify-between px-4'
+                                className='w-full justify-between px-4'
                                 onClick={() => {
                                     if (selectedNode) {
                                         fetchAllocations(selectedNode.id);
@@ -420,9 +438,11 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                                         selectedAllocation ? 'text-foreground font-medium' : 'text-muted-foreground'
                                     }
                                 >
-                                    {selectedAllocation
-                                        ? `${selectedAllocation.ip}:${selectedAllocation.port}`
-                                        : t('admin.servers.transfer.select_allocation')}
+                                    {selectedAllocation ? (
+                                        <Sensitive>{`${selectedAllocation.ip}:${selectedAllocation.port}`}</Sensitive>
+                                    ) : (
+                                        t('admin.servers.transfer.select_allocation')
+                                    )}
                                 </span>
                                 <ChevronRight className='text-muted-foreground h-4 w-4' />
                             </Button>
@@ -487,7 +507,7 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                                 setNodeSearch(e.target.value);
                                 fetchNodes(e.target.value);
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -509,8 +529,10 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                                 >
                                     <div className='flex items-center justify-between'>
                                         <div>
-                                            <p className='text-sm font-bold'>{node.name}</p>
-                                            <p className='text-muted-foreground text-xs'>{node.fqdn}</p>
+                                            <p className='text-sm font-semibold'>{node.name}</p>
+                                            <p className='text-muted-foreground text-xs'>
+                                                <Sensitive>{node.fqdn}</Sensitive>
+                                            </p>
                                         </div>
                                         {selectedNode?.id === node.id && (
                                             <ShieldCheck className='text-primary h-5 w-5' />
@@ -545,7 +567,7 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                                 setAllocationSearch(e.target.value);
                                 if (selectedNode) fetchAllocations(selectedNode.id, e.target.value);
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -573,11 +595,12 @@ export function TransferServerDialog({ server, open, onOpenChange, onCompleted }
                                 >
                                     <div className='flex items-center justify-between'>
                                         <div>
-                                            <p className='text-sm font-bold'>
-                                                {allc.ip}:{allc.port}
+                                            <p className='text-sm font-semibold'>
+                                                <Sensitive>{maskEndpoint(allc.ip, allc.port, false)}</Sensitive>
                                             </p>
                                             <p className='text-muted-foreground text-xs'>
-                                                {allc.ip_alias || 'No Alias'}
+                                                {ipMask.ipLike(allc.ip_alias) ||
+                                                    t('ui.components.admin.transferServerDialog.noAlias')}
                                             </p>
                                         </div>
                                         {selectedAllocation?.id === allc.id && (

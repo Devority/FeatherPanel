@@ -15,8 +15,9 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useLayoutEffect } from 'react';
 import { usePathname } from 'next/navigation';
+import { ModuleRouteGuard } from '@/components/layout/ModuleRouteGuard';
 import Sidebar from '@/components/Sidebar';
 import Navbar from '@/components/Navbar';
 import { cn } from '@/lib/utils';
@@ -25,9 +26,12 @@ import { useChromeLayout } from '@/hooks/useChromeLayout';
 import { NavbarHoverDock } from '@/components/layout/NavbarHoverDock';
 import BackgroundWrapper from '@/components/theme/BackgroundWrapper';
 import { ConfiguredLinks } from '@/components/branding/ConfiguredLinks';
+import { MaintenanceGate } from '@/components/layout/MaintenanceGate';
+import { ImpersonationBanner } from '@/components/layout/ImpersonationBanner';
 import { AdminOpenTicketsBanner } from '@/components/dashboard/AdminOpenTicketsBanner';
-import GlobalSearchDialog from '@/components/global-search/GlobalSearchDialog';
-import PanelDebugConsole from '@/components/global-search/PanelDebugConsole';
+import GlobalSearchDialog from '@/components/global-search/DeferredGlobalSearchDialog';
+import KeyboardShortcuts from '@/components/global-search/KeyboardShortcuts';
+import PanelDebugConsole from '@/components/global-search/DeferredPanelDebugConsole';
 import { GlobalSearchProvider } from '@/contexts/GlobalSearchContext';
 import { PanelDebugProvider } from '@/contexts/PanelDebugContext';
 import { PluginSlot } from '@/components/plugins/PluginSlot';
@@ -38,15 +42,16 @@ import { usePluginRoutes, getPluginPaths } from '@/hooks/usePluginRoutes';
 import { readSidebarCollapsed, subscribeSidebarCollapsed } from '@/lib/sidebarChrome';
 import { useSidebarPreferences } from '@/hooks/useSidebarPreferences';
 import { getShellContentInset } from '@/lib/sidebarLayout';
+import { useNavbarSticky } from '@/hooks/useNavbarSticky';
+import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 
 export default function DashboardShell({ children }: { children: React.ReactNode }) {
     const pathname = usePathname();
     const [mobileOpen, setMobileOpen] = useState(false);
-    const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
-        typeof window === 'undefined' ? false : readSidebarCollapsed(),
-    );
+    // Expanded on the first render (matches the server), stored choice applied before paint.
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         setSidebarCollapsed(readSidebarCollapsed());
         return subscribeSidebarCollapsed(setSidebarCollapsed);
     }, []);
@@ -89,14 +94,16 @@ export default function DashboardShell({ children }: { children: React.ReactNode
     });
 
     const isFullWidthMode = isActualPluginPage;
-    const isImmersiveRoute = pathname.includes('/files/ide');
+    const isImmersiveRoute =
+        pathname.includes('/files/ide') || pathname === '/admin/builder' || pathname.startsWith('/admin/builder/');
     const hideAppChrome = isImmersiveRoute;
     const useFullBleedLayout = isFullWidthMode || isImmersiveRoute;
 
     const pathSegments = (pathname || '').split('/').filter(Boolean);
-    const isServerConsoleHome = pathSegments.length === 2 && pathSegments[0] === 'server' && Boolean(pathSegments[1]);
-    const isWebSpaceConsoleHome =
-        pathSegments.length === 2 && pathSegments[0] === 'webspace' && Boolean(pathSegments[1]);
+    // Every page of one server (or WebSpace) uses the console's width, so switching tabs never
+    // changes the page width.
+    const isServerOrWebSpacePage =
+        pathSegments.length >= 2 && (pathSegments[0] === 'server' || pathSegments[0] === 'webspace');
     const isTicketDetailPage =
         pathSegments.length === 3 &&
         (pathSegments[0] === 'admin' || pathSegments[0] === 'dashboard') &&
@@ -106,7 +113,10 @@ export default function DashboardShell({ children }: { children: React.ReactNode
     const { navbarHoverReveal } = useNavbarHoverReveal();
     const { chromeLayout } = useChromeLayout();
     const { sidebarPosition, dockDisplay, dockSize } = useSidebarPreferences();
+    const { navbarSticky } = useNavbarSticky();
     const navbarHoverDockActive = navbarHoverReveal && chromeLayout === 'modern';
+    // Phone bottom bar only in the user dashboard area (not server/admin/plugin pages).
+    const showBottomNav = !hideAppChrome && !useFullBleedLayout && pathSegments[0] === 'dashboard';
 
     return (
         <GlobalSearchProvider>
@@ -121,17 +131,32 @@ export default function DashboardShell({ children }: { children: React.ReactNode
                         />
                     </PluginSlot>
                 )}
+                {showBottomNav && <MobileBottomNav pathname={pathname} onMenuClick={() => setMobileOpen(true)} />}
                 <PluginSlot id='shell.background' className='contents' collapseWhenHidden={false}>
                     <BackgroundWrapper fillViewport>
                         <GlobalSearchDialog />
+                        <KeyboardShortcuts />
                         <PanelDebugConsole />
                         <div
-                            className='motion-content flex min-h-0 flex-1 flex-col overflow-hidden'
+                            className={cn(
+                                'motion-content flex min-h-0 flex-1 flex-col',
+                                navbarSticky
+                                    ? 'overflow-clip'
+                                    : 'custom-scrollbar overflow-x-hidden overflow-y-auto overscroll-y-contain',
+                            )}
                             data-fp-dashboard-shell
                         >
                             <div
                                 className={cn(
                                     'fp-chrome-motion flex min-h-0 min-w-0 flex-1 flex-col',
+                                    // One width token shared by the page column and the navbar so their edges line up.
+                                    useFullBleedLayout
+                                        ? '[--fp-content-max:none]'
+                                        : isServerOrWebSpacePage
+                                          ? '[--fp-content-max:100rem]'
+                                          : isTicketDetailPage
+                                            ? '[--fp-content-max:112rem]'
+                                            : '[--fp-content-max:80rem]',
                                     !hideAppChrome &&
                                         getShellContentInset({
                                             chromeLayout,
@@ -165,19 +190,22 @@ export default function DashboardShell({ children }: { children: React.ReactNode
                                             'fp-shell-main flex min-h-0 flex-1 flex-col',
                                             useFullBleedLayout
                                                 ? 'overflow-hidden p-0'
-                                                : 'custom-scrollbar overflow-x-hidden overflow-y-auto overscroll-y-contain px-3 py-5 sm:px-6 sm:py-6 lg:px-8',
+                                                : cn(
+                                                      'px-3 pt-5 sm:px-6 sm:py-6 lg:px-8',
+                                                      showBottomNav
+                                                          ? 'pb-[calc(5.5rem+env(safe-area-inset-bottom))]'
+                                                          : 'pb-[max(1.25rem,env(safe-area-inset-bottom))]',
+                                                      navbarSticky
+                                                          ? 'custom-scrollbar overflow-x-hidden overflow-y-auto overscroll-y-contain'
+                                                          : 'overflow-visible',
+                                                  ),
                                         )}
                                     >
                                         <div
                                             className={cn(
                                                 'flex w-full flex-col',
                                                 useFullBleedLayout ? 'h-full min-h-0 flex-1' : 'min-h-full flex-1',
-                                                !useFullBleedLayout &&
-                                                    (isServerConsoleHome || isWebSpaceConsoleHome
-                                                        ? 'mx-auto max-w-[min(100rem,calc(100vw-1.5rem))] sm:max-w-[min(100rem,calc(100vw-2rem))]'
-                                                        : isTicketDetailPage
-                                                          ? 'mx-auto max-w-[min(112rem,calc(100vw-1.5rem))] sm:max-w-[min(112rem,calc(100vw-2rem))]'
-                                                          : 'mx-auto max-w-7xl'),
+                                                !useFullBleedLayout && 'mx-auto max-w-(--fp-content-max)',
                                             )}
                                         >
                                             <PluginSlot id='shell.page-header' className='contents'>
@@ -185,7 +213,12 @@ export default function DashboardShell({ children }: { children: React.ReactNode
                                                     <AdminOpenTicketsBanner className='mb-5 shrink-0' />
                                                 )}
                                             </PluginSlot>
-                                            <PluginPageOverrideGate>{children}</PluginPageOverrideGate>
+                                            <ImpersonationBanner />
+                                            <ModuleRouteGuard>
+                                                <MaintenanceGate>
+                                                    <PluginPageOverrideGate>{children}</PluginPageOverrideGate>
+                                                </MaintenanceGate>
+                                            </ModuleRouteGuard>
                                             {!useFullBleedLayout ? (
                                                 <footer className='border-border/40 mt-6 shrink-0 border-t pt-4 pb-2'>
                                                     <ConfiguredLinks variant='compact' />

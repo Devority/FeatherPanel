@@ -25,6 +25,7 @@ use App\Chat\Spell;
 use App\Chat\Server;
 use App\Chat\WebNode;
 use App\Chat\Activity;
+use App\Chat\Database;
 use App\Chat\MailList;
 use App\Chat\SsoToken;
 use App\Chat\WebSpace;
@@ -32,6 +33,7 @@ use App\Chat\MailQueue;
 use App\Chat\Allocation;
 use App\Chat\VmInstance;
 use App\Helpers\UUIDUtils;
+use App\Helpers\ExternalId;
 use App\Helpers\TimeHelper;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
@@ -44,9 +46,14 @@ use App\Helpers\EmailDomainValidator;
 use App\Mail\templates\AccountBanned;
 use App\Helpers\ModerationReasonHelper;
 use App\Mail\templates\AccountUnBanned;
+use App\Services\NodeVisibilityService;
 use App\Plugins\Events\Events\UserEvent;
+use App\Services\User\UserOverviewService;
+use App\Services\Webhooks\WebhookPayloads;
+use App\Services\Webhooks\WebhookDispatcher;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use App\Services\Servers\UserServerAccessRevoker;
 
 #[OA\Schema(
     schema: 'User',
@@ -71,7 +78,8 @@ use Symfony\Component\HttpFoundation\Response;
             new OA\Property(property: 'color', type: 'string', description: 'Role color'),
         ], description: 'User role information'),
         new OA\Property(property: 'activities', type: 'array', items: new OA\Items(type: 'object'), description: 'User activities'),
-        new OA\Property(property: 'mails', type: 'array', items: new OA\Items(type: 'object'), description: 'User mail history'),
+        new OA\Property(property: 'mails', type: 'array', items: new OA\Items(ref: '#/components/schemas/UserMail'), description: 'User mail history (subject, status and date; open one mail with /api/admin/users/{uuid}/mails/{id})'),
+        new OA\Property(property: 'overview', type: 'object', description: 'Counts of linked resources (servers, VDS, web spaces, keys, sessions, tickets and more), linked sign-in identities and the names of the linked OIDC / LDAP providers'),
     ]
 )]
 #[OA\Schema(
@@ -100,6 +108,7 @@ use Symfony\Component\HttpFoundation\Response;
         new OA\Property(property: 'password', type: 'string', description: 'Password', minLength: 8, maxLength: 255),
         new OA\Property(property: 'avatar', type: 'string', format: 'uri', nullable: true, description: 'Avatar URL'),
         new OA\Property(property: 'role_id', type: 'integer', nullable: true, description: 'Role ID (defaults to 1)'),
+        new OA\Property(property: 'external_id', type: 'string', nullable: true, maxLength: 191, description: 'ID in an external system such as a billing panel: letters, digits and ._:@- (unique; null or empty clears it)'),
     ]
 )]
 #[OA\Schema(
@@ -114,6 +123,7 @@ use Symfony\Component\HttpFoundation\Response;
         new OA\Property(property: 'avatar', type: 'string', format: 'uri', nullable: true, description: 'Avatar URL'),
         new OA\Property(property: 'role_id', type: 'integer', nullable: true, description: 'Role ID'),
         new OA\Property(property: 'banned', type: 'boolean', nullable: true, description: 'Banned status'),
+        new OA\Property(property: 'external_id', type: 'string', nullable: true, maxLength: 191, description: 'ID in an external system such as a billing panel: letters, digits and ._:@- (unique; null or empty clears it; full administrators only)'),
     ]
 )]
 #[OA\Schema(
@@ -130,9 +140,8 @@ use Symfony\Component\HttpFoundation\Response;
     schema: 'UserMail',
     type: 'object',
     properties: [
+        new OA\Property(property: 'id', type: 'integer', description: 'Mail list entry ID'),
         new OA\Property(property: 'subject', type: 'string', description: 'Mail subject'),
-        new OA\Property(property: 'template', type: 'string', description: 'Mail template'),
-        new OA\Property(property: 'data', type: 'object', description: 'Mail data'),
         new OA\Property(property: 'status', type: 'string', description: 'Mail status'),
         new OA\Property(property: 'created_at', type: 'string', format: 'date-time', description: 'Mail timestamp'),
     ]
@@ -150,14 +159,13 @@ use Symfony\Component\HttpFoundation\Response;
         new OA\Property(property: 'created_at', type: 'string', format: 'date-time', description: 'Creation timestamp'),
     ]
 )]
-/* ---------------------------
- * Author: Cassian Gherman Date: 2025-07-25
+/**
+ * Author: Cassian Gherman Date: 2025-07-25.
  *
  * Changes:
  * - Added support so we can get the activities of a user
  * - Added support so we can get the mails the user got!
- *
- * ---------------------------*/
+ */
 class UsersController
 {
     #[OA\Get(
@@ -491,7 +499,8 @@ class UsersController
         ];
 
         $user['email_verified'] = !isset($user['mail_verify']) || trim((string) $user['mail_verify']) === '';
-        unset($user['password'], $user['mail_verify']);
+        $accountToken = (string) ($user['remember_token'] ?? '');
+        $user = User::stripSensitiveFields($user);
 
         $user['activities'] = array_map(function ($activity) use ($app) {
             unset($activity['user_uuid'], $activity['id'], $activity['updated_at']);
@@ -503,27 +512,15 @@ class UsersController
             return $activity;
         }, Activity::getActivitiesByUser($user['uuid']));
 
-        $mailList = MailList::getByUserUuid($user['uuid']);
-        $queueIds = array_column($mailList, 'queue_id');
-        $mailQueues = MailQueue::getByIds($queueIds);
-        $user['mails'] = [];
-        foreach ($mailList as $mailListEntry) {
-            $queueId = (int) ($mailListEntry['queue_id'] ?? 0);
-            if (!isset($mailQueues[$queueId])) {
-                continue;
-            }
-            $mail = $mailQueues[$queueId];
-            $mail['id'] = (int) $mailListEntry['id'];
-            unset($mail['user_uuid'], $mail['deleted'], $mail['locked'], $mail['updated_at']);
-            $user['mails'][] = $mail;
-        }
+        $user['mails'] = self::mailSummaries($user['uuid']);
         if ($app->isDemoMode()) {
             $user['first_ip'] = $app->getIPIntoFBIFormat();
             $user['last_ip'] = $app->getIPIntoFBIFormat();
         }
 
         $user = ModerationReasonHelper::enrichUserBanMetadata($user);
-        $user = TimeHelper::normaliseRow($user, ['last_seen', 'first_seen', 'banned_at']);
+        $user = TimeHelper::normaliseRow($user, ['last_seen', 'first_seen', 'banned_at', 'deletion_requested_at', 'deletion_scheduled_at']);
+        $user = self::withOverview($user, $request->attributes->get('user'), $accountToken);
 
         return ApiResponse::success(['user' => $user, 'roles' => $rolesMap], 'User fetched successfully', 200);
     }
@@ -562,7 +559,7 @@ class UsersController
     public function showByExternalId(Request $request, string $externalId): Response
     {
         $app = App::getInstance(true);
-        if (empty($externalId)) {
+        if ($externalId === '') {
             return ApiResponse::error('External ID is required', 'INVALID_EXTERNAL_ID', 400);
         }
 
@@ -592,7 +589,8 @@ class UsersController
         ];
 
         $user['email_verified'] = !isset($user['mail_verify']) || trim((string) $user['mail_verify']) === '';
-        unset($user['password'], $user['mail_verify']);
+        $accountToken = (string) ($user['remember_token'] ?? '');
+        $user = User::stripSensitiveFields($user);
 
         $user['activities'] = array_map(function ($activity) use ($app) {
             unset($activity['user_uuid'], $activity['id'], $activity['updated_at']);
@@ -604,20 +602,7 @@ class UsersController
             return $activity;
         }, Activity::getActivitiesByUser($user['uuid']));
 
-        $mailList = MailList::getByUserUuid($user['uuid']);
-        $queueIds = array_column($mailList, 'queue_id');
-        $mailQueues = MailQueue::getByIds($queueIds);
-        $user['mails'] = [];
-        foreach ($mailList as $mailListEntry) {
-            $queueId = (int) ($mailListEntry['queue_id'] ?? 0);
-            if (!isset($mailQueues[$queueId])) {
-                continue;
-            }
-            $mail = $mailQueues[$queueId];
-            $mail['id'] = (int) $mailListEntry['id'];
-            unset($mail['user_uuid'], $mail['deleted'], $mail['locked'], $mail['updated_at']);
-            $user['mails'][] = $mail;
-        }
+        $user['mails'] = self::mailSummaries($user['uuid']);
 
         if ($app->isDemoMode()) {
             $user['first_ip'] = $app->getIPIntoFBIFormat();
@@ -625,7 +610,8 @@ class UsersController
         }
 
         $user = ModerationReasonHelper::enrichUserBanMetadata($user);
-        $user = TimeHelper::normaliseRow($user, ['last_seen', 'first_seen', 'banned_at']);
+        $user = TimeHelper::normaliseRow($user, ['last_seen', 'first_seen', 'banned_at', 'deletion_requested_at', 'deletion_scheduled_at']);
+        $user = self::withOverview($user, $request->attributes->get('user'), $accountToken);
 
         return ApiResponse::success(['user' => $user, 'roles' => $rolesMap], 'User fetched successfully', 200);
     }
@@ -664,7 +650,7 @@ class UsersController
         $requiredFields = ['username', 'first_name', 'last_name', 'email', 'password'];
         $missingFields = [];
         foreach ($requiredFields as $field) {
-            if (!isset($data[$field]) || trim($data[$field]) === '') {
+            if (!isset($data[$field]) || !is_scalar($data[$field]) || trim((string) $data[$field]) === '') {
                 $missingFields[] = $field;
             }
         }
@@ -695,6 +681,10 @@ class UsersController
                 return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be less than $max characters long", 'INVALID_DATA_LENGTH');
             }
         }
+        // Same charset as registration; login only accepts usernames matching it.
+        if (!preg_match('/^[a-zA-Z0-9_]+$/', $data['username'])) {
+            return ApiResponse::error('Username can only contain letters, numbers, and underscores', 'INVALID_USERNAME_FORMAT');
+        }
         // Validate email format
         if (!filter_var($data['email'], FILTER_VALIDATE_EMAIL)) {
             return ApiResponse::error('Invalid email address', 'INVALID_EMAIL_ADDRESS');
@@ -710,35 +700,96 @@ class UsersController
         if (User::getUserByUsername($data['username'])) {
             return ApiResponse::error('Username already exists', 'USERNAME_ALREADY_EXISTS', 409);
         }
+        if (array_key_exists('external_id', $data)) {
+            $externalIdError = self::applyExternalId($data, null);
+            if ($externalIdError !== null) {
+                return $externalIdError;
+            }
+        }
         // Hash password
         $tempPassword = $data['password'];
-        $data['password'] = password_hash($data['password'], PASSWORD_BCRYPT);
+        $data['password'] = \App\Helpers\PasswordHasher::hash($data['password']);
         // Generate UUID
         $data['uuid'] = UUIDUtils::generateV4();
         $config = App::getInstance(true)->getConfig();
         $data['remember_token'] = User::generateAccountToken();
-        // Set default role if not provided
-        if (empty($data['role_id'])) {
-            $data['role_id'] = 1;
+        // Set default role if not provided. Assigning a role is a root-only
+        // decision: with every role grantable here, `admin.users.create` alone
+        // was enough to create a second full administrator.
+        $actor = $request->attributes->get('user');
+        $defaultRoleId = \App\Helpers\RoleSafeguards::defaultRegistrationRoleId() ?? 1;
+        if (isset($data['role_id']) && (int) $data['role_id'] > 0 && (int) $data['role_id'] !== $defaultRoleId) {
+            if (!\App\Helpers\AdminRank::isRoot(is_array($actor) ? $actor : null)) {
+                return ApiResponse::error('Only a full administrator can assign a role', 'ROLE_ASSIGNMENT_FORBIDDEN', 403);
+            }
+            if (\App\Chat\Role::getById((int) $data['role_id']) === null) {
+                return ApiResponse::error('Role not found', 'ROLE_NOT_FOUND', 404);
+            }
+            $data['role_id'] = (int) $data['role_id'];
+        } else {
+            $data['role_id'] = $defaultRoleId;
         }
-        $userId = User::createUser($data);
+        // A restricted administrator may grant only roles whose effective node
+        // scope stays within the administrator's own scope. New accounts have no
+        // user-level policy yet, so the role policy determines their access.
+        if (is_array($actor)) {
+            $proposedTarget = ['uuid' => (string) $data['uuid'], 'role_id' => (int) $data['role_id']];
+            foreach (['wings', 'vm', 'web'] as $nodeType) {
+                $actorScope = NodeVisibilityService::getEffectiveAllowedNodeIds($actor, $nodeType);
+                if ($actorScope === null) {
+                    continue;
+                }
+                $targetScope = NodeVisibilityService::getEffectiveAllowedNodeIds($proposedTarget, $nodeType);
+                if ($targetScope === null || array_diff($targetScope, $actorScope) !== []) {
+                    return ApiResponse::error('You cannot grant a role with broader node visibility than your own', 'NODE_VISIBILITY_SCOPE_EXCEEDED', 403);
+                }
+            }
+        }
+
+        // Creating an account with admin permissions needs a confirmed session
+        // (the default role is checked too: it can carry admin permissions).
+        if (\App\Helpers\StepUpAuth::roleGrantsAdmin((int) $data['role_id'])) {
+            $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ADMIN_ROLE);
+            if ($reauth !== null) {
+                return $reauth;
+            }
+        }
+        try {
+            $userId = User::createUser($data);
+        } catch (\PDOException $e) {
+            $conflict = self::externalIdConflict($data, null, $e);
+            if ($conflict !== null) {
+                return $conflict;
+            }
+            throw $e;
+        }
         if (!$userId) {
+            $conflict = self::externalIdConflict($data, null, null);
+            if ($conflict !== null) {
+                return $conflict;
+            }
+
             return ApiResponse::error('Failed to create user', 'FAILED_TO_CREATE_USER', 500);
         }
 
-        Welcome::send([
-            'email' => $data['email'],
-            'subject' => 'Welcome to ' . $config->getSetting(ConfigInterface::APP_NAME, 'FeatherPanel'),
-            'app_name' => $config->getSetting(ConfigInterface::APP_NAME, 'FeatherPanel'),
-            'app_url' => $config->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems'),
-            'first_name' => $data['first_name'],
-            'last_name' => $data['last_name'],
-            'password' => $tempPassword,
-            'username' => $data['username'],
-            'app_support_url' => $config->getSetting(ConfigInterface::APP_SUPPORT_URL, 'https://discord.mythical.systems'),
-            'uuid' => $data['uuid'],
-            'enabled' => $config->getSetting(ConfigInterface::SMTP_ENABLED, 'false'),
-        ]);
+        // The account exists from here on; the welcome email is best effort.
+        try {
+            Welcome::send([
+                'email' => $data['email'],
+                'subject' => 'Welcome to ' . $config->getSetting(ConfigInterface::APP_NAME, 'FeatherPanel'),
+                'app_name' => $config->getSetting(ConfigInterface::APP_NAME, 'FeatherPanel'),
+                'app_url' => $config->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems'),
+                'first_name' => $data['first_name'],
+                'last_name' => $data['last_name'],
+                'password' => $tempPassword,
+                'username' => $data['username'],
+                'app_support_url' => $config->getSetting(ConfigInterface::APP_SUPPORT_URL, 'https://discord.mythical.systems'),
+                'uuid' => $data['uuid'],
+                'enabled' => $config->getSetting(ConfigInterface::SMTP_ENABLED, 'false'),
+            ]);
+        } catch (\Throwable $e) {
+            App::getInstance(true)->getLogger()->error('User ' . $userId . ' created, but the welcome email could not be sent: ' . $e->getMessage());
+        }
 
         Activity::createActivity([
             'user_uuid' => $data['uuid'],
@@ -757,16 +808,26 @@ class UsersController
         // Emit event
         global $eventManager;
         if (isset($eventManager) && $eventManager !== null) {
-            $eventManager->emit(
-                UserEvent::onUserCreated(),
-                [
-                    'user' => $data,
-                    'user_id' => $userId,
-                    'uuid' => $data['uuid'],
-                    'created_by' => $request->attributes->get('user'),
-                ]
-            );
+            try {
+                $eventManager->emit(
+                    UserEvent::onUserCreated(),
+                    [
+                        'user' => $data,
+                        'user_id' => $userId,
+                        'uuid' => $data['uuid'],
+                        'created_by' => $request->attributes->get('user'),
+                    ]
+                );
+            } catch (\Throwable $e) {
+                App::getInstance(true)->getLogger()->error('User ' . $userId . ' created, but a user-created event listener failed: ' . $e->getMessage());
+            }
         }
+
+        WebhookDispatcher::dispatch('user.created', static fn (): array => [
+            'user' => WebhookPayloads::user(User::getUserByUuid((string) $data['uuid'])),
+            'source' => 'admin',
+            'actor' => WebhookPayloads::actor($request->attributes->get('user')),
+        ]);
 
         return ApiResponse::success([
             'user_id' => $userId,
@@ -859,6 +920,84 @@ class UsersController
             }
         }
 
+        // Rank guard: a support account must not modify an account that holds
+        // root-level permissions (password/e-mail change would be a takeover).
+        $rankDenied = \App\Helpers\AdminRank::check($request->attributes->get('user'), $user);
+        if ($rankDenied !== null) {
+            return ApiResponse::error($rankDenied, 'TARGET_OUTRANKS_ACTOR', 403);
+        }
+
+        if (array_key_exists('role_id', $data) && ($data['role_id'] === null || $data['role_id'] === '')) {
+            unset($data['role_id']); // the edit form sends an empty value when no role is selected
+        }
+        if (array_key_exists('role_id', $data)) {
+            $roleId = filter_var($data['role_id'], FILTER_VALIDATE_INT);
+            if ($roleId === false || $roleId < 1) {
+                return ApiResponse::error('Role ID must be a positive integer', 'INVALID_DATA_TYPE', 400);
+            }
+            $data['role_id'] = $roleId;
+
+            // A restricted administrator must not grant a changed role that widens
+            // the target account's effective scope beyond the administrator's.
+            // Profile edits that resubmit the existing role are not new grants.
+            if ((int) ($user['role_id'] ?? 0) !== $roleId) {
+                $actor = $request->attributes->get('user');
+                if (is_array($actor)) {
+                    $proposedTarget = $user;
+                    $proposedTarget['role_id'] = $roleId;
+                    foreach (['wings', 'vm', 'web'] as $nodeType) {
+                        $actorScope = NodeVisibilityService::getEffectiveAllowedNodeIds($actor, $nodeType);
+                        if ($actorScope === null) {
+                            continue;
+                        }
+                        $targetScope = NodeVisibilityService::getEffectiveAllowedNodeIds($proposedTarget, $nodeType);
+                        if ($targetScope === null || array_diff($targetScope, $actorScope) !== []) {
+                            return ApiResponse::error('You cannot grant a role with broader node visibility than your own', 'NODE_VISIBILITY_SCOPE_EXCEEDED', 403);
+                        }
+                    }
+                }
+            } else {
+                // Do not persist a stale unchanged role: another administrator
+                // may have narrowed it after this user record was read.
+                unset($data['role_id']);
+            }
+        }
+
+        // Changing two-factor state or the session token of an account changes
+        // what the confirmation step relies on, so it needs a confirmed session.
+        $securityFields = array_intersect(['two_fa_enabled', 'two_fa_key', 'two_fa_blocked', 'remember_token'], array_keys($data));
+        $actorUuid = \App\Helpers\StepUpAuth::actor($request)['uuid'] ?? null;
+        $securityChanged = false;
+        foreach ($securityFields as $field) {
+            if ((string) $data[$field] !== (string) ($user[$field] ?? '')) {
+                $securityChanged = true;
+                break;
+            }
+        }
+        // The same goes for the confirming admin's own password and e-mail.
+        if (!$securityChanged && $actorUuid !== null && $actorUuid === $user['uuid']) {
+            $securityChanged = (isset($data['password']) && (string) $data['password'] !== '')
+                || (isset($data['email']) && (string) $data['email'] !== (string) ($user['email'] ?? ''));
+        }
+        if ($securityChanged) {
+            $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ACCOUNT_SECURITY);
+            if ($reauth !== null) {
+                return $reauth;
+            }
+        }
+
+        // Promoting an account to a role with admin permissions needs a confirmed session.
+        if (
+            isset($data['role_id'])
+            && $data['role_id'] !== (int) ($user['role_id'] ?? 0)
+            && \App\Helpers\StepUpAuth::roleGrantsAdmin((int) $data['role_id'])
+        ) {
+            $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ADMIN_ROLE);
+            if ($reauth !== null) {
+                return $reauth;
+            }
+        }
+
         if ($app->isDemoMode()) {
             if ($user['id'] === 1) {
                 return ApiResponse::error('Unmanaged actions are not permitted in demo mode', 'UNMANAGED_ACTIONS_NOT_PERMITTED', 400);
@@ -869,6 +1008,14 @@ class UsersController
             }
         }
 
+        // external_id has its own rules (text or number, or null to clear); check it before the generic
+        // type checks so create and update answer an invalid value the same way.
+        if (array_key_exists('external_id', $data)) {
+            $externalIdError = self::applyExternalId($data, (string) $user['uuid']);
+            if ($externalIdError !== null) {
+                return $externalIdError;
+            }
+        }
         // Validation rules (only for fields being updated)
         $lengthRules = [
             'username' => [3, 32],
@@ -878,6 +1025,9 @@ class UsersController
             'password' => [8, 255],
         ];
         foreach ($data as $field => $value) {
+            if ($value !== null && !is_scalar($value)) {
+                return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . ' must not be an array or object', 'INVALID_DATA_TYPE', 400);
+            }
             if (isset($lengthRules[$field])) {
                 if (!is_string($value)) {
                     return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . ' must be a string', 'INVALID_DATA_TYPE');
@@ -891,6 +1041,11 @@ class UsersController
                     return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be less than $max characters long", 'INVALID_DATA_LENGTH');
                 }
             }
+        }
+        // Same charset as registration; login only accepts usernames matching it. Existing
+        // (e.g. LDAP-provisioned) names are left alone unless they are being changed.
+        if (isset($data['username']) && $data['username'] !== $user['username'] && !preg_match('/^[a-zA-Z0-9_]+$/', $data['username'])) {
+            return ApiResponse::error('Username can only contain letters, numbers, and underscores', 'INVALID_USERNAME_FORMAT');
         }
         // Validate email format if updating email
         if (isset($data['email'])) {
@@ -917,7 +1072,7 @@ class UsersController
         }
         // Hash password if updating password
         if (isset($data['password'])) {
-            $data['password'] = password_hash($data['password'], PASSWORD_BCRYPT);
+            $data['password'] = \App\Helpers\PasswordHasher::hash($data['password']);
             $data['remember_token'] = User::generateAccountToken();
         }
 
@@ -962,12 +1117,46 @@ class UsersController
             }
         }
 
-        $updated = User::updateUser($user['uuid'], $data);
+        // Anti-lockout: the panel always keeps at least one active admin.root account.
+        $deactivating = $becameBanned
+            || (array_key_exists('deleted', $data) && ($data['deleted'] === 'true' || $data['deleted'] === true));
+        $newRoleId = isset($data['role_id']) ? (int) $data['role_id'] : null;
+        if (($deactivating || $newRoleId !== null) && \App\Helpers\RoleSafeguards::userChangeLocksOut($user, $newRoleId, $deactivating)) {
+            return ApiResponse::error(
+                \App\Helpers\RoleSafeguards::message(\App\Helpers\RoleSafeguards::LAST_ROOT_USER),
+                \App\Helpers\RoleSafeguards::LAST_ROOT_USER,
+                \App\Helpers\RoleSafeguards::status(\App\Helpers\RoleSafeguards::LAST_ROOT_USER)
+            );
+        }
+        if ($newRoleId !== null && \App\Chat\Role::getById($newRoleId) === null) {
+            return ApiResponse::error('Role not found', 'ROLE_NOT_FOUND', 404);
+        }
+
+        $unknownFields = Database::unknownColumns(User::getTableName(), $data);
+        if ($unknownFields !== []) {
+            return ApiResponse::error('Unknown field(s): ' . implode(', ', $unknownFields), 'UNKNOWN_FIELDS', 400);
+        }
+        if ($data === []) {
+            return ApiResponse::error('No data to update', 'NO_DATA', 400);
+        }
+
+        $updateError = null;
+        $updated = User::updateUser($user['uuid'], $data, $updateError);
         if (!$updated) {
+            $conflict = self::externalIdConflict($data, (string) $user['uuid'], $updateError);
+            if ($conflict !== null) {
+                return $conflict;
+            }
+
             return ApiResponse::error('Failed to update user', 'FAILED_TO_UPDATE_USER', 500, [
                 'error' => $updated,
 
             ]);
+        }
+
+        // A new password or a suspension also ends the user's open console and SFTP sessions.
+        if (isset($data['remember_token']) || $becameBanned) {
+            UserServerAccessRevoker::revokeEverywhere($user);
         }
 
         // Emit event
@@ -982,6 +1171,12 @@ class UsersController
                 ]
             );
         }
+
+        WebhookDispatcher::dispatch('user.updated', static fn (): array => [
+            'user' => WebhookPayloads::user(User::getUserByUuid((string) $user['uuid']) ?? $user),
+            'changed' => WebhookPayloads::changedKeys($data),
+            'actor' => WebhookPayloads::actor($request->attributes->get('user')),
+        ]);
 
         if ($becameBanned) {
             $abuseipdbReport = AbuseIPDBBanReporter::maybeReport($user, $banRequestBody, $banReasonForEmail);
@@ -1065,6 +1260,19 @@ class UsersController
             return ApiResponse::error('User not found', 'USER_NOT_FOUND', 404);
         }
 
+        $rankDenied = \App\Helpers\AdminRank::check($request->attributes->get('user'), $user);
+        if ($rankDenied !== null) {
+            return ApiResponse::error($rankDenied, 'TARGET_OUTRANKS_ACTOR', 403);
+        }
+
+        if (\App\Helpers\RoleSafeguards::userChangeLocksOut($user, null, true)) {
+            return ApiResponse::error(
+                \App\Helpers\RoleSafeguards::message(\App\Helpers\RoleSafeguards::LAST_ROOT_USER),
+                \App\Helpers\RoleSafeguards::LAST_ROOT_USER,
+                \App\Helpers\RoleSafeguards::status(\App\Helpers\RoleSafeguards::LAST_ROOT_USER)
+            );
+        }
+
         if ($app->isDemoMode()) {
             if ($user['id'] === 1) {
                 return ApiResponse::error('Unmanaged actions are not permitted in demo mode', 'UNMANAGED_ACTIONS_NOT_PERMITTED', 400);
@@ -1142,7 +1350,8 @@ class UsersController
             $limit = 100;
         }
 
-        $total = Server::getCount($search, (int) $user['id']);
+        $allowedNodeIds = NodeVisibilityService::getEffectiveAllowedNodeIds($request->attributes->get('user'), 'wings');
+        $total = Server::getCount($search, (int) $user['id'], allowedNodeIds: $allowedNodeIds);
         $servers = Server::searchServers(
             page: $page,
             limit: $limit,
@@ -1151,10 +1360,15 @@ class UsersController
             sortBy: 'id',
             sortOrder: 'DESC',
             ownerId: (int) $user['id'],
+            allowedNodeIds: $allowedNodeIds,
         );
 
+        $nodes = Node::getNodesByIds(array_column($servers, 'node_id'));
+        $realms = Realm::getByIds(array_column($servers, 'realms_id'));
+        $spells = Spell::getSpellsByIds(array_column($servers, 'spell_id'));
+        $allocations = Allocation::getAllocationsByIds(array_column($servers, 'allocation_id'));
         foreach ($servers as &$server) {
-            $node = Node::getNodeById($server['node_id']);
+            $node = $nodes[(int) $server['node_id']] ?? null;
             $server['node'] = $node ? [
                 'id' => $node['id'],
                 'name' => $node['name'] ?? null,
@@ -1162,19 +1376,19 @@ class UsersController
                 'maintenance_mode' => (bool) ($node['maintenance_mode'] ?? false),
             ] : null;
 
-            $server['realm'] = Realm::getById($server['realms_id']);
+            $server['realm'] = $realms[(int) $server['realms_id']] ?? null;
             $server['realm'] = $server['realm'] ? [
                 'id' => $server['realm']['id'] ?? null,
                 'name' => $server['realm']['name'] ?? null,
             ] : null;
 
-            $server['spell'] = Spell::getSpellById($server['spell_id']);
+            $server['spell'] = $spells[(int) $server['spell_id']] ?? null;
             $server['spell'] = $server['spell'] ? [
                 'id' => $server['spell']['id'] ?? null,
                 'name' => $server['spell']['name'] ?? null,
             ] : null;
 
-            $allocation = Allocation::getAllocationById($server['allocation_id']);
+            $allocation = $allocations[(int) $server['allocation_id']] ?? null;
             $server['allocation'] = $allocation ? [
                 'id' => $allocation['id'],
                 'ip' => $allocation['ip'] ?? null,
@@ -1267,8 +1481,9 @@ class UsersController
         }
 
         $searchTerm = is_string($search) ? trim($search) : '';
-        $total = VmInstance::countByUserUuid($uuid, $searchTerm);
-        $instances = VmInstance::getByUserUuid($uuid, $page, $limit, $searchTerm);
+        $allowedVmNodeIds = NodeVisibilityService::getEffectiveAllowedNodeIds($request->attributes->get('user'), 'vm');
+        $total = VmInstance::countByUserUuid($uuid, $searchTerm, $allowedVmNodeIds);
+        $instances = VmInstance::getByUserUuid($uuid, $page, $limit, $searchTerm, $allowedVmNodeIds);
 
         $totalPages = max(1, (int) ceil($total / $limit));
         $from = $total > 0 ? (($page - 1) * $limit + 1) : 0;
@@ -1414,16 +1629,46 @@ class UsersController
         if (!\App\Chat\UserDevice::deleteUserData($uuid)) {
             return ApiResponse::error('Failed to clear device records', 'DEVICE_CLEAR_FAILED', 500);
         }
+        // Also drop IP based alt links for this user, in both directions.
+        if (!\App\Chat\AltDetectionReset::markUser($uuid)) {
+            return ApiResponse::error('Failed to reset alt detection', 'ALT_RESET_FAILED', 500);
+        }
 
         $admin = $request->attributes->get('user');
         Activity::createActivity([
             'user_uuid' => $admin['uuid'] ?? $uuid,
             'name' => 'admin_clear_user_devices',
-            'context' => 'Cleared device fingerprints for user ' . $user['username'] . ' (' . $uuid . ')',
+            'context' => 'Cleared device fingerprints and alt links for user ' . $user['username'] . ' (' . $uuid . ')',
             'ip_address' => CloudFlareRealIP::getRealIP(),
         ]);
 
         return ApiResponse::success([], 'Device records cleared for user', 200);
+    }
+
+    #[OA\Post(
+        path: '/api/admin/users/alt-detection/reset',
+        summary: 'Reset alt detection for all users',
+        description: 'Clears every device fingerprint and ignores all IP evidence recorded before now when matching alts. Activity logs are kept.',
+        tags: ['Admin - Users'],
+        responses: [
+            new OA\Response(response: 200, description: 'Alt detection reset'),
+        ]
+    )]
+    public function resetAltDetection(Request $request): Response
+    {
+        if (!\App\Chat\UserDevice::deleteAll() || !\App\Chat\AltDetectionReset::markAll()) {
+            return ApiResponse::error('Failed to reset alt detection', 'ALT_RESET_FAILED', 500);
+        }
+
+        $admin = $request->attributes->get('user');
+        Activity::createActivity([
+            'user_uuid' => $admin['uuid'] ?? '',
+            'name' => 'admin_reset_alt_detection',
+            'context' => 'Reset alt detection for all users',
+            'ip_address' => CloudFlareRealIP::getRealIP(),
+        ]);
+
+        return ApiResponse::success([], 'Alt detection reset for all users', 200);
     }
 
     #[OA\Delete(
@@ -1482,7 +1727,7 @@ class UsersController
             return ApiResponse::error('User not found', 'USER_NOT_FOUND', 404);
         }
 
-        return ApiResponse::success(['user' => $user], 'User fetched successfully', 200);
+        return ApiResponse::success(['user' => User::stripSensitiveFields($user)], 'User fetched successfully', 200);
     }
 
     #[OA\Post(
@@ -1535,6 +1780,14 @@ class UsersController
         $user = User::getUserByUuid($uuid);
         if (!$user) {
             return ApiResponse::error('User not found', 'USER_NOT_FOUND', 404);
+        }
+
+        // Rank guard: an SSO token is a full session for the target account and
+        // the login flow skips its second factor, so minting one for an account
+        // that outranks the actor would be a silent takeover.
+        $rankDenied = \App\Helpers\AdminRank::check($request->attributes->get('user'), $user);
+        if ($rankDenied !== null) {
+            return ApiResponse::error($rankDenied, 'TARGET_OUTRANKS_ACTOR', 403);
         }
 
         $config = App::getInstance(true)->getConfig();
@@ -1678,6 +1931,88 @@ class UsersController
         return ApiResponse::success([
             'queue_id' => $queueId,
         ], 'Email queued successfully', 200);
+    }
+
+    #[OA\Get(
+        path: '/api/admin/users/{uuid}/mails/{id}',
+        summary: 'Get one mail sent to a user',
+        description: 'Returns one mail from the user mail history, including its HTML body.',
+        tags: ['Admin - Users'],
+        parameters: [
+            new OA\Parameter(name: 'uuid', in: 'path', description: 'User UUID', required: true, schema: new OA\Schema(type: 'string', format: 'uuid')),
+            new OA\Parameter(name: 'id', in: 'path', description: 'Mail list entry ID', required: true, schema: new OA\Schema(type: 'integer', minimum: 1)),
+        ],
+        responses: [
+            new OA\Response(response: 200, description: 'Mail retrieved successfully'),
+            new OA\Response(response: 400, description: 'Bad request'),
+            new OA\Response(response: 401, description: 'Unauthorized'),
+            new OA\Response(response: 403, description: 'Forbidden - Insufficient permissions'),
+            new OA\Response(response: 404, description: 'User or mail not found'),
+        ]
+    )]
+    public function showMail(Request $request, string $uuid, int $mailId): Response
+    {
+        if (!preg_match('/^[a-f0-9\-]{36}$/i', $uuid)) {
+            return ApiResponse::error('Invalid UUID format', 'INVALID_UUID', 400);
+        }
+        if ($mailId <= 0) {
+            return ApiResponse::error('Invalid mail ID', 'INVALID_MAIL_ID', 400);
+        }
+
+        $user = User::getUserByUuid($uuid);
+        if (!$user) {
+            return ApiResponse::error('User not found', 'USER_NOT_FOUND', 404);
+        }
+
+        $mailListEntry = MailList::getById($mailId);
+        if (!$mailListEntry || ($mailListEntry['user_uuid'] ?? '') !== $user['uuid']) {
+            return ApiResponse::error('Mail not found', 'MAIL_NOT_FOUND', 404);
+        }
+
+        $queueEntry = MailQueue::getById((int) ($mailListEntry['queue_id'] ?? 0));
+        if (!$queueEntry) {
+            return ApiResponse::error('Mail not found', 'MAIL_NOT_FOUND', 404);
+        }
+
+        $queueEntry = MailQueue::redactOneTimeCode($queueEntry);
+
+        return ApiResponse::success([
+            'mail' => [
+                'id' => $mailId,
+                'subject' => (string) ($queueEntry['subject'] ?? ''),
+                'status' => (string) ($queueEntry['status'] ?? ''),
+                'created_at' => $queueEntry['created_at'] ?? null,
+                'body' => (string) ($queueEntry['body'] ?? ''),
+            ],
+        ], 'Mail fetched successfully', 200);
+    }
+
+    /**
+     * Mail history for the user detail views: subject, status and date only.
+     * The body of one mail is loaded on demand with showMail().
+     *
+     * @return array<int, array{id: int, subject: string, status: string, created_at: mixed}>
+     */
+    public static function mailSummaries(string $userUuid): array
+    {
+        $mailList = MailList::getByUserUuid($userUuid);
+        $mailQueues = MailQueue::getByIds(array_column($mailList, 'queue_id'));
+        $mails = [];
+        foreach ($mailList as $mailListEntry) {
+            $queueId = (int) ($mailListEntry['queue_id'] ?? 0);
+            if (!isset($mailQueues[$queueId])) {
+                continue;
+            }
+            $queueEntry = $mailQueues[$queueId];
+            $mails[] = [
+                'id' => (int) $mailListEntry['id'],
+                'subject' => (string) ($queueEntry['subject'] ?? ''),
+                'status' => (string) ($queueEntry['status'] ?? ''),
+                'created_at' => $queueEntry['created_at'] ?? null,
+            ];
+        }
+
+        return $mails;
     }
 
     #[OA\Post(
@@ -1857,8 +2192,21 @@ class UsersController
             return ApiResponse::error('User not found', 'USER_NOT_FOUND', 404);
         }
 
+        $rankDenied = \App\Helpers\AdminRank::check($request->attributes->get('user'), $user);
+        if ($rankDenied !== null) {
+            return ApiResponse::error($rankDenied, 'TARGET_OUTRANKS_ACTOR', 403);
+        }
+
         if ($user['banned'] === 'true') {
             return ApiResponse::error('User is already banned', 'USER_ALREADY_BANNED', 400);
+        }
+
+        if (\App\Helpers\RoleSafeguards::userChangeLocksOut($user, null, true)) {
+            return ApiResponse::error(
+                \App\Helpers\RoleSafeguards::message(\App\Helpers\RoleSafeguards::LAST_ROOT_USER),
+                \App\Helpers\RoleSafeguards::LAST_ROOT_USER,
+                \App\Helpers\RoleSafeguards::status(\App\Helpers\RoleSafeguards::LAST_ROOT_USER)
+            );
         }
 
         $app = App::getInstance(true);
@@ -1883,6 +2231,8 @@ class UsersController
         if (!$updated) {
             return ApiResponse::error('Failed to ban user', 'FAILED_TO_BAN_USER', 500);
         }
+
+        UserServerAccessRevoker::revokeEverywhere($user);
 
         $abuseipdbReport = AbuseIPDBBanReporter::maybeReport($user, $body, $parsed['reason']);
 
@@ -1909,6 +2259,13 @@ class UsersController
                 ]
             );
         }
+
+        WebhookDispatcher::dispatch('user.updated', static fn (): array => [
+            'user' => WebhookPayloads::user(User::getUserByUuid((string) $user['uuid']) ?? $user),
+            'changed' => ['banned', 'ban_reason'],
+            'reason' => $parsed['reason'],
+            'actor' => WebhookPayloads::actor($staffUser),
+        ]);
 
         $config = $app->getConfig();
         AccountBanned::send([
@@ -1996,6 +2353,12 @@ class UsersController
             );
         }
 
+        WebhookDispatcher::dispatch('user.updated', static fn (): array => [
+            'user' => WebhookPayloads::user(User::getUserByUuid((string) $user['uuid']) ?? $user),
+            'changed' => ['banned', 'ban_reason'],
+            'actor' => WebhookPayloads::actor($request->attributes->get('user')),
+        ]);
+
         $config = $app->getConfig();
         AccountUnBanned::send([
             'email' => $user['email'],
@@ -2017,6 +2380,28 @@ class UsersController
     }
 
     /**
+     * Attach the linked-resource overview and drop internal-only columns from an admin user payload.
+     *
+     * Resource counts only include the nodes the acting admin may see.
+     *
+     * @param array<string, mixed> $user
+     *
+     * @return array<string, mixed>
+     */
+    private static function withOverview(array $user, mixed $actor, string $accountToken): array
+    {
+        unset($user['email_login_expires'], $user['two_fa_last_timestep'], $user['account_deletion_otp_expires']);
+        $actor = is_array($actor) ? $actor : null;
+        $user['overview'] = UserOverviewService::build($user, [
+            'wings' => NodeVisibilityService::getEffectiveAllowedNodeIds($actor, 'wings'),
+            'vm' => NodeVisibilityService::getEffectiveAllowedNodeIds($actor, 'vm'),
+            'web' => NodeVisibilityService::getEffectiveAllowedNodeIds($actor, 'web'),
+        ], $accountToken);
+
+        return $user;
+    }
+
+    /**
      * Restore ban-suspended WebSpaces to installed without auto-starting (mirrors WebSpacesController::unsuspend).
      */
     private static function unsuspendOwnedWebSpaces(int $ownerId): void
@@ -2035,5 +2420,51 @@ class UsersController
             }
             WebSpace::updateStatus($spaceUuid, 'installed');
         }
+    }
+
+    /**
+     * Validate and normalise `external_id` in a create/update payload (null or "" clears it).
+     * Returns an error response, or null when $data is ready to be saved.
+     */
+    private static function applyExternalId(array &$data, ?string $currentUserUuid): ?Response
+    {
+        $check = ExternalId::normalize($data['external_id']);
+        if (!$check['ok']) {
+            return ApiResponse::error(ExternalId::invalidMessage(), 'INVALID_EXTERNAL_ID', 400);
+        }
+        $data['external_id'] = $check['value'];
+        if ($check['value'] === null) {
+            return null;
+        }
+        $existing = User::getUserByExternalId($check['value']);
+        if ($existing && (string) $existing['uuid'] !== $currentUserUuid) {
+            return ApiResponse::error('Another user already uses this external_id', 'EXTERNAL_ID_IN_USE', 409, [
+                'uuid' => (string) $existing['uuid'],
+            ]);
+        }
+
+        return null;
+    }
+
+    /**
+     * After a failed write: answer 409 when the external_id was taken in the meantime (another request
+     * claimed it between the check in applyExternalId() and the write, and the unique index refused it).
+     */
+    private static function externalIdConflict(array $data, ?string $currentUserUuid, ?\PDOException $error): ?Response
+    {
+        if (!isset($data['external_id']) || $data['external_id'] === '') {
+            return null;
+        }
+        $holder = User::getUserByExternalId((string) $data['external_id']);
+        if ($holder && (string) $holder['uuid'] !== $currentUserUuid) {
+            return ApiResponse::error('Another user already uses this external_id', 'EXTERNAL_ID_IN_USE', 409, [
+                'uuid' => (string) $holder['uuid'],
+            ]);
+        }
+        if ($error !== null && (int) ($error->errorInfo[1] ?? 0) === 1062 && str_contains($error->getMessage(), 'external_id')) {
+            return ApiResponse::error('Another user already uses this external_id', 'EXTERNAL_ID_IN_USE', 409);
+        }
+
+        return null;
     }
 }

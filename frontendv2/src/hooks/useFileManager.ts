@@ -18,12 +18,13 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 import { reportPanelInteraction } from '@/lib/panel-analytics';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
-import { filesApi } from '@/lib/files-api';
+import { useFileManagerApi } from '@/contexts/FileManagerApiContext';
 import { filterFeatherTrashFiles, isHiddenServerEntry } from '@/lib/feather-trash';
 import { FileObject } from '@/types/server';
 import { toast } from 'sonner';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { getApiErrorMessage, getApiErrorCode } from '@/lib/api-errors';
+import axios from 'axios';
 
 function sanitizeDirectoryPath(path: string | null): string | null {
     if (!path) return null;
@@ -32,7 +33,34 @@ function sanitizeDirectoryPath(path: string | null): string | null {
     return normalized === '' ? '/' : normalized;
 }
 
-export function useFileManager(serverUuid: string) {
+function parentDirectory(path: string): string {
+    const parts = path.split('/').filter(Boolean);
+    parts.pop();
+    return parts.length === 0 ? '/' : `/${parts.join('/')}`;
+}
+
+/** The daemon answered that the listed folder does not exist (not a missing server or route). */
+function isDirectoryNotFound(err: unknown): boolean {
+    const code = getApiErrorCode(err);
+    if (code === 'FILES_DIRECTORY_NOT_FOUND') return true;
+    // WebSpace listings pass the daemon status through with this code.
+    return code === 'DAEMON_LIST_FAILED' && axios.isAxiosError(err) && err.response?.status === 404;
+}
+
+export interface UseFileManagerOptions {
+    /** Skip loading (for example while permissions are still loading or missing). */
+    enabled?: boolean;
+    /** Poll remote download (pull) progress. Off when the daemon does not support it. */
+    pullProgress?: boolean;
+}
+
+/**
+ * Directory listing, selection, search and pull progress for a file manager. The API comes from
+ * FileManagerApiContext, so the same hook drives game server files and WebSpace files.
+ */
+export function useFileManager(serverUuid: string, options: UseFileManagerOptions = {}) {
+    const { enabled = true, pullProgress = true } = options;
+    const filesApi = useFileManagerApi();
     const router = useRouter();
     const searchParams = useSearchParams();
     const { t } = useTranslation();
@@ -49,6 +77,11 @@ export function useFileManager(serverUuid: string) {
     const [listLimit, setListLimit] = useState(250);
     const [listTotal, setListTotal] = useState(0);
     const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    // Directory the loaded `files` belong to. Rows are only shown while it matches the URL, so a
+    // click on a row from the previous folder can never be joined onto the new path.
+    const [listedDirectory, setListedDirectory] = useState<string | null>(null);
+    const requestSeqRef = useRef(0);
+    const abortRef = useRef<AbortController | null>(null);
 
     // Current directory from URL or default to /
     const currentDirectory = sanitizeDirectoryPath(searchParams?.get('path'));
@@ -60,7 +93,7 @@ export function useFileManager(serverUuid: string) {
         const params = new URLSearchParams(searchParams?.toString() ?? '');
         params.delete('path');
         const qs = params.toString();
-        router.replace(qs ? `?${qs}` : '?');
+        router.replace(qs ? `?${qs}` : '?', { scroll: false });
     }, [currentDirectory, router, searchParams]);
 
     // Debounce search so we filter on the server (full directory) instead of
@@ -98,24 +131,55 @@ export function useFileManager(serverUuid: string) {
     }, [refreshIgnored]);
 
     const refresh = useCallback(async () => {
-        if (!serverUuid) return;
+        if (!serverUuid || !enabled) return;
+
+        const directory = currentDirectory || '/';
+        // Only the newest request may update the list; older ones are cancelled and ignored.
+        const seq = ++requestSeqRef.current;
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
 
         setLoading(true);
         setError(null);
         try {
             const data = await Promise.race([
-                filesApi.getFiles(serverUuid, currentDirectory || undefined, debouncedSearch || undefined),
-                new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Request timeout')), 15000)),
+                filesApi.getFiles(serverUuid, directory, debouncedSearch || undefined, { signal: controller.signal }),
+                new Promise<never>((_, reject) => {
+                    timeout = setTimeout(() => {
+                        controller.abort();
+                        reject(new Error('Request timeout'));
+                    }, 15000);
+                }),
             ]);
+            if (seq !== requestSeqRef.current) return;
 
             const sorted = sortFiles(data.contents);
             setFiles(sorted);
+            setListedDirectory(directory);
             setListLimited(data.limited);
             setListLimit(data.limit);
             setListTotal(data.total);
             setSelectedFiles([]);
         } catch (err) {
+            if (seq !== requestSeqRef.current) return;
             console.error(err);
+
+            if (directory !== '/' && !debouncedSearch && isDirectoryNotFound(err)) {
+                // The folder is gone (deleted, renamed or a stale link): go up instead of failing.
+                const parent = parentDirectory(directory);
+                toast.info(t('files.messages.directory_not_found', { directory, parent }));
+                const params = new URLSearchParams(searchParams?.toString() ?? '');
+                if (parent === '/') {
+                    params.delete('path');
+                } else {
+                    params.set('path', parent);
+                }
+                const qs = params.toString();
+                router.replace(qs ? `?${qs}` : '?', { scroll: false });
+                return;
+            }
 
             if (err instanceof Error && err.message === 'Request timeout') {
                 const message = t('errors.codes.REQUEST_TIMEOUT');
@@ -131,19 +195,34 @@ export function useFileManager(serverUuid: string) {
                 toast.error(message);
             }
         } finally {
-            setLoading(false);
+            if (timeout) clearTimeout(timeout);
+            if (seq === requestSeqRef.current) {
+                setLoading(false);
+            }
         }
-    }, [serverUuid, currentDirectory, debouncedSearch, t]);
+    }, [serverUuid, enabled, filesApi, currentDirectory, debouncedSearch, t, router, searchParams]);
+
+    useEffect(() => {
+        return () => {
+            requestSeqRef.current += 1;
+            abortRef.current?.abort();
+        };
+    }, []);
 
     // Refresh when directory or server-side search changes
     useEffect(() => {
         refresh();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [serverUuid, currentDirectory, debouncedSearch]);
+    }, [serverUuid, enabled, currentDirectory, debouncedSearch]);
 
     // Filtering logic - name search is server-side; only apply local ignore rules here
+    const currentFiles = useMemo(
+        () => (listedDirectory === (currentDirectory || '/') ? files : []),
+        [files, listedDirectory, currentDirectory],
+    );
+
     const filteredFiles = useMemo(() => {
-        let result = filterFeatherTrashFiles(files);
+        let result = filterFeatherTrashFiles(currentFiles);
 
         if (ignoredPatterns.length > 0) {
             result = result.filter((file) => {
@@ -152,7 +231,7 @@ export function useFileManager(serverUuid: string) {
         }
 
         return result;
-    }, [files, ignoredPatterns]);
+    }, [currentFiles, ignoredPatterns]);
 
     const navigate = (path: string) => {
         const params = new URLSearchParams(searchParams?.toString() ?? '');
@@ -161,15 +240,28 @@ export function useFileManager(serverUuid: string) {
         if (isHiddenServerEntry(segment) || isHiddenServerEntry(sanitizedPath.replace(/^\//, ''))) {
             return;
         }
+        setSearchQuery('');
+        setDebouncedSearch('');
+        // Double-clicks and repeated clicks land on the folder we are already in: no extra history entry.
+        if (sanitizedPath === (currentDirectory || '/')) {
+            return;
+        }
+        // The listing of the folder we are leaving must not land (or redirect) after this point.
+        requestSeqRef.current += 1;
+        abortRef.current?.abort();
+        setLoading(true);
         if (sanitizedPath === '/') {
             params.delete('path');
         } else {
             params.set('path', sanitizedPath);
         }
-        setSearchQuery('');
-        setDebouncedSearch('');
         reportPanelInteraction('panel.file.browse', 'files');
-        router.push(`?${params.toString()}`);
+        // scroll: false - Next's default scroll-to-segment uses scrollIntoView(), which also scrolls the
+        // app shell and could push the mobile top bar out of view. Reset the page's own scroller instead.
+        router.push(`?${params.toString()}`, { scroll: false });
+        if (typeof document !== 'undefined') {
+            document.querySelector<HTMLElement>('.fp-shell-main')?.scrollTo({ top: 0 });
+        }
     };
 
     const toggleSelect = (name: string) => {
@@ -192,10 +284,10 @@ export function useFileManager(serverUuid: string) {
     const [activePulls, setActivePulls] = useState<{ Identifier: string; Progress: number }[]>([]);
 
     const refreshPulls = useCallback(async () => {
-        if (!serverUuid) return;
+        if (!serverUuid || !enabled || !pullProgress) return;
         try {
             const pulls = await filesApi.getPullFiles(serverUuid);
-            setActivePulls(pulls);
+            setActivePulls(pulls.filter((p) => p.Progress < 100));
 
             // If any pull is active, refresh file list to see newly created files
             if (pulls.length > 0) {
@@ -203,9 +295,9 @@ export function useFileManager(serverUuid: string) {
                 // refresh();
             }
         } catch {
-            console.error('Failed to refresh pulls');
+            setActivePulls([]);
         }
-    }, [serverUuid]);
+    }, [serverUuid, enabled, pullProgress, filesApi]);
 
     useEffect(() => {
         refreshPulls();
@@ -232,7 +324,7 @@ export function useFileManager(serverUuid: string) {
 
     return {
         files: filteredFiles, // Return filtered files
-        rawFiles: files,
+        rawFiles: currentFiles,
         loading,
         error,
         currentDirectory,
@@ -250,6 +342,7 @@ export function useFileManager(serverUuid: string) {
         toggleSelect,
         selectAll,
         cancelPull,
+        refreshPulls,
     };
 }
 

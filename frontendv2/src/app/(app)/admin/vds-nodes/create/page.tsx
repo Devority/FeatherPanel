@@ -28,22 +28,15 @@ import { Select } from '@/components/ui/select-native';
 import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { toast } from 'sonner';
-import {
-    Server,
-    ArrowLeft,
-    Save,
-    Search as SearchIcon,
-    MapPin,
-    ChevronLeft,
-    ChevronRight,
-    Plus,
-    Trash2,
-} from 'lucide-react';
+import { Server, ArrowLeft, Save, Search as SearchIcon, MapPin, Plus, Trash2 } from 'lucide-react';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { cn } from '@/lib/utils';
 import { safeBack } from '@/lib/safe-back';
 import { getApiErrorMessage } from '@/lib/api-errors';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface Location {
     id: number;
@@ -92,6 +85,7 @@ export default function CreateVdsNodePage() {
         tls_no_verify: 'false' as 'true' | 'false',
         timeout: 60,
     });
+    const { dirty: unsaved, restore: restoreForm } = useFormBaseline(form, { trackFromStart: true });
 
     const [extraHeaders, setExtraHeaders] = useState<Array<{ key: string; value: string }>>([]);
     const [extraParams, setExtraParams] = useState<Array<{ key: string; value: string }>>([]);
@@ -205,8 +199,8 @@ export default function CreateVdsNodePage() {
         return Object.keys(newErrors).length === 0;
     }, [form, t]);
 
-    const handleSubmit = async (e: React.FormEvent) => {
-        e.preventDefault();
+    const handleSubmit = async (e?: React.FormEvent) => {
+        e?.preventDefault();
         if (!validate()) return;
 
         setLoading(true);
@@ -287,7 +281,7 @@ export default function CreateVdsNodePage() {
     };
 
     return (
-        <div className='mx-auto max-w-5xl px-4 py-8'>
+        <div className='max-w-5xl pb-20'>
             <WidgetRenderer widgets={getWidgets('admin-vds-nodes-create', 'top-of-page')} />
 
             <PageHeader
@@ -310,21 +304,20 @@ export default function CreateVdsNodePage() {
                         <PageCard title={t('admin.vdsNodes.form.basic_details')} icon={Server}>
                             <div className='space-y-6'>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.name')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.name')}</Label>
                                     <Input
+                                        // i18n-ignore: example node name
                                         placeholder='Proxmox Node A'
                                         value={form.name}
                                         onChange={(e) => setForm({ ...form, name: e.target.value })}
                                         error={!!errors.name}
                                     />
                                     {errors.name && (
-                                        <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.name}
-                                        </p>
+                                        <p className='mt-1 text-xs font-medium text-red-500'>{errors.name}</p>
                                     )}
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>
+                                    <Label className='text-sm font-medium'>
                                         {t('admin.vdsNodes.form.description')}
                                     </Label>
                                     <Textarea
@@ -335,13 +328,13 @@ export default function CreateVdsNodePage() {
                                     />
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.location')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.location')}</Label>
                                     <div className='flex gap-2'>
                                         <button
                                             type='button'
                                             onClick={openLocationPicker}
                                             aria-label={t('admin.vdsNodes.form.select_location')}
-                                            className='bg-muted/30 border-border/50 hover:bg-muted/45 hover:border-border flex h-11 flex-1 cursor-pointer items-center rounded-xl border px-3 text-left text-sm transition-colors'
+                                            className='fp-surface-inset hover:bg-muted/45 hover:border-border flex h-9 flex-1 cursor-pointer items-center rounded-md border px-3 text-left text-sm transition-colors'
                                         >
                                             {form.location_id && selectedLocationName ? (
                                                 <div className='flex items-center gap-2'>
@@ -356,14 +349,18 @@ export default function CreateVdsNodePage() {
                                                 </span>
                                             )}
                                         </button>
-                                        <Button type='button' size='icon' onClick={openLocationPicker}>
+                                        <Button
+                                            aria-label={t('common.search')}
+                                            type='button'
+                                            variant='outline'
+                                            size='icon'
+                                            onClick={openLocationPicker}
+                                        >
                                             <SearchIcon className='h-4 w-4' />
                                         </Button>
                                     </div>
                                     {errors.location_id && (
-                                        <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.location_id}
-                                        </p>
+                                        <p className='mt-1 text-xs font-medium text-red-500'>{errors.location_id}</p>
                                     )}
                                 </div>
                             </div>
@@ -371,18 +368,11 @@ export default function CreateVdsNodePage() {
 
                         <PageCard title={t('admin.vdsNodes.form.proxmox')} icon={Server}>
                             <div className='space-y-6'>
-                                <div className='rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-100'>
-                                    For VDS console access over VNC, install the FeatherPanel VNC agent on the Proxmox
-                                    node using:
-                                    <div className='mt-2 rounded-md bg-black/30 px-3 py-2 font-mono text-xs break-all'>
-                                        curl -sSL https://get.featherpanel.com/installer.sh | bash
-                                    </div>
-                                    Then select the VNC option during installation. Without this agent, VDS console
-                                    connections will not work. Also make sure Proxmox is exposed on a domain (or is in
-                                    the same domain/network context), otherwise VNC may also fail.
+                                <div className='fp-surface rounded-lg border p-4 text-sm'>
+                                    {t('ui.admin.vdsNodes.create.afterCreateOpenFeatherTail')}
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.user')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.user')}</Label>
                                     <Input
                                         placeholder='root@pam'
                                         value={form.user}
@@ -390,45 +380,41 @@ export default function CreateVdsNodePage() {
                                         error={!!errors.user}
                                     />
                                     {errors.user && (
-                                        <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.user}
-                                        </p>
+                                        <p className='mt-1 text-xs font-medium text-red-500'>{errors.user}</p>
                                     )}
                                 </div>
                                 <div className='space-y-2'>
-                                    <div className='rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-sm text-blue-100'>
-                                        When creating the API token, make sure to create it for the user{' '}
+                                    <div className='fp-surface rounded-lg border p-4 text-sm'>
+                                        {t('ui.admin.vdsNodes.create.whenCreatingTheAPITokenMake')}{' '}
                                         <span className='font-semibold'>root</span> with{' '}
                                         <span className='font-semibold'>no privilege separation</span>.
                                     </div>
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.token_id')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.token_id')}</Label>
                                     <Input
                                         placeholder='mytokenid'
+                                        data-fp-sensitive=''
                                         value={form.token_id}
                                         onChange={(e) => setForm({ ...form, token_id: e.target.value })}
                                         error={!!errors.token_id}
                                     />
                                     {errors.token_id && (
-                                        <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.token_id}
-                                        </p>
+                                        <p className='mt-1 text-xs font-medium text-red-500'>{errors.token_id}</p>
                                     )}
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.secret')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.secret')}</Label>
                                     <Input
                                         type='password'
                                         placeholder='********'
+                                        data-fp-sensitive=''
                                         value={form.secret}
                                         onChange={(e) => setForm({ ...form, secret: e.target.value })}
                                         error={!!errors.secret}
                                     />
                                     {errors.secret && (
-                                        <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.secret}
-                                        </p>
+                                        <p className='mt-1 text-xs font-medium text-red-500'>{errors.secret}</p>
                                     )}
                                 </div>
                             </div>
@@ -439,24 +425,21 @@ export default function CreateVdsNodePage() {
                         <PageCard title={t('admin.vdsNodes.form.network')} icon={Server}>
                             <div className='space-y-6'>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.fqdn')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.fqdn')}</Label>
                                     <Input
                                         placeholder='proxmox.example.com'
+                                        data-fp-sensitive=''
                                         value={form.fqdn}
                                         onChange={(e) => setForm({ ...form, fqdn: e.target.value })}
                                         error={!!errors.fqdn}
                                     />
                                     {errors.fqdn && (
-                                        <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.fqdn}
-                                        </p>
+                                        <p className='mt-1 text-xs font-medium text-red-500'>{errors.fqdn}</p>
                                     )}
                                 </div>
                                 <div className='grid grid-cols-2 gap-4'>
                                     <div className='space-y-2'>
-                                        <Label className='text-sm font-semibold'>
-                                            {t('admin.vdsNodes.form.scheme')}
-                                        </Label>
+                                        <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.scheme')}</Label>
                                         <Select
                                             value={form.scheme}
                                             onChange={(e) =>
@@ -471,7 +454,7 @@ export default function CreateVdsNodePage() {
                                         </Select>
                                     </div>
                                     <div className='space-y-2'>
-                                        <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.port')}</Label>
+                                        <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.port')}</Label>
                                         <Input
                                             type='number'
                                             value={form.port}
@@ -484,14 +467,12 @@ export default function CreateVdsNodePage() {
                                             error={!!errors.port}
                                         />
                                         {errors.port && (
-                                            <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                                {errors.port}
-                                            </p>
+                                            <p className='mt-1 text-xs font-medium text-red-500'>{errors.port}</p>
                                         )}
                                     </div>
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>
+                                    <Label className='text-sm font-medium'>
                                         {t('admin.vdsNodes.form.tls_no_verify')}
                                     </Label>
                                     <Select
@@ -508,7 +489,7 @@ export default function CreateVdsNodePage() {
                                     </Select>
                                 </div>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.timeout')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.timeout')}</Label>
                                     <Input
                                         type='number'
                                         value={form.timeout}
@@ -521,9 +502,7 @@ export default function CreateVdsNodePage() {
                                         error={!!errors.timeout}
                                     />
                                     {errors.timeout && (
-                                        <p className='mt-1 text-[10px] font-bold text-red-500 uppercase'>
-                                            {errors.timeout}
-                                        </p>
+                                        <p className='mt-1 text-xs font-medium text-red-500'>{errors.timeout}</p>
                                     )}
                                 </div>
                             </div>
@@ -532,7 +511,7 @@ export default function CreateVdsNodePage() {
                         <PageCard title={t('admin.vdsNodes.form.http_advanced')} icon={Server}>
                             <div className='space-y-6'>
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.headers')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.headers')}</Label>
                                     <p className='text-muted-foreground text-xs'>
                                         {t('admin.vdsNodes.form.headers_help')}
                                     </p>
@@ -558,6 +537,7 @@ export default function CreateVdsNodePage() {
                                                     }}
                                                 />
                                                 <Button
+                                                    aria-label={t('common.delete')}
                                                     type='button'
                                                     size='icon'
                                                     variant='ghost'
@@ -583,7 +563,7 @@ export default function CreateVdsNodePage() {
                                 </div>
 
                                 <div className='space-y-2'>
-                                    <Label className='text-sm font-semibold'>{t('admin.vdsNodes.form.params')}</Label>
+                                    <Label className='text-sm font-medium'>{t('admin.vdsNodes.form.params')}</Label>
                                     <p className='text-muted-foreground text-xs'>
                                         {t('admin.vdsNodes.form.params_help')}
                                     </p>
@@ -609,6 +589,7 @@ export default function CreateVdsNodePage() {
                                                     }}
                                                 />
                                                 <Button
+                                                    aria-label={t('common.delete')}
                                                     type='button'
                                                     size='icon'
                                                     variant='ghost'
@@ -641,7 +622,7 @@ export default function CreateVdsNodePage() {
                     <Button
                         type='submit'
                         loading={loading}
-                        className='bg-primary hover:bg-primary/90 h-14 w-full min-w-[200px] text-lg transition-all sm:w-auto'
+                        className='bg-primary hover:bg-primary/90 w-full min-w-[200px] transition-all sm:w-auto'
                     >
                         <Save className='mr-3 h-5 w-5' />
                         {t('admin.vdsNodes.form.submit_create')}
@@ -672,7 +653,7 @@ export default function CreateVdsNodePage() {
                     </SheetHeader>
 
                     <div className='mt-6 space-y-4'>
-                        <div className='border-border/60 bg-muted/30 flex gap-1 rounded-xl border p-1'>
+                        <div className='border-border/60 bg-muted/30 flex gap-1 rounded-lg border p-1'>
                             <button
                                 type='button'
                                 onClick={() => setLocationPickerMode('select')}
@@ -704,7 +685,10 @@ export default function CreateVdsNodePage() {
                         {locationPickerMode === 'create' ? (
                             <form onSubmit={handleCreateLocationInline} className='space-y-4' data-fp-save-shortcut>
                                 <div className='space-y-2'>
-                                    <Label htmlFor='vds-inline-loc-name'>{t('admin.locations.form.name')} *</Label>
+                                    <Label htmlFor='vds-inline-loc-name'>
+                                        {t('admin.locations.form.name')}{' '}
+                                        <span className='font-semibold text-red-500'>*</span>
+                                    </Label>
                                     <Input
                                         id='vds-inline-loc-name'
                                         value={newLocationForm.name}
@@ -768,46 +752,21 @@ export default function CreateVdsNodePage() {
                                         placeholder={t('admin.vdsNodes.form.search_locations')}
                                         value={locationSearch}
                                         onChange={(e) => setLocationSearch(e.target.value)}
-                                        className='pl-10'
+                                        className='pl-9'
                                     />
                                 </div>
 
                                 {locationPagination.total_pages > 1 && (
-                                    <div className='border-border bg-muted/30 flex items-center justify-between gap-2 rounded-lg border px-3 py-2'>
-                                        <Button
-                                            variant='outline'
-                                            size='sm'
-                                            disabled={!locationPagination.has_prev}
-                                            onClick={() =>
-                                                setLocationPagination((prev) => ({
-                                                    ...prev,
-                                                    current_page: prev.current_page - 1,
-                                                }))
-                                            }
-                                            className='h-8 gap-1'
-                                        >
-                                            <ChevronLeft className='h-3 w-3' />
-                                            {t('common.previous')}
-                                        </Button>
-                                        <span className='text-xs font-medium'>
-                                            {locationPagination.current_page} / {locationPagination.total_pages}
-                                        </span>
-                                        <Button
-                                            variant='outline'
-                                            size='sm'
-                                            disabled={!locationPagination.has_next}
-                                            onClick={() =>
-                                                setLocationPagination((prev) => ({
-                                                    ...prev,
-                                                    current_page: prev.current_page + 1,
-                                                }))
-                                            }
-                                            className='h-8 gap-1'
-                                        >
-                                            {t('common.next')}
-                                            <ChevronRight className='h-3 w-3' />
-                                        </Button>
-                                    </div>
+                                    <ListPagination
+                                        page={locationPagination.current_page}
+                                        totalPages={locationPagination.total_pages}
+                                        onPageChange={(nextPage) =>
+                                            setLocationPagination((prev) => ({
+                                                ...prev,
+                                                current_page: nextPage,
+                                            }))
+                                        }
+                                    />
                                 )}
 
                                 <div className='max-h-[calc(100vh-300px)] space-y-2 overflow-y-auto'>
@@ -854,6 +813,17 @@ export default function CreateVdsNodePage() {
             </Sheet>
 
             <WidgetRenderer widgets={getWidgets('admin-vds-nodes-create', 'bottom-of-page')} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={loading}
+                onSave={() => void handleSubmit()}
+                onDiscard={() => {
+                    const saved = restoreForm();
+                    if (saved) setForm(saved);
+                }}
+                saveLabel={t('common.create')}
+            />
         </div>
     );
 }

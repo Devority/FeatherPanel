@@ -33,8 +33,10 @@ export interface ChatMessage {
     toolActivity?: ToolActivity[] | null;
 }
 
+export type ChatbotMode = 'server' | 'vds' | 'dashboard' | 'webspace';
+
 export interface PageContext {
-    mode?: 'server' | 'vds' | 'dashboard';
+    mode?: ChatbotMode;
     route?: string;
     routeName?: string;
     page?: string;
@@ -56,6 +58,14 @@ export interface PageContext {
         cpus?: number | null;
         disk_gb?: number | null;
         node_name?: string | null;
+    };
+    webspace?: {
+        uuidShort: string;
+        uuid?: string;
+        name?: string | null;
+        status?: string | null;
+        domains?: string[];
+        webplate_name?: string | null;
     };
     contextItems?: Array<{
         type: 'server' | 'page' | 'file';
@@ -133,23 +143,6 @@ export interface ChatStreamFinalEvent {
     tool_activity?: ToolActivity[];
 }
 
-export interface ChatResponse {
-    success: boolean;
-    data?: {
-        response: string;
-        model?: string;
-        conversation_id?: number;
-        message_id?: number;
-        user_message_id?: number;
-        usage?: TokenUsage;
-        user_usage?: TokenUsage;
-        tool_executions?: ToolExecution[];
-        tool_activity?: ToolActivity[];
-    };
-    error?: boolean;
-    error_message?: string;
-}
-
 export interface Conversation {
     id: number;
     user_uuid: string;
@@ -173,56 +166,6 @@ export interface ConversationMessage {
     tool_activity?: ToolActivity[] | null;
     usage_json?: TokenUsage | null;
     created_at: string;
-}
-
-/**
- * Send a chat message to the AI assistant
- */
-export async function sendChatMessage(
-    message: string,
-    history: ChatMessage[] = [],
-    pageContext?: PageContext,
-    conversationId?: number,
-): Promise<{
-    response: string;
-    model?: string;
-    conversationId?: number;
-    messageId?: number;
-    userMessageId?: number;
-    usage?: TokenUsage;
-    userUsage?: TokenUsage;
-    toolExecutions?: ToolExecution[];
-    toolActivity?: ToolActivity[];
-}> {
-    try {
-        const response = await axios.post<ChatResponse>('/api/user/chatbot/chat', {
-            message,
-            history: history.map(serializeChatHistoryMessage),
-            pageContext: pageContext || undefined,
-            conversation_id: conversationId || undefined,
-        });
-
-        if (response.data && response.data.success && response.data.data) {
-            return {
-                response: response.data.data.response,
-                model: response.data.data.model,
-                conversationId: response.data.data.conversation_id,
-                messageId: response.data.data.message_id,
-                userMessageId: response.data.data.user_message_id,
-                usage: response.data.data.usage,
-                userUsage: response.data.data.user_usage,
-                toolExecutions: response.data.data.tool_executions,
-                toolActivity: response.data.data.tool_activity,
-            };
-        }
-
-        throw new Error(payloadFailureMessage(response.data, 'Failed to get response from AI'));
-    } catch (error) {
-        if (axios.isAxiosError(error)) {
-            throw new Error(apiFailureMessage(error, 'Failed to send message'));
-        }
-        throw error;
-    }
 }
 
 /**
@@ -280,60 +223,6 @@ export async function deleteConversation(conversationId: number): Promise<void> 
     } catch (error) {
         if (axios.isAxiosError(error)) {
             throw new Error(apiFailureMessage(error, 'Failed to delete conversation'));
-        }
-        throw error;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// VDS Chatbot API functions
-// ---------------------------------------------------------------------------
-
-/**
- * Send a chat message to the VDS AI assistant
- */
-export async function sendVdsChatMessage(
-    message: string,
-    history: ChatMessage[] = [],
-    pageContext?: PageContext,
-    conversationId?: number,
-): Promise<{
-    response: string;
-    model?: string;
-    conversationId?: number;
-    messageId?: number;
-    userMessageId?: number;
-    usage?: TokenUsage;
-    userUsage?: TokenUsage;
-    toolExecutions?: ToolExecution[];
-    toolActivity?: ToolActivity[];
-}> {
-    try {
-        const response = await axios.post<ChatResponse>('/api/user/vds-chatbot/chat', {
-            message,
-            history: history.map(serializeChatHistoryMessage),
-            pageContext: pageContext || undefined,
-            conversation_id: conversationId || undefined,
-        });
-
-        if (response.data && response.data.success && response.data.data) {
-            return {
-                response: response.data.data.response,
-                model: response.data.data.model,
-                conversationId: response.data.data.conversation_id,
-                messageId: response.data.data.message_id,
-                userMessageId: response.data.data.user_message_id,
-                usage: response.data.data.usage,
-                userUsage: response.data.data.user_usage,
-                toolExecutions: response.data.data.tool_executions,
-                toolActivity: response.data.data.tool_activity,
-            };
-        }
-
-        throw new Error(payloadFailureMessage(response.data, 'Failed to get response from VDS AI'));
-    } catch (error) {
-        if (axios.isAxiosError(error)) {
-            throw new Error(apiFailureMessage(error, 'Failed to send message'));
         }
         throw error;
     }
@@ -399,15 +288,73 @@ export async function deleteVdsConversation(conversationId: number): Promise<voi
     }
 }
 
+// WebSpace Chatbot API functions
+
+export async function getWebSpaceConversations(): Promise<Conversation[]> {
+    try {
+        const response = await axios.get<{ success: boolean; data: { conversations: Conversation[] } }>(
+            '/api/user/webspace-chatbot/conversations',
+        );
+
+        if (response.data && response.data.success && response.data.data) {
+            return response.data.data.conversations;
+        }
+
+        return [];
+    } catch (error) {
+        console.error('Failed to get WebSpace conversations:', error);
+        return [];
+    }
+}
+
+export async function getWebSpaceConversationMessages(conversationId: number): Promise<{
+    conversation: Conversation;
+    messages: ConversationMessage[];
+}> {
+    try {
+        const response = await axios.get<{
+            success: boolean;
+            data: { conversation: Conversation; messages: ConversationMessage[] };
+        }>(`/api/user/webspace-chatbot/conversations/${conversationId}`);
+
+        if (response.data && response.data.success && response.data.data) {
+            return response.data.data;
+        }
+
+        throw new Error(payloadFailureMessage(response.data, 'Failed to get WebSpace conversation messages'));
+    } catch (error) {
+        if (axios.isAxiosError(error)) {
+            throw new Error(apiFailureMessage(error, 'Failed to get messages'));
+        }
+        throw error;
+    }
+}
+
+export async function deleteWebSpaceConversation(conversationId: number): Promise<void> {
+    try {
+        await axios.delete(`/api/user/webspace-chatbot/conversations/${conversationId}`);
+    } catch (error) {
+        if (axios.isAxiosError(error)) {
+            throw new Error(apiFailureMessage(error, 'Failed to delete WebSpace conversation'));
+        }
+        throw error;
+    }
+}
+
 export async function streamChatMessage(
-    mode: 'server' | 'vds' | 'dashboard',
+    mode: ChatbotMode,
     message: string,
     history: ChatMessage[] = [],
     pageContext?: PageContext,
     conversationId?: number,
     onEvent?: (event: ChatStreamEvent) => void,
 ): Promise<ChatStreamFinalEvent> {
-    const endpoint = mode === 'vds' ? '/api/user/vds-chatbot/chat/stream' : '/api/user/chatbot/chat/stream';
+    const endpoint =
+        mode === 'vds'
+            ? '/api/user/vds-chatbot/chat/stream'
+            : mode === 'webspace'
+              ? '/api/user/webspace-chatbot/chat/stream'
+              : '/api/user/chatbot/chat/stream';
     const response = await fetch(endpoint, {
         method: 'POST',
         credentials: 'same-origin',

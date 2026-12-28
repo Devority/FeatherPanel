@@ -15,7 +15,9 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
-import { useState, useEffect, useCallback, type ReactNode, type ElementType } from 'react';
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
+import { useState, useEffect, useCallback, useMemo, type ReactNode, type ElementType } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import axios from 'axios';
@@ -25,10 +27,10 @@ import { useDateFormatOptions } from '@/contexts/PreferencesContext';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { DataTable, RowActionsMenu, TableIdentity } from '@/components/featherui/DataTable';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
-import { EmptyState } from '@/components/featherui/EmptyState';
-import { PageCard } from '@/components/featherui/PageCard';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { usePersistedListFilters } from '@/hooks/usePersistedListFilters';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
@@ -39,25 +41,23 @@ import {
     Search,
     Pencil,
     Trash2,
-    ChevronLeft,
-    ChevronRight,
     Eye,
     ShieldCheck,
     ArrowLeftRight,
     X,
     Loader2,
-    Database,
-    Cpu,
-    HardDrive,
     User,
     Layers,
     Gauge,
-    HelpCircle,
     AlertTriangle,
     Network,
     Terminal,
-    Clock,
+    SlidersHorizontal,
+    MapPin,
+    Activity,
+    Ban,
 } from 'lucide-react';
+import { StatBand, type StatBandItem } from '@/components/featherui/StatBand';
 import { StatusBadge } from '@/components/servers/StatusBadge';
 import { displayStatus } from '@/lib/server-utils';
 import { formatDateTimeInTz, formatRelativeTime } from '@/lib/dateUtils';
@@ -77,10 +77,19 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Select } from '@/components/ui/select-native';
 import { Dialog, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Avatar, AvatarImage } from '@/components/ui/avatar';
+import { Checkbox, CheckboxField } from '@/components/ui/checkbox';
+import { KeepBackupsNotice, nothingToKeep, useKeepBackupsInfo } from '@/components/server/backup/KeepBackupsNotice';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { TransferServerDialog } from '@/components/admin/TransferServerDialog';
-import { ServerPowerMenu, sendServerPowerAction } from '@/components/admin/ServerPowerMenu';
+import { ServerPowerMenu } from '@/components/admin/ServerPowerMenu';
+import { BulkSelectionRow, BulkServerActions } from '@/components/servers/BulkServerActions';
+import { Sensitive } from '@/components/common/Sensitive';
+import { SystemBadge } from '@/components/admin/SystemBadge';
+import { useIpMask } from '@/hooks/useIpMask';
+import { ListPagination } from '@/components/featherui/ListPagination';
+import { ServerUsageMeters } from '@/components/admin/ServerUsageMeters';
+import { serverRowStatus } from '@/components/dashboard/DashboardResourceRows';
+import { useAdminServerResources, type AdminServerResources } from '@/hooks/useAdminServerResources';
 
 function resolveAvatarSrc(avatar?: string): string | undefined {
     if (avatar && (avatar.startsWith('http') || avatar.startsWith('/'))) {
@@ -91,8 +100,26 @@ function resolveAvatarSrc(avatar?: string): string | undefined {
 }
 
 const SERVERS_LIST_FILTERS_KEY = 'featherpanel_admin_servers_filters_v1';
+const SERVER_STATUS_FILTER_LABELS = {
+    all: 'admin.servers.status_filter.all',
+    online: 'admin.servers.status_filter.online',
+    offline: 'admin.servers.status_filter.offline',
+    suspended: 'admin.servers.status_filter.suspended',
+    needs_reconciliation: 'admin.servers.status_filter.needs_reconciliation',
+    active: 'admin.servers.status_filter.active',
+} as const;
+type ServerStatusFilter = keyof typeof SERVER_STATUS_FILTER_LABELS;
+const SERVER_STATUS_FILTERS = Object.keys(SERVER_STATUS_FILTER_LABELS) as ServerStatusFilter[];
+
+const SERVER_TYPE_FILTERS = ['all', 'user', 'system'] as const;
+type ServerTypeFilter = (typeof SERVER_TYPE_FILTERS)[number];
+
+const isSystemServer = (server: ApiServer) => Number(server.is_system ?? 0) === 1;
+
 const SERVERS_LIST_FILTERS_DEFAULTS = {
     searchQuery: '',
+    statusFilter: 'all' as ServerStatusFilter,
+    typeFilter: 'all' as ServerTypeFilter,
     ownerFilter: '',
     nodeFilter: '',
     realmFilter: '',
@@ -113,20 +140,101 @@ const SERVERS_LIST_FILTERS_DEFAULTS = {
     filterLocation: null as { id: number; name: string } | null,
 };
 
+const formatMemory = (mb: number) => {
+    if (mb === 0) return '∞';
+    if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+    return `${mb} MB`;
+};
+
+const formatDisk = (mb: number) => {
+    if (mb === 0) return '∞';
+    if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+    return `${mb} MB`;
+};
+
+const formatCpu = (cpu: number) => {
+    if (cpu === 0) return '∞';
+    return `${cpu}%`;
+};
+
+/** Live state when the node reported one, otherwise the stored status. */
+function liveStatus(server: ApiServer, usage?: AdminServerResources): string {
+    const asServer = server as unknown as ServerType;
+    if (!usage?.found || !usage.state) return displayStatus(asServer);
+    return serverRowStatus(asServer, { status: usage.state, stats: null, lastUpdate: null });
+}
+
+function ServerLiveUsage({
+    server,
+    usage,
+    loaded,
+    className,
+}: {
+    server: ApiServer;
+    usage?: AdminServerResources;
+    loaded: boolean;
+    className?: string;
+}) {
+    return (
+        <ServerUsageMeters
+            usage={usage?.found ? usage : null}
+            limits={{ memory: server.memory, disk: server.disk, cpu: server.cpu }}
+            nodeOffline={usage !== undefined && !usage.node_online}
+            loading={!loaded && usage === undefined}
+            className={className}
+        />
+    );
+}
+
+function ServerOwner({ server }: { server: ApiServer }) {
+    const { t } = useTranslation();
+    if (isSystemServer(server)) {
+        return <SystemBadge />;
+    }
+    if (!server.owner) {
+        return <span className='text-muted-foreground text-xs'>{t('ui.admin.servers.system')}</span>;
+    }
+    const avatar = resolveAvatarSrc(server.owner.avatar);
+    return (
+        <div className='flex min-w-0 items-center gap-2'>
+            <Avatar className='h-6 w-6 shrink-0'>
+                <AvatarFallback name={server.owner.username} />
+                {avatar && <AvatarImage src={avatar} alt={server.owner.username} />}
+            </Avatar>
+            {server.owner.uuid ? (
+                <Link
+                    href={`/admin/users/${server.owner.uuid}/edit`}
+                    onClick={(e) => e.stopPropagation()}
+                    className='text-foreground hover:text-primary truncate text-sm font-medium underline-offset-4 transition-colors hover:underline'
+                >
+                    {server.owner.username}
+                </Link>
+            ) : (
+                <span className='truncate text-sm font-medium'>{server.owner.username}</span>
+            )}
+        </div>
+    );
+}
+
 export default function ServersPage() {
     const { t } = useTranslation();
+    const privacyMask = useIpMask();
     const dateOpts = useDateFormatOptions();
     const router = useRouter();
 
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [servers, setServers] = useState<ApiServer[]>([]);
+    const [statusCounts, setStatusCounts] = useState<Partial<Record<ServerStatusFilter, number>>>({});
     const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
-    const { filters, patchFilters, resetFilters, hydrated } = usePersistedListFilters(
+    const { filters, patchFilters, resetFilters, hydrated, isFiltered } = usePersistedListFilters(
         SERVERS_LIST_FILTERS_KEY,
         SERVERS_LIST_FILTERS_DEFAULTS,
     );
     const {
         searchQuery,
+        statusFilter,
+        typeFilter,
         ownerFilter,
         nodeFilter,
         realmFilter,
@@ -150,6 +258,11 @@ export default function ServersPage() {
     const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
     const [isHardDelete, setIsHardDelete] = useState(false);
     const [deleting, setDeleting] = useState(false);
+    const [keepBackups, setKeepBackups] = useState(false);
+    const keepInfo = useKeepBackupsInfo(
+        confirmDeleteId && !isHardDelete ? `/api/admin/servers/${confirmDeleteId}/keep-backups` : null,
+    );
+    const keepRequested = keepBackups && !nothingToKeep(keepInfo);
     const [selectedServer, setSelectedServer] = useState<ApiServer | null>(null);
     const [isViewDrawerOpen, setIsViewDrawerOpen] = useState(false);
 
@@ -186,8 +299,6 @@ export default function ServersPage() {
     const [spellsList, setSpellsList] = useState<{ id: number; name: string; description?: string }[]>([]);
     const [locationsList, setLocationsList] = useState<{ id: number; name: string; description?: string }[]>([]);
     const [selectedServerIds, setSelectedServerIds] = useState<number[]>([]);
-    const [bulkPowerLoading, setBulkPowerLoading] = useState(false);
-    const [confirmBulkKill, setConfirmBulkKill] = useState(false);
 
     useEffect(() => {
         const timer = setTimeout(() => {
@@ -199,71 +310,91 @@ export default function ServersPage() {
         return () => clearTimeout(timer);
     }, [searchQuery, debouncedSearchQuery, patchFilters]);
 
-    const fetchServers = useCallback(async () => {
-        if (!hydrated) {
-            return;
-        }
+    const fetchServers = useCallback(
+        async (signal: AbortSignal) => {
+            if (!hydrated) {
+                return;
+            }
 
-        setLoading(true);
-        try {
-            const { data } = await axios.get('/api/admin/servers', {
-                params: {
-                    page,
-                    limit: pageSize,
-                    search: debouncedSearchQuery || undefined,
-                    owner_id: ownerFilter || undefined,
-                    node_id: nodeFilter || undefined,
-                    realm_id: realmFilter || undefined,
-                    spell_id: spellFilter || undefined,
-                    location_id: locationFilter || undefined,
-                    server_id: serverIdFilter || undefined,
-                    uuid: uuidFilter || undefined,
-                    external_id: externalIdFilter || undefined,
-                    sort_by: sortBy,
-                    sort_order: sortOrder,
-                },
-            });
+            setLoading(true);
+            try {
+                const { data } = await axios.get('/api/admin/servers', {
+                    signal,
+                    params: {
+                        page,
+                        limit: pageSize,
+                        search: debouncedSearchQuery || undefined,
+                        status_filter: statusFilter,
+                        is_system: typeFilter === 'all' ? undefined : String(typeFilter === 'system'),
+                        owner_id: ownerFilter || undefined,
+                        node_id: nodeFilter || undefined,
+                        realm_id: realmFilter || undefined,
+                        spell_id: spellFilter || undefined,
+                        location_id: locationFilter || undefined,
+                        server_id: serverIdFilter || undefined,
+                        uuid: uuidFilter || undefined,
+                        external_id: externalIdFilter || undefined,
+                        sort_by: sortBy,
+                        sort_order: sortOrder,
+                    },
+                });
 
-            setServers(data.data.servers || []);
-            const apiPagination = data.data.pagination;
-            setPagination({
-                total: apiPagination.total_records,
-                totalPages: Math.ceil(apiPagination.total_records / apiPagination.per_page),
-                hasNext: apiPagination.has_next,
-                hasPrev: apiPagination.has_prev,
-                from: apiPagination.from,
-                to: apiPagination.to,
-            });
-        } catch (error) {
-            console.error('Error fetching servers:', error);
-            toast.error(getApiErrorMessage(error, t, 'admin.servers.messages.fetch_failed'));
-        } finally {
-            setLoading(false);
-        }
-    }, [
-        page,
-        pageSize,
-        debouncedSearchQuery,
-        ownerFilter,
-        nodeFilter,
-        realmFilter,
-        spellFilter,
-        locationFilter,
-        serverIdFilter,
-        uuidFilter,
-        externalIdFilter,
-        sortBy,
-        sortOrder,
-        t,
-        hydrated,
-    ]);
+                if (signal.aborted) return;
+                setLoadError(null);
+                setServers(data.data.servers || []);
+                setStatusCounts(data.data.status_counts ?? {});
+                const apiPagination = data.data.pagination;
+                setPagination({
+                    total: apiPagination.total_records,
+                    totalPages: Math.ceil(apiPagination.total_records / apiPagination.per_page),
+                    hasNext: apiPagination.has_next,
+                    hasPrev: apiPagination.has_prev,
+                    from: apiPagination.from,
+                    to: apiPagination.to,
+                });
+            } catch (error) {
+                if (signal.aborted) return;
+                setStatusCounts({});
+                console.error('Error fetching servers:', error);
+                setLoadError(getApiErrorMessage(error, t, 'admin.servers.messages.fetch_failed'));
+            } finally {
+                if (!signal.aborted) setLoading(false);
+            }
+        },
+        [
+            page,
+            pageSize,
+            debouncedSearchQuery,
+            statusFilter,
+            typeFilter,
+            ownerFilter,
+            nodeFilter,
+            realmFilter,
+            spellFilter,
+            locationFilter,
+            serverIdFilter,
+            uuidFilter,
+            externalIdFilter,
+            sortBy,
+            sortOrder,
+            t,
+            hydrated,
+        ],
+    );
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-servers');
+    const visibleServerIds = useMemo(() => servers.map((server) => server.id), [servers]);
+    const { resources: liveResources, loaded: liveLoaded } = useAdminServerResources(visibleServerIds);
 
     useEffect(() => {
         fetchWidgets();
-        fetchServers();
-    }, [fetchServers, refreshKey, fetchWidgets]);
+    }, [fetchWidgets]);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        void fetchServers(controller.signal);
+        return () => controller.abort();
+    }, [fetchServers, refreshKey]);
 
     const toggleServerSelection = (serverId: number) => {
         setSelectedServerIds((prev) =>
@@ -280,43 +411,17 @@ export default function ServersPage() {
 
     const selectedServers = servers.filter((server) => selectedServerIds.includes(server.id));
 
-    const handleBulkPowerAction = async (action: 'start' | 'stop' | 'restart' | 'kill') => {
-        if (selectedServers.length === 0) {
-            return;
-        }
-
-        setBulkPowerLoading(true);
-        try {
-            const results = await Promise.all(
-                selectedServers.map((server) =>
-                    sendServerPowerAction(server.uuidShort, action)
-                        .then(() => true)
-                        .catch(() => false),
-                ),
-            );
-
-            const successCount = results.filter(Boolean).length;
-
-            if (successCount === 0) {
-                toast.error(t('servers.bulk.error'));
-            } else if (successCount < selectedServers.length) {
-                toast.warning(t('servers.bulk.partialSuccess'));
-            } else {
-                toast.success(
-                    t('servers.bulk.success', {
-                        count: String(successCount),
-                    }),
-                );
-                clearSelection();
-            }
-        } finally {
-            setBulkPowerLoading(false);
-        }
+    const handleBulkFinished = (failedUuidShorts: string[]) => {
+        // Failed servers stay selected so they can be retried.
+        setSelectedServerIds(
+            servers.filter((server) => failedUuidShorts.includes(server.uuidShort)).map((server) => server.id),
+        );
     };
 
     const handleDelete = (server: ApiServer, hard: boolean = false) => {
         setConfirmDeleteId(server.id);
         setIsHardDelete(hard);
+        setKeepBackups(false);
     };
 
     const confirmDelete = async () => {
@@ -327,7 +432,9 @@ export default function ServersPage() {
                 ? `/api/admin/servers/${confirmDeleteId}/hard`
                 : `/api/admin/servers/${confirmDeleteId}`;
 
-            await axios.delete(endpoint);
+            const { data } = await axios.delete(endpoint, {
+                params: !isHardDelete && keepRequested ? { keep_backups: 1 } : undefined,
+            });
             toast.success(
                 t(
                     isHardDelete
@@ -335,6 +442,10 @@ export default function ServersPage() {
                         : 'admin.servers.messages.delete_success',
                 ),
             );
+            if (!isHardDelete && keepRequested) {
+                const kept = Number(data?.data?.kept_backups ?? 0);
+                toast.info(t('admin.serverBackups.keptAfterDelete', { count: String(kept) }));
+            }
             setRefreshKey((prev) => prev + 1);
             setConfirmDeleteId(null);
         } catch (error) {
@@ -397,23 +508,6 @@ export default function ServersPage() {
         }
     };
 
-    const formatMemory = (mb: number) => {
-        if (mb === 0) return '∞';
-        if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-        return `${mb} MB`;
-    };
-
-    const formatDisk = (mb: number) => {
-        if (mb === 0) return '∞';
-        if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-        return `${mb} MB`;
-    };
-
-    const formatCpu = (cpu: number) => {
-        if (cpu === 0) return '∞';
-        return `${cpu}%`;
-    };
-
     const formatBackupLimit = (limit: number | undefined) => {
         if (limit === undefined || limit === null) return '-';
         if (limit === 0) return t('admin.servers.form.disabled');
@@ -443,6 +537,55 @@ export default function ServersPage() {
         }
     }, []);
 
+    const countAll = statusCounts.all;
+    const toggleStatus = (status: ServerStatusFilter) =>
+        patchFilters({ statusFilter: statusFilter === status ? 'all' : status, page: 1 });
+    const statusBand: StatBandItem[] =
+        countAll === undefined || countAll === 0
+            ? []
+            : [
+                  {
+                      key: 'all',
+                      label: t('admin.servers.stats.total'),
+                      icon: Server,
+                      value: countAll.toLocaleString(),
+                      sub: isFiltered ? t('admin.servers.stats.matching') : t('admin.servers.stats.on_panel'),
+                      onClick: statusFilter !== 'all' ? () => toggleStatus('all') : undefined,
+                  },
+                  {
+                      key: 'online',
+                      label: t('admin.servers.status_filter.online'),
+                      icon: Activity,
+                      value: (statusCounts.online ?? 0).toLocaleString(),
+                      segments: { filled: statusCounts.online ?? 0, total: countAll },
+                      sub: t('admin.servers.stats.offline_count', {
+                          count: (statusCounts.offline ?? 0).toLocaleString(),
+                      }),
+                      onClick: () => toggleStatus('online'),
+                      active: statusFilter === 'online',
+                  },
+                  {
+                      key: 'suspended',
+                      label: t('admin.servers.status_filter.suspended'),
+                      icon: Ban,
+                      value: (statusCounts.suspended ?? 0).toLocaleString(),
+                      tone: (statusCounts.suspended ?? 0) > 0 ? 'warning' : 'default',
+                      sub: t('admin.servers.stats.suspended_hint'),
+                      onClick: () => toggleStatus('suspended'),
+                      active: statusFilter === 'suspended',
+                  },
+                  {
+                      key: 'reconcile',
+                      label: t('admin.servers.stats.attention'),
+                      icon: AlertTriangle,
+                      value: (statusCounts.needs_reconciliation ?? 0).toLocaleString(),
+                      tone: (statusCounts.needs_reconciliation ?? 0) > 0 ? 'danger' : 'default',
+                      sub: t('admin.servers.stats.attention_hint'),
+                      onClick: () => toggleStatus('needs_reconciliation'),
+                      active: statusFilter === 'needs_reconciliation',
+                  },
+              ];
+
     return (
         <div className='space-y-6'>
             <WidgetRenderer widgets={getWidgets('admin-servers', 'top-of-page')} />
@@ -461,22 +604,20 @@ export default function ServersPage() {
 
             <WidgetRenderer widgets={getWidgets('admin-servers', 'after-header')} />
 
-            <div className='bg-card/50 border-border flex flex-col items-stretch gap-4 rounded-2xl border p-4 shadow-sm backdrop-blur-md'>
-                <div className='group relative w-full flex-1'>
-                    <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                    <Input
-                        placeholder={t('admin.servers.search_placeholder')}
-                        value={searchQuery}
-                        onChange={(e) => patchFilters({ searchQuery: e.target.value })}
-                        className='h-11 w-full pl-10'
-                    />
-                </div>
-                <div className='flex flex-col items-stretch justify-between gap-2 sm:flex-row sm:items-center'>
-                    <div className='flex flex-wrap items-center gap-2'>
+            {statusBand.length > 0 && <StatBand items={statusBand} />}
+
+            <AdminListToolbar
+                stacked
+                searchPlaceholder={t('admin.servers.search_placeholder')}
+                searchValue={searchQuery}
+                onSearchChange={(value) => patchFilters({ searchQuery: value })}
+            >
+                <div className='flex flex-col items-stretch gap-2 xl:flex-row xl:items-center'>
+                    <div className='grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center'>
                         <Button
-                            variant={filterOwner ? 'default' : 'outline'}
+                            variant={filterOwner ? 'selected' : 'outline'}
                             size='sm'
-                            className='h-9 text-xs'
+                            className='min-w-0 justify-start overflow-hidden sm:h-9 sm:justify-center'
                             onClick={() => {
                                 setIsOwnerFilterModalOpen(true);
                                 if (!ownerFilterResults.length) {
@@ -490,9 +631,9 @@ export default function ServersPage() {
                                 : t('admin.servers.filters.user')}
                         </Button>
                         <Button
-                            variant={filterNode ? 'default' : 'outline'}
+                            variant={filterNode ? 'selected' : 'outline'}
                             size='sm'
-                            className='h-9 text-xs'
+                            className='min-w-0 justify-start overflow-hidden sm:h-9 sm:justify-center'
                             onClick={() => {
                                 fetchNodes();
                                 setIsNodeFilterModalOpen(true);
@@ -504,9 +645,9 @@ export default function ServersPage() {
                                 : t('admin.servers.filters.node')}
                         </Button>
                         <Button
-                            variant={filterRealm ? 'default' : 'outline'}
+                            variant={filterRealm ? 'selected' : 'outline'}
                             size='sm'
-                            className='h-9 text-xs'
+                            className='min-w-0 justify-start overflow-hidden sm:h-9 sm:justify-center'
                             onClick={() => {
                                 setIsRealmFilterModalOpen(true);
                             }}
@@ -517,9 +658,9 @@ export default function ServersPage() {
                                 : t('admin.servers.filters.realm')}
                         </Button>
                         <Button
-                            variant={filterSpell ? 'default' : 'outline'}
+                            variant={filterSpell ? 'selected' : 'outline'}
                             size='sm'
-                            className='h-9 text-xs'
+                            className='min-w-0 justify-start overflow-hidden sm:h-9 sm:justify-center'
                             onClick={() => {
                                 setIsSpellFilterModalOpen(true);
                                 if (!spellsList.length) {
@@ -539,9 +680,9 @@ export default function ServersPage() {
                                 : t('admin.servers.filters.spell')}
                         </Button>
                         <Button
-                            variant={filterLocation ? 'default' : 'outline'}
+                            variant={filterLocation ? 'selected' : 'outline'}
                             size='sm'
-                            className='h-9 text-xs'
+                            className='min-w-0 justify-start overflow-hidden sm:h-9 sm:justify-center'
                             onClick={() => {
                                 setIsLocationFilterModalOpen(true);
                                 if (!locationsList.length) {
@@ -554,22 +695,76 @@ export default function ServersPage() {
                                 }
                             }}
                         >
-                            <Database className='mr-2 h-3.5 w-3.5' />
+                            <MapPin className='mr-2 h-3.5 w-3.5' />
                             {filterLocation
                                 ? t('admin.servers.filters.location_selected', { name: filterLocation.name })
                                 : t('admin.servers.filters.location')}
                         </Button>
                         <Button
-                            variant='ghost'
+                            variant={showAdvancedFilters ? 'selected' : 'ghost'}
                             size='sm'
-                            className='h-9 text-xs'
+                            aria-expanded={showAdvancedFilters}
+                            className='min-w-0 justify-start overflow-hidden sm:h-9 sm:justify-center'
                             onClick={() => patchFilters({ showAdvancedFilters: !showAdvancedFilters })}
                         >
+                            <SlidersHorizontal className='mr-2 h-3.5 w-3.5' />
                             {t('admin.servers.filters.advanced')}
                         </Button>
+                        {isFiltered && (
+                            <Button
+                                variant='ghost'
+                                size='sm'
+                                className='text-muted-foreground min-w-0 justify-start sm:h-9 sm:justify-center'
+                                onClick={() => resetFilters()}
+                            >
+                                <X className='mr-2 h-3.5 w-3.5' />
+                                {t('admin.servers.filters.clear')}
+                            </Button>
+                        )}
                     </div>
-                    <div className='flex items-center gap-2'>
+                    <div className='grid gap-2 sm:flex sm:items-center xl:ml-auto'>
                         <Select
+                            aria-label={t('admin.servers.status_filter.label')}
+                            title={t('admin.servers.status_filter.hint')}
+                            value={statusFilter}
+                            onChange={(e) => {
+                                patchFilters({ statusFilter: e.target.value as ServerStatusFilter, page: 1 });
+                            }}
+                            className='w-full sm:w-48'
+                        >
+                            {SERVER_STATUS_FILTERS.map((status) => {
+                                const label = t(SERVER_STATUS_FILTER_LABELS[status]);
+                                const count = statusCounts[status];
+                                return (
+                                    <option key={status} value={status}>
+                                        {count === undefined
+                                            ? label
+                                            : t('admin.servers.status_filter.with_count', {
+                                                  label,
+                                                  count: String(count),
+                                              })}
+                                    </option>
+                                );
+                            })}
+                        </Select>
+                        <Select
+                            aria-label={t('admin.system_resources.filter_label')}
+                            value={typeFilter}
+                            onChange={(e) => {
+                                const next = e.target.value as ServerTypeFilter;
+                                patchFilters({
+                                    typeFilter: SERVER_TYPE_FILTERS.includes(next) ? next : 'all',
+                                    page: 1,
+                                });
+                            }}
+                            className='w-full sm:w-36'
+                        >
+                            <option value='all'>{t('admin.system_resources.filter_all')}</option>
+                            <option value='user'>{t('admin.system_resources.filter_user')}</option>
+                            <option value='system'>{t('admin.system_resources.filter_system')}</option>
+                        </Select>
+                        <Select
+                            aria-label={t('admin.servers.sort.label')}
                             value={`${sortBy}-${sortOrder}`}
                             onChange={(e) => {
                                 const [field, order] = e.target.value.split('-') as [
@@ -578,7 +773,7 @@ export default function ServersPage() {
                                 ];
                                 patchFilters({ sortBy: field, sortOrder: order, page: 1 });
                             }}
-                            className='bg-background/50 border-border/50 h-11 w-55 rounded-xl text-sm'
+                            className='w-full sm:w-44'
                         >
                             <option value='id-DESC'>{t('admin.servers.sort.newest')}</option>
                             <option value='id-ASC'>{t('admin.servers.sort.oldest')}</option>
@@ -599,6 +794,7 @@ export default function ServersPage() {
                                 patchFilters({ serverIdFilter: e.target.value, page: 1 });
                             }}
                             placeholder={t('admin.servers.filters.server_id')}
+                            aria-label={t('admin.servers.filters.server_id')}
                             className='h-9 text-xs'
                         />
                         <Input
@@ -607,6 +803,7 @@ export default function ServersPage() {
                                 patchFilters({ uuidFilter: e.target.value, page: 1 });
                             }}
                             placeholder={t('admin.servers.filters.uuid')}
+                            aria-label={t('admin.servers.filters.uuid')}
                             className='h-9 text-xs'
                         />
                         <Input
@@ -615,344 +812,193 @@ export default function ServersPage() {
                                 patchFilters({ externalIdFilter: e.target.value, page: 1 });
                             }}
                             placeholder={t('admin.servers.filters.external_id')}
+                            aria-label={t('admin.servers.filters.external_id')}
                             className='h-9 text-xs'
                         />
-                        <Button
-                            variant='ghost'
-                            size='sm'
-                            className='h-9 justify-start text-xs'
-                            onClick={() => {
-                                resetFilters();
-                            }}
-                        >
-                            {t('admin.servers.filters.clear')}
-                        </Button>
                     </div>
                 )}
-            </div>
+            </AdminListToolbar>
 
             <WidgetRenderer widgets={getWidgets('admin-servers', 'before-list')} />
 
             {loading ? (
                 <TableSkeleton count={5} />
+            ) : loadError && servers.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => setRefreshKey((k) => k + 1)} />
             ) : servers.length === 0 ? (
-                <EmptyState
+                <ListEmptyState
                     icon={Server}
-                    title={t('admin.servers.no_results')}
-                    description={t('admin.servers.search_placeholder')}
+                    title={t('emptyStates.servers.title')}
+                    description={t('emptyStates.servers.description')}
                     action={
                         <Button onClick={() => router.push('/admin/servers/create')}>
                             <Plus className='mr-2 h-4 w-4' />
                             {t('admin.servers.create')}
                         </Button>
                     }
+                    filtered={isFiltered}
+                    onClearFilters={resetFilters}
                 />
             ) : (
                 <>
-                    <div className='border-border bg-card/60 mb-4 flex flex-col items-start justify-between gap-3 rounded-xl border px-4 py-3 sm:flex-row sm:items-center'>
-                        <div className='flex items-center gap-2 text-sm'>
-                            <button
-                                type='button'
-                                onClick={selectAllVisible}
-                                className='text-primary text-xs font-medium hover:underline sm:text-sm'
-                            >
-                                {t('servers.bulk.selectAllPage')}
-                            </button>
-                            <span className='text-muted-foreground text-xs sm:text-sm'>
-                                {selectedServers.length > 0
-                                    ? t('servers.bulk.selectedCount', {
-                                          count: String(selectedServers.length),
-                                      })
-                                    : t('servers.bulk.noSelection')}
-                            </span>
-                            {selectedServers.length > 0 && (
-                                <button
-                                    type='button'
-                                    onClick={clearSelection}
-                                    className='text-muted-foreground hover:text-foreground text-xs hover:underline sm:text-sm'
-                                >
-                                    {t('servers.bulk.clearSelection')}
-                                </button>
-                            )}
-                        </div>
-                        <div className='flex items-center gap-2'>
-                            <Button
-                                type='button'
-                                variant='outline'
-                                size='sm'
-                                onClick={() => handleBulkPowerAction('start')}
-                                disabled={selectedServers.length === 0 || bulkPowerLoading}
-                            >
-                                {t('servers.start')}
-                            </Button>
-                            <Button
-                                type='button'
-                                variant='outline'
-                                size='sm'
-                                onClick={() => handleBulkPowerAction('stop')}
-                                disabled={selectedServers.length === 0 || bulkPowerLoading}
-                            >
-                                {t('servers.stop')}
-                            </Button>
-                            <Button
-                                type='button'
-                                variant='outline'
-                                size='sm'
-                                onClick={() => handleBulkPowerAction('restart')}
-                                disabled={selectedServers.length === 0 || bulkPowerLoading}
-                            >
-                                {t('servers.restart')}
-                            </Button>
-                            <Button
-                                type='button'
-                                variant='outline'
-                                size='sm'
-                                className='text-destructive hover:text-destructive'
-                                onClick={() => setConfirmBulkKill(true)}
-                                disabled={selectedServers.length === 0 || bulkPowerLoading}
-                            >
-                                {t('servers.console.kill')}
-                            </Button>
-                        </div>
-                    </div>
-                    {pagination.totalPages > 1 && (
-                        <div className='border-border bg-card/50 mb-4 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                            <Button
-                                variant='outline'
-                                size='sm'
-                                disabled={!pagination.hasPrev}
-                                onClick={() => patchFilters({ page: page - 1 })}
-                                className='gap-1.5'
-                            >
-                                <ChevronLeft className='h-4 w-4' />
-                                {t('common.previous')}
-                            </Button>
-                            <span className='text-sm font-medium'>
-                                {page} / {pagination.totalPages}
-                            </span>
-                            <Button
-                                variant='outline'
-                                size='sm'
-                                disabled={!pagination.hasNext}
-                                onClick={() => patchFilters({ page: page + 1 })}
-                                className='gap-1.5'
-                            >
-                                {t('common.next')}
-                                <ChevronRight className='h-4 w-4' />
-                            </Button>
-                        </div>
-                    )}
-                    <div className='grid grid-cols-1 gap-4'>
-                        {servers.map((server) => {
-                            const badges: ResourceBadge[] = [
-                                {
-                                    label: server.node?.name || 'Unknown Node',
-                                    className: 'bg-primary/10 text-primary border-primary/20',
-                                },
-                                {
-                                    label: server.uuidShort,
-                                    className: 'bg-muted/50 text-muted-foreground border-border/50 font-mono',
-                                },
-                            ];
-
-                            const ownerAvatarSrc = resolveAvatarSrc(server.owner?.avatar);
-                            const serverStatus = displayStatus(server as unknown as ServerType);
-                            return (
-                                <ResourceCard
-                                    key={server.id}
-                                    title={server.name}
-                                    subtitle={
-                                        server.owner ? (
-                                            <div className='flex items-center gap-2'>
-                                                <Avatar className='h-6 w-6 shrink-0'>
-                                                    {ownerAvatarSrc && (
-                                                        <AvatarImage src={ownerAvatarSrc} alt={server.owner.username} />
-                                                    )}
-                                                </Avatar>
-                                                {server.owner.uuid ? (
-                                                    <Link
-                                                        href={`/admin/users/${server.owner.uuid}/edit`}
-                                                        className='text-primary hover:text-primary/80 font-medium underline-offset-4 transition-colors hover:underline'
-                                                    >
-                                                        {server.owner.username}
-                                                    </Link>
-                                                ) : (
-                                                    <span className='text-foreground font-medium'>
-                                                        {server.owner.username}
-                                                    </span>
-                                                )}
-                                            </div>
-                                        ) : (
-                                            <span className='text-muted-foreground font-medium'>System</span>
-                                        )
-                                    }
-                                    icon={Server}
-                                    badges={badges}
-                                    description={
-                                        <div className='mt-2 flex flex-wrap items-center gap-4'>
-                                            <StatusBadge status={serverStatus} t={t} />
-                                            <div className='text-muted-foreground flex items-center gap-1.5 text-xs'>
-                                                <Database className='h-3.5 w-3.5' />
-                                                <span>{formatMemory(server.memory)}</span>
-                                            </div>
-                                            <div className='text-muted-foreground flex items-center gap-1.5 text-xs'>
-                                                <Cpu className='h-3.5 w-3.5' />
-                                                <span>{formatCpu(server.cpu)}</span>
-                                            </div>
-                                            <div className='text-muted-foreground flex items-center gap-1.5 text-xs'>
-                                                <HardDrive className='h-3.5 w-3.5' />
-                                                <span>{formatDisk(server.disk)}</span>
-                                            </div>
-                                            {server.owner?.last_seen && (
-                                                <div className='text-muted-foreground flex items-center gap-1.5 text-xs'>
-                                                    <Clock className='h-3.5 w-3.5' />
-                                                    <span>
-                                                        {t('admin.servers.owner_last_seen')}:{' '}
-                                                        <span
-                                                            title={
-                                                                server.owner.last_seen
-                                                                    ? formatDateTimeInTz(
-                                                                          server.owner.last_seen,
-                                                                          dateOpts,
-                                                                      )
-                                                                    : undefined
-                                                            }
-                                                        >
-                                                            {formatRelativeTime(server.owner.last_seen, dateOpts)}
-                                                        </span>
-                                                    </span>
-                                                </div>
-                                            )}
-                                        </div>
-                                    }
-                                    actions={
-                                        <div className='flex items-center gap-2'>
-                                            <Checkbox
-                                                checked={selectedServerIds.includes(server.id)}
-                                                onCheckedChange={() => toggleServerSelection(server.id)}
-                                                className='h-4 w-4'
-                                            />
-                                            <ServerPowerMenu
-                                                uuidShort={server.uuidShort}
-                                                serverName={server.name}
-                                                disabled={server.status === 'transferring'}
-                                            />
-                                            <Button
-                                                size='sm'
-                                                variant='ghost'
-                                                onClick={() => router.push(`/server/${server.uuidShort}`)}
-                                                title={t('admin.servers.details.view_console')}
-                                            >
-                                                <Terminal className='h-4 w-4' />
-                                            </Button>
-                                            <Button
-                                                size='sm'
-                                                variant='ghost'
-                                                onClick={() => handleView(server)}
-                                                title={t('admin.servers.actions.view')}
-                                            >
-                                                <Eye className='h-4 w-4' />
-                                            </Button>
-                                            <Button
-                                                size='sm'
-                                                variant='ghost'
-                                                onClick={() => router.push(`/admin/servers/${server.id}/edit`)}
-                                                title={t('admin.servers.actions.edit')}
-                                            >
-                                                <Pencil className='h-4 w-4' />
-                                            </Button>
-                                            {server.status === 'transferring' ? (
-                                                <Button
-                                                    size='sm'
-                                                    variant='ghost'
-                                                    className='text-amber-500 hover:bg-amber-500/10 hover:text-amber-600'
-                                                    onClick={() => handleCancelTransfer(server)}
-                                                    loading={cancellingTransferId === server.id}
-                                                    title={t('common.cancel')}
-                                                >
-                                                    <X className='h-4 w-4' />
-                                                </Button>
-                                            ) : (
-                                                <Button
-                                                    size='sm'
-                                                    variant='ghost'
-                                                    onClick={() => openTransferDialog(server)}
-                                                    title={t('admin.servers.actions.transfer')}
-                                                >
-                                                    <ArrowLeftRight className='h-4 w-4' />
-                                                </Button>
-                                            )}
-
-                                            <Button
-                                                size='sm'
-                                                variant='ghost'
-                                                className='text-destructive hover:text-destructive hover:bg-destructive/10'
-                                                onClick={() => handleDelete(server)}
-                                                title={t('admin.servers.actions.delete')}
-                                            >
-                                                <Trash2 className='h-4 w-4' />
-                                            </Button>
-                                        </div>
-                                    }
+                    <BulkSelectionRow
+                        compact
+                        className='mb-2'
+                        selectedCount={selectedServers.length}
+                        visibleCount={servers.length}
+                        onSelectAll={selectAllVisible}
+                        onClear={clearSelection}
+                    />
+                    <DataTable
+                        rows={servers}
+                        rowKey={(server) => server.id}
+                        onRowClick={(server) => router.push(`/admin/servers/${server.id}/edit`)}
+                        columns={[
+                            {
+                                key: 'select',
+                                header: null,
+                                className: 'w-10 pr-0',
+                                cell: (server) => (
+                                    <span onClick={(e) => e.stopPropagation()} className='inline-flex'>
+                                        <Checkbox
+                                            checked={selectedServerIds.includes(server.id)}
+                                            onCheckedChange={() => toggleServerSelection(server.id)}
+                                            className='h-4 w-4'
+                                        />
+                                    </span>
+                                ),
+                            },
+                            {
+                                key: 'server',
+                                header: t('admin.servers.table.server'),
+                                className: 'w-[26%]',
+                                cell: (server) => (
+                                    <TableIdentity
+                                        title={server.name}
+                                        subtitle={<span className='font-mono'>{server.uuidShort}</span>}
+                                        icon={Server}
+                                    />
+                                ),
+                            },
+                            {
+                                key: 'owner',
+                                header: t('admin.servers.table.owner'),
+                                cell: (server) => <ServerOwner server={server} />,
+                            },
+                            {
+                                key: 'node',
+                                header: t('admin.servers.table.node'),
+                                className: 'text-muted-foreground text-xs whitespace-nowrap',
+                                cell: (server) => server.node?.name || t('ui.admin.servers.unknownNode'),
+                            },
+                            {
+                                key: 'status',
+                                header: t('admin.servers.table.status'),
+                                cell: (server) => (
+                                    <StatusBadge status={liveStatus(server, liveResources[server.id])} t={t} />
+                                ),
+                            },
+                            {
+                                key: 'usage',
+                                header: t('admin.servers.table.usage'),
+                                className: 'hidden lg:table-cell w-72',
+                                cell: (server) => (
+                                    <ServerLiveUsage
+                                        server={server}
+                                        usage={liveResources[server.id]}
+                                        loaded={liveLoaded}
+                                    />
+                                ),
+                            },
+                        ]}
+                        mobileCard={(server) => (
+                            <div className='space-y-2.5'>
+                                <div className='flex items-start justify-between gap-3'>
+                                    <TableIdentity
+                                        title={server.name}
+                                        subtitle={<span className='font-mono'>{server.uuidShort}</span>}
+                                        icon={Server}
+                                    />
+                                    <span onClick={(e) => e.stopPropagation()} className='inline-flex pt-1'>
+                                        <Checkbox
+                                            checked={selectedServerIds.includes(server.id)}
+                                            onCheckedChange={() => toggleServerSelection(server.id)}
+                                            className='h-4 w-4'
+                                        />
+                                    </span>
+                                </div>
+                                <div className='flex flex-wrap items-center gap-3'>
+                                    <StatusBadge status={liveStatus(server, liveResources[server.id])} t={t} />
+                                    <ServerOwner server={server} />
+                                    <span className='text-muted-foreground text-xs'>
+                                        {server.node?.name || t('ui.admin.servers.unknownNode')}
+                                    </span>
+                                </div>
+                                <ServerLiveUsage server={server} usage={liveResources[server.id]} loaded={liveLoaded} />
+                            </div>
+                        )}
+                        actions={(server) => (
+                            <>
+                                <ServerPowerMenu
+                                    uuidShort={server.uuidShort}
+                                    serverName={server.name}
+                                    disabled={server.status === 'transferring'}
                                 />
-                            );
-                        })}
-                    </div>
+                                <Button
+                                    size='sm'
+                                    variant='ghost'
+                                    onClick={() => router.push(`/server/${server.uuidShort}`)}
+                                    title={t('admin.servers.details.view_console')}
+                                >
+                                    <Terminal className='h-4 w-4' />
+                                </Button>
+                                <RowActionsMenu
+                                    items={[
+                                        {
+                                            label: t('admin.servers.actions.view'),
+                                            icon: Eye,
+                                            onClick: () => handleView(server),
+                                        },
+                                        {
+                                            label: t('admin.servers.actions.edit'),
+                                            icon: Pencil,
+                                            href: `/admin/servers/${server.id}/edit`,
+                                        },
+                                        server.status === 'transferring'
+                                            ? {
+                                                  label: t('common.cancel'),
+                                                  icon: X,
+                                                  disabled: cancellingTransferId === server.id,
+                                                  onClick: () => handleCancelTransfer(server),
+                                              }
+                                            : {
+                                                  label: t('admin.servers.actions.transfer'),
+                                                  icon: ArrowLeftRight,
+                                                  onClick: () => openTransferDialog(server),
+                                              },
+                                        {
+                                            label: t('admin.servers.actions.delete'),
+                                            icon: Trash2,
+                                            destructive: true,
+                                            separated: true,
+                                            onClick: () => handleDelete(server),
+                                        },
+                                    ]}
+                                />
+                            </>
+                        )}
+                    />
 
                     {pagination.totalPages > 1 && (
-                        <div className='mt-8 flex items-center justify-center gap-2'>
-                            <Button
-                                variant='outline'
-                                size='icon'
-                                disabled={!pagination.hasPrev}
-                                onClick={() => patchFilters({ page: page - 1 })}
-                            >
-                                <ChevronLeft className='h-4 w-4' />
-                            </Button>
-                            <span className='text-sm font-medium'>
-                                {page} / {pagination.totalPages}
-                            </span>
-                            <Button
-                                variant='outline'
-                                size='icon'
-                                disabled={!pagination.hasNext}
-                                onClick={() => patchFilters({ page: page + 1 })}
-                            >
-                                <ChevronRight className='h-4 w-4' />
-                            </Button>
-                        </div>
+                        <ListPagination
+                            page={page}
+                            totalPages={pagination.totalPages}
+                            onPageChange={(nextPage) => patchFilters({ page: nextPage })}
+                            className='mt-4'
+                        />
                     )}
                 </>
             )}
-
-            <div className='grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3'>
-                <PageCard title={t('admin.servers.help.managing.title')} icon={Server}>
-                    <p className='text-muted-foreground text-sm leading-relaxed'>
-                        {t('admin.servers.help.managing.description')}
-                    </p>
-                </PageCard>
-                <PageCard title={t('admin.servers.help.relationships.title')} icon={Layers}>
-                    <p className='text-muted-foreground text-sm leading-relaxed'>
-                        {t('admin.servers.help.relationships.description')}
-                    </p>
-                </PageCard>
-                <PageCard title={t('admin.servers.help.resources.title')} icon={Gauge}>
-                    <p className='text-muted-foreground text-sm leading-relaxed'>
-                        {t('admin.servers.help.resources.description')}
-                    </p>
-                </PageCard>
-                <PageCard
-                    title={t('admin.servers.help.tips.title')}
-                    icon={HelpCircle}
-                    className='md:col-span-2 lg:col-span-3'
-                >
-                    <ul className='text-muted-foreground list-inside list-disc space-y-1 text-sm leading-relaxed'>
-                        <li>{t('admin.servers.help.tips.item1')}</li>
-                        <li>{t('admin.servers.help.tips.item2')}</li>
-                        <li>{t('admin.servers.help.tips.item3')}</li>
-                    </ul>
-                </PageCard>
-            </div>
 
             <Sheet open={isViewDrawerOpen} onOpenChange={setIsViewDrawerOpen}>
                 <SheetContent side='right' className='custom-scrollbar overflow-y-auto sm:max-w-2xl'>
@@ -973,7 +1019,7 @@ export default function ServersPage() {
                                         variant='outline'
                                         size='sm'
                                         onClick={() => router.push(`/server/${selectedServer?.uuidShort}`)}
-                                        className='rounded-xl border-dashed'
+                                        className='rounded-lg border-dashed'
                                     >
                                         <Eye className='mr-2 h-4 w-4' />
                                         {t('admin.servers.details.view_console')}
@@ -983,31 +1029,22 @@ export default function ServersPage() {
 
                             <div className='mt-8 space-y-8'>
                                 <Tabs defaultValue='details' className='w-full'>
-                                    <TabsList className='bg-muted/50 grid w-full grid-cols-3 rounded-xl p-1'>
-                                        <TabsTrigger
-                                            value='details'
-                                            className='rounded-lg text-xs font-bold tracking-widest uppercase'
-                                        >
+                                    <TabsList className='grid w-full grid-cols-3'>
+                                        <TabsTrigger value='details' className='rounded-lg text-xs font-medium'>
                                             {t('admin.servers.details.tabs.details')}
                                         </TabsTrigger>
-                                        <TabsTrigger
-                                            value='resources'
-                                            className='rounded-lg text-xs font-bold tracking-widest uppercase'
-                                        >
+                                        <TabsTrigger value='resources' className='rounded-lg text-xs font-medium'>
                                             {t('admin.servers.details.tabs.resources')}
                                         </TabsTrigger>
-                                        <TabsTrigger
-                                            value='relationships'
-                                            className='rounded-lg text-xs font-bold tracking-widest uppercase'
-                                        >
+                                        <TabsTrigger value='relationships' className='rounded-lg text-xs font-medium'>
                                             {t('admin.servers.details.tabs.relationships')}
                                         </TabsTrigger>
                                     </TabsList>
 
                                     <TabsContent value='details' className='mt-6 space-y-6'>
                                         <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
-                                            <div className='bg-muted/30 border-border/50 rounded-2xl border p-5'>
-                                                <h4 className='text-primary mb-4 text-xs font-black tracking-widest uppercase'>
+                                            <div className='fp-surface-inset rounded-lg border p-5'>
+                                                <h4 className='text-muted-foreground mb-4 text-xs font-medium'>
                                                     {t('admin.servers.details.basic_info')}
                                                 </h4>
                                                 <div className='space-y-4'>
@@ -1064,8 +1101,8 @@ export default function ServersPage() {
                                                 </div>
                                             </div>
 
-                                            <div className='bg-muted/30 border-border/50 rounded-2xl border p-5'>
-                                                <h4 className='text-primary mb-4 text-xs font-black tracking-widest uppercase'>
+                                            <div className='fp-surface-inset rounded-lg border p-5'>
+                                                <h4 className='text-muted-foreground mb-4 text-xs font-medium'>
                                                     {t('admin.servers.details.configuration')}
                                                 </h4>
                                                 <div className='space-y-4'>
@@ -1103,8 +1140,8 @@ export default function ServersPage() {
 
                                     <TabsContent value='resources' className='mt-6 space-y-6'>
                                         <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
-                                            <div className='bg-muted/30 border-border/50 rounded-2xl border p-5'>
-                                                <h4 className='text-primary mb-4 text-xs font-black tracking-widest uppercase'>
+                                            <div className='fp-surface-inset rounded-lg border p-5'>
+                                                <h4 className='text-muted-foreground mb-4 text-xs font-medium'>
                                                     {t('admin.servers.details.resource_limits')}
                                                 </h4>
                                                 <div className='space-y-4'>
@@ -1131,8 +1168,8 @@ export default function ServersPage() {
                                                 </div>
                                             </div>
 
-                                            <div className='bg-muted/30 border-border/50 rounded-2xl border p-5'>
-                                                <h4 className='text-primary mb-4 text-xs font-black tracking-widest uppercase'>
+                                            <div className='fp-surface-inset rounded-lg border p-5'>
+                                                <h4 className='text-muted-foreground mb-4 text-xs font-medium'>
                                                     {t('admin.servers.details.system_quotas')}
                                                 </h4>
                                                 <div className='space-y-4'>
@@ -1158,14 +1195,25 @@ export default function ServersPage() {
                                             <RelationCard
                                                 icon={User}
                                                 title={t('admin.servers.details.labels.owner')}
-                                                name={selectedServer?.owner?.username}
+                                                name={
+                                                    selectedServer?.owner?.username ??
+                                                    (selectedServer && isSystemServer(selectedServer)
+                                                        ? t('admin.system_resources.badge')
+                                                        : undefined)
+                                                }
                                                 avatarUrl={resolveAvatarSrc(selectedServer?.owner?.avatar)}
                                                 nameHref={
                                                     selectedServer?.owner?.uuid
                                                         ? `/admin/users/${selectedServer.owner.uuid}/edit`
                                                         : undefined
                                                 }
-                                                detail={selectedServer?.owner?.email}
+                                                detail={
+                                                    selectedServer?.owner
+                                                        ? privacyMask.text(selectedServer.owner.email)
+                                                        : selectedServer && isSystemServer(selectedServer)
+                                                          ? t('admin.system_resources.server_no_owner')
+                                                          : undefined
+                                                }
                                                 secondary={
                                                     selectedServer?.owner?.last_seen
                                                         ? `${t('admin.users.last_seen')}: ${formatRelativeTime(selectedServer.owner.last_seen, dateOpts)}`
@@ -1181,7 +1229,7 @@ export default function ServersPage() {
                                                 icon={Network}
                                                 title={t('admin.servers.details.labels.node')}
                                                 name={selectedServer?.node?.name}
-                                                detail={selectedServer?.node?.fqdn}
+                                                detail={privacyMask.text(selectedServer?.node?.fqdn)}
                                             />
                                             <RelationCard
                                                 icon={Layers}
@@ -1198,7 +1246,7 @@ export default function ServersPage() {
                                 <Button
                                     variant='outline'
                                     onClick={() => setIsViewDrawerOpen(false)}
-                                    className='w-full rounded-xl sm:w-auto'
+                                    className='w-full rounded-lg sm:w-auto'
                                 >
                                     {t('common.close')}
                                 </Button>
@@ -1208,32 +1256,11 @@ export default function ServersPage() {
                 </SheetContent>
             </Sheet>
 
-            <AlertDialog open={confirmBulkKill} onOpenChange={setConfirmBulkKill}>
-                <AlertDialogContent>
-                    <AlertDialogHeader>
-                        <AlertDialogTitle>{t('servers.console.kill_confirm_title')}</AlertDialogTitle>
-                        <AlertDialogDescription>
-                            {t('servers.bulk.kill_confirm_description', {
-                                count: String(selectedServers.length),
-                            })}
-                        </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <AlertDialogFooter>
-                        <AlertDialogCancel disabled={bulkPowerLoading}>{t('common.cancel')}</AlertDialogCancel>
-                        <AlertDialogAction
-                            onClick={(e) => {
-                                e.preventDefault();
-                                setConfirmBulkKill(false);
-                                void handleBulkPowerAction('kill');
-                            }}
-                            disabled={bulkPowerLoading}
-                            className='bg-destructive text-destructive-foreground hover:bg-destructive/90'
-                        >
-                            {t('servers.console.kill_confirm')}
-                        </AlertDialogAction>
-                    </AlertDialogFooter>
-                </AlertDialogContent>
-            </AlertDialog>
+            <BulkServerActions
+                selected={selectedServers.map((server) => ({ uuidShort: server.uuidShort, name: server.name }))}
+                onClear={clearSelection}
+                onFinished={handleBulkFinished}
+            />
 
             <AlertDialog
                 open={confirmDeleteId !== null}
@@ -1250,7 +1277,7 @@ export default function ServersPage() {
                         <AlertDialogDescription className='space-y-4 pt-4'>
                             {isHardDelete ? (
                                 <>
-                                    <p className='text-foreground font-bold'>
+                                    <p className='text-foreground font-semibold'>
                                         {t('admin.servers.messages.hard_delete_warning_p1')}
                                     </p>
                                     <ul className='list-inside list-disc space-y-1 text-sm'>
@@ -1258,7 +1285,7 @@ export default function ServersPage() {
                                         <li>{t('admin.servers.messages.hard_delete_item2')}</li>
                                         <li>{t('admin.servers.messages.hard_delete_item3')}</li>
                                     </ul>
-                                    <div className='bg-destructive/10 border-destructive/20 text-destructive rounded-xl border p-4 text-sm font-bold'>
+                                    <div className='bg-destructive/10 border-destructive/20 text-destructive rounded-lg border p-4 text-sm font-semibold'>
                                         {t('admin.servers.messages.hard_delete_caution')}
                                     </div>
                                     <p className='text-xs italic'>{t('admin.servers.messages.hard_delete_p2')}</p>
@@ -1268,6 +1295,21 @@ export default function ServersPage() {
                             )}
                         </AlertDialogDescription>
                     </AlertDialogHeader>
+                    {!isHardDelete && (
+                        <CheckboxField
+                            className='fp-surface-inset rounded-lg border p-3'
+                            checked={keepRequested}
+                            onCheckedChange={setKeepBackups}
+                            disabled={deleting || nothingToKeep(keepInfo)}
+                            label={t('admin.serverBackups.keepOnDelete')}
+                            description={
+                                nothingToKeep(keepInfo)
+                                    ? t('keptBackups.nothingToKeep')
+                                    : t('admin.serverBackups.keepOnDeleteHint')
+                            }
+                        />
+                    )}
+                    {!isHardDelete && <KeepBackupsNotice info={keepInfo} checked={keepBackups} />}
                     <AlertDialogFooter>
                         <AlertDialogCancel disabled={deleting}>{t('common.cancel')}</AlertDialogCancel>
                         <div className='flex gap-2'>
@@ -1320,7 +1362,7 @@ export default function ServersPage() {
                                 setOwnerFilterSearch(value);
                                 fetchOwnerFilterUsers(value);
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -1344,7 +1386,7 @@ export default function ServersPage() {
                                         });
                                         setIsOwnerFilterModalOpen(false);
                                     }}
-                                    className={`w-full rounded-xl border p-4 text-left transition-all ${
+                                    className={`w-full rounded-lg border p-4 text-left transition-all ${
                                         filterOwner?.id === user.id
                                             ? 'border-primary bg-primary/5'
                                             : 'border-border/50 hover:bg-muted/50'
@@ -1352,8 +1394,10 @@ export default function ServersPage() {
                                 >
                                     <div className='flex items-center justify-between'>
                                         <div>
-                                            <p className='text-sm font-bold'>{user.username}</p>
-                                            <p className='text-muted-foreground text-xs'>{user.email}</p>
+                                            <p className='text-sm font-semibold'>{user.username}</p>
+                                            <p className='text-muted-foreground text-xs'>
+                                                <Sensitive>{user.email}</Sensitive>
+                                            </p>
                                         </div>
                                         {filterOwner?.id === user.id && (
                                             <ShieldCheck className='text-primary h-5 w-5' />
@@ -1400,7 +1444,7 @@ export default function ServersPage() {
                                 setNodeSearch(e.target.value);
                                 fetchNodes(e.target.value);
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -1424,7 +1468,7 @@ export default function ServersPage() {
                                         });
                                         setIsNodeFilterModalOpen(false);
                                     }}
-                                    className={`w-full rounded-xl border p-4 text-left transition-all ${
+                                    className={`w-full rounded-lg border p-4 text-left transition-all ${
                                         filterNode?.id === node.id
                                             ? 'border-primary bg-primary/5'
                                             : 'border-border/50 hover:bg-muted/50'
@@ -1432,8 +1476,10 @@ export default function ServersPage() {
                                 >
                                     <div className='flex items-center justify-between'>
                                         <div>
-                                            <p className='text-sm font-bold'>{node.name}</p>
-                                            <p className='text-muted-foreground text-xs'>{node.fqdn}</p>
+                                            <p className='text-sm font-semibold'>{node.name}</p>
+                                            <p className='text-muted-foreground text-xs'>
+                                                <Sensitive>{node.fqdn}</Sensitive>
+                                            </p>
                                         </div>
                                         {filterNode?.id === node.id && <ShieldCheck className='text-primary h-5 w-5' />}
                                     </div>
@@ -1486,7 +1532,7 @@ export default function ServersPage() {
                                     setRealmsList([]);
                                 }
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -1506,7 +1552,7 @@ export default function ServersPage() {
                                         });
                                         setIsRealmFilterModalOpen(false);
                                     }}
-                                    className={`w-full rounded-xl border p-4 text-left transition-all ${
+                                    className={`w-full rounded-lg border p-4 text-left transition-all ${
                                         filterRealm?.id === realm.id
                                             ? 'border-primary bg-primary/5'
                                             : 'border-border/50 hover:bg-muted/50'
@@ -1514,7 +1560,7 @@ export default function ServersPage() {
                                 >
                                     <div className='flex items-center justify-between'>
                                         <div>
-                                            <p className='text-sm font-bold'>{realm.name}</p>
+                                            <p className='text-sm font-semibold'>{realm.name}</p>
                                             {realm.description && (
                                                 <p className='text-muted-foreground line-clamp-2 text-xs'>
                                                     {realm.description}
@@ -1579,7 +1625,7 @@ export default function ServersPage() {
                                     setSpellsList([]);
                                 }
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -1599,7 +1645,7 @@ export default function ServersPage() {
                                         });
                                         setIsSpellFilterModalOpen(false);
                                     }}
-                                    className={`w-full rounded-xl border p-4 text-left transition-all ${
+                                    className={`w-full rounded-lg border p-4 text-left transition-all ${
                                         filterSpell?.id === spell.id
                                             ? 'border-primary bg-primary/5'
                                             : 'border-border/50 hover:bg-muted/50'
@@ -1607,7 +1653,7 @@ export default function ServersPage() {
                                 >
                                     <div className='flex items-center justify-between'>
                                         <div>
-                                            <p className='text-sm font-bold'>{spell.name}</p>
+                                            <p className='text-sm font-semibold'>{spell.name}</p>
                                             {spell.description && (
                                                 <p className='text-muted-foreground line-clamp-2 text-xs'>
                                                     {spell.description}
@@ -1672,7 +1718,7 @@ export default function ServersPage() {
                                     setLocationsList([]);
                                 }
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -1692,7 +1738,7 @@ export default function ServersPage() {
                                         });
                                         setIsLocationFilterModalOpen(false);
                                     }}
-                                    className={`w-full rounded-xl border p-4 text-left transition-all ${
+                                    className={`w-full rounded-lg border p-4 text-left transition-all ${
                                         filterLocation?.id === location.id
                                             ? 'border-primary bg-primary/5'
                                             : 'border-border/50 hover:bg-muted/50'
@@ -1700,7 +1746,7 @@ export default function ServersPage() {
                                 >
                                     <div className='flex items-center justify-between'>
                                         <div>
-                                            <p className='text-sm font-bold'>{location.name}</p>
+                                            <p className='text-sm font-semibold'>{location.name}</p>
                                             {location.description && (
                                                 <p className='text-muted-foreground line-clamp-2 text-xs'>
                                                     {location.description}
@@ -1753,7 +1799,7 @@ function DetailItem({
 }) {
     return (
         <div className='flex flex-col gap-1'>
-            <span className='text-muted-foreground/50 text-[10px] font-black tracking-widest uppercase'>{label}</span>
+            <span className='text-muted-foreground text-xs font-semibold'>{label}</span>
             <div className={`text-sm font-medium ${isMono ? 'font-mono text-xs' : ''} ${truncate ? 'truncate' : ''}`}>
                 {value}
             </div>
@@ -1784,27 +1830,26 @@ function RelationCard({
         nameHref && name ? (
             <Link
                 href={nameHref}
-                className='text-primary hover:text-primary/80 truncate text-sm font-bold underline-offset-4 transition-colors hover:underline'
+                className='text-primary hover:text-primary/80 truncate text-sm font-semibold underline-offset-4 transition-colors hover:underline'
             >
                 {name}
             </Link>
         ) : (
-            <p className='truncate text-sm font-bold'>{name || 'N/A'}</p>
+            <p className='truncate text-sm font-semibold'>{name || 'N/A'}</p>
         );
 
     return (
-        <div className='bg-muted/30 border-border/50 group hover:border-primary/30 rounded-2xl border p-4 transition-all'>
+        <div className='fp-surface-inset group hover:border-primary/30 rounded-lg border p-4 transition-all'>
             <div className='mb-2 flex items-center gap-3'>
                 <div className='bg-primary/10 text-primary group-hover:bg-primary rounded-lg p-2 transition-all group-hover:text-white'>
                     {Icon && typeof Icon === 'function' ? <Icon className='h-3.5 w-3.5' /> : null}
                 </div>
-                <span className='text-muted-foreground/50 text-[10px] font-black tracking-widest uppercase'>
-                    {title}
-                </span>
+                <span className='text-muted-foreground text-xs font-semibold'>{title}</span>
             </div>
             {avatarUrl ? (
                 <div className='flex min-w-0 items-center gap-2.5'>
                     <Avatar className='h-9 w-9 shrink-0'>
+                        <AvatarFallback name={name} />
                         <AvatarImage src={avatarUrl} alt={name || ''} />
                     </Avatar>
                     <div className='min-w-0 flex-1'>{nameContent}</div>
@@ -1818,6 +1863,7 @@ function RelationCard({
                     {secondary}
                 </p>
             )}
+            <AdminPageTips page='servers' />
         </div>
     );
 }

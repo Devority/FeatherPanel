@@ -21,9 +21,10 @@ use App\App;
 use App\Chat\Node;
 use App\Chat\Task;
 use App\Chat\Server;
+use App\SubuserPermissions;
 use App\Chat\ServerActivity;
 use App\Chat\ServerSchedule;
-use App\Helpers\ServerGateway;
+use App\Helpers\ScheduleTaskPermissions;
 use App\Plugins\Events\Events\ServerEvent;
 
 /**
@@ -84,7 +85,7 @@ class CreateTaskTool implements ToolInterface
         }
 
         // Verify user has access
-        if (!ServerGateway::canUserAccessServer($user['uuid'], $server['uuid'])) {
+        if (!ToolServerAccess::allowed($user, $server, SubuserPermissions::SCHEDULE_UPDATE)) {
             return [
                 'success' => false,
                 'error' => 'Access denied to server',
@@ -172,6 +173,14 @@ class CreateTaskTool implements ToolInterface
             ];
         }
 
+        if (ScheduleTaskPermissions::missing((int) $user['id'], (int) $server['id'], $action, $payload) !== null) {
+            return [
+                'success' => false,
+                'error' => 'You do not have permission to create this kind of task',
+                'action_type' => 'create_task',
+            ];
+        }
+
         if (in_array($action, ['backup', 'database_backup'], true)) {
             try {
                 if ($action === 'database_backup' && $payload === '') {
@@ -202,6 +211,7 @@ class CreateTaskTool implements ToolInterface
             'payload' => $payload,
             'time_offset' => isset($params['time_offset']) ? (int) $params['time_offset'] : 0,
             'is_queued' => 0,
+            'created_by' => (int) ($user['id'] ?? 0) ?: null,
             'continue_on_failure' => isset($params['continue_on_failure']) ? ((bool) $params['continue_on_failure'] ? 1 : 0) : 0,
         ];
 

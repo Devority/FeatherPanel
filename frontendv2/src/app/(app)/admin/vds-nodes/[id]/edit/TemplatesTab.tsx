@@ -187,7 +187,13 @@ export function TemplatesTab({ nodeId }: TemplatesTabProps) {
                 description={t('admin.vdsNodes.templates.description')}
             >
                 <TabToolbar className='mb-4'>
-                    <Button size='sm' variant='outline' onClick={loadTemplates} loading={loading}>
+                    <Button
+                        aria-label={t('common.refresh')}
+                        size='sm'
+                        variant='outline'
+                        onClick={loadTemplates}
+                        loading={loading}
+                    >
                         <RefreshCw className='h-4 w-4' />
                     </Button>
                     <Button size='sm' onClick={() => setCreateOpen(true)}>
@@ -263,7 +269,7 @@ export function TemplatesTab({ nodeId }: TemplatesTabProps) {
                                                 <Button
                                                     size='sm'
                                                     variant='ghost'
-                                                    className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                                    className='hover:text-destructive hover:bg-destructive/10'
                                                     onClick={() => setDeleteConfirmId(tpl.id)}
                                                     title={t('admin.vdsNodes.templates.delete_confirm_title')}
                                                 >
@@ -280,20 +286,20 @@ export function TemplatesTab({ nodeId }: TemplatesTabProps) {
             </PageCard>
 
             <Tabs defaultValue='qemu'>
-                <TabsList className='border-border/50 bg-card/30 mb-6 grid h-auto w-full grid-cols-2 gap-2 rounded-2xl border p-2'>
+                <TabsList className='mb-6 grid w-full grid-cols-2'>
                     <TabsTrigger
                         value='qemu'
-                        className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 flex items-center gap-2 rounded-xl border border-transparent py-3'
+                        className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 flex items-center gap-2 rounded-lg border border-transparent py-3'
                     >
                         <Monitor className='h-4 w-4' />
-                        QEMU/KVM Tutorial
+                        {t('ui.admin.vdsNodes.edit.templatesTab.qEMUKVMTutorial')}
                     </TabsTrigger>
                     <TabsTrigger
                         value='lxc'
-                        className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 flex items-center gap-2 rounded-xl border border-transparent py-3'
+                        className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 flex items-center gap-2 rounded-lg border border-transparent py-3'
                     >
                         <Cpu className='h-4 w-4' />
-                        LXC Tutorial
+                        {t('ui.admin.vdsNodes.edit.templatesTab.lXCTutorial')}
                     </TabsTrigger>
                 </TabsList>
                 <TabsContent value='qemu'>
@@ -330,7 +336,8 @@ export function TemplatesTab({ nodeId }: TemplatesTabProps) {
                                     <option value=''>{t('admin.vdsNodes.templates.select_vm_placeholder')}</option>
                                     {proxmoxVms.map((vm) => (
                                         <option key={vm.vmid} value={vm.vmid}>
-                                            {vm.name} (VMID {vm.vmid}){vm.template ? ' Template' : ''}
+                                            {vm.name} (VMID {vm.vmid})
+                                            {vm.template ? t('ui.admin.vdsNodes.edit.templatesTab.template') : ''}
                                         </option>
                                     ))}
                                 </Select>
@@ -367,10 +374,11 @@ export function TemplatesTab({ nodeId }: TemplatesTabProps) {
                         {createForm.guest_type === 'lxc' && (
                             <Alert variant='warning' className='px-3 py-2'>
                                 <ShieldAlert className='h-4 w-4' />
-                                <AlertTitle className='text-xs'>Security Recommendation</AlertTitle>
-                                <AlertDescription className='text-[10px] leading-tight'>
-                                    LXC is not recommended for public hosting due to security risks and lack of KVM
-                                    virtualization. Use QEMU/KVM for better isolation and stability.
+                                <AlertTitle className='text-xs'>
+                                    {t('ui.admin.vdsNodes.edit.templatesTab.securityRecommendation')}
+                                </AlertTitle>
+                                <AlertDescription className='text-xs leading-tight'>
+                                    {t('ui.admin.vdsNodes.edit.templatesTab.lXCIsNotRecommendedForPublic')}
                                 </AlertDescription>
                             </Alert>
                         )}
@@ -379,7 +387,7 @@ export function TemplatesTab({ nodeId }: TemplatesTabProps) {
                             <Input
                                 value={createForm.description}
                                 onChange={(e) => setCreateForm((f) => ({ ...f, description: e.target.value }))}
-                                placeholder='Optional'
+                                placeholder={t('common.optional')}
                             />
                         </div>
                         {createForm.guest_type === 'lxc' && (

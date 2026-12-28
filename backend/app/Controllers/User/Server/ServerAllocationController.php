@@ -27,8 +27,10 @@ use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
 use App\Config\ConfigInterface;
 use App\Plugins\Events\Events\ServerEvent;
+use App\Helpers\Validation\RequestValidator;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use App\Helpers\ServerSubdomainRequirementHelper;
 use App\Plugins\Events\Events\ServerAllocationEvent;
 
 #[OA\Schema(
@@ -155,6 +157,14 @@ class ServerAllocationController
         // Mark which allocation is primary
         foreach ($allocations as &$allocation) {
             $allocation['is_primary'] = ((int) $allocation['id'] === (int) $server['allocation_id']);
+        }
+        unset($allocation);
+
+        if (ServerSubdomainRequirementHelper::shouldEnforce($user, (int) $server['id'])) {
+            foreach ($allocations as &$allocation) {
+                $allocation = ServerSubdomainRequirementHelper::redactAllocation($allocation) ?? $allocation;
+            }
+            unset($allocation);
         }
 
         // Get server's allocation limit
@@ -466,6 +476,99 @@ class ServerAllocationController
         ], 'Primary allocation updated successfully');
     }
 
+    #[OA\Patch(
+        path: '/api/user/servers/{uuidShort}/allocations/{allocationId}/notes',
+        summary: 'Update allocation note',
+        description: 'Set or clear the note the server\'s users keep on one of its allocations. The note is removed automatically when the allocation leaves the server.',
+        tags: ['User - Server Allocations'],
+        parameters: [
+            new OA\Parameter(name: 'uuidShort', in: 'path', description: 'Server short UUID', required: true, schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'allocationId', in: 'path', description: 'Allocation ID', required: true, schema: new OA\Schema(type: 'integer')),
+        ],
+        requestBody: new OA\RequestBody(
+            required: true,
+            content: new OA\JsonContent(
+                properties: [
+                    new OA\Property(property: 'notes', type: 'string', nullable: true, maxLength: 255, description: 'Note text; empty or null clears it'),
+                ]
+            )
+        ),
+        responses: [
+            new OA\Response(response: 200, description: 'Note updated'),
+            new OA\Response(response: 400, description: 'Invalid note or allocation mismatch'),
+            new OA\Response(response: 403, description: 'Missing allocation.update permission'),
+            new OA\Response(response: 404, description: 'Server or allocation not found'),
+        ]
+    )]
+    public function updateAllocationNotes(Request $request, int $serverId, int $allocationId): Response
+    {
+        $user = $request->attributes->get('user');
+        if (!$user) {
+            return ApiResponse::error('User not authenticated', 'UNAUTHORIZED', 401);
+        }
+
+        $server = Server::getServerById($serverId);
+        if (!$server) {
+            return ApiResponse::error('Server not found', 'SERVER_NOT_FOUND', 404);
+        }
+
+        $permissionCheck = $this->checkPermission($request, $server, SubuserPermissions::ALLOCATION_UPDATE);
+        if ($permissionCheck !== null) {
+            return $permissionCheck;
+        }
+
+        $allocation = Allocation::getById($allocationId);
+        if (!$allocation) {
+            return ApiResponse::error('Allocation not found', 'ALLOCATION_NOT_FOUND', 404);
+        }
+        if ((int) $allocation['server_id'] !== $serverId) {
+            return ApiResponse::error('Allocation does not belong to this server', 'ALLOCATION_MISMATCH', 400);
+        }
+
+        // The raw cap is looser than SERVER_NOTES_MAX_LENGTH: line breaks are folded and
+        // control characters dropped below, then the final length is checked.
+        $body = RequestValidator::json($request, [
+            'notes' => 'present|nullable|string|max:1024',
+        ]);
+        if ($body instanceof Response) {
+            return $body;
+        }
+
+        $notes = $body['notes'];
+        if ($notes !== null) {
+            if (!mb_check_encoding($notes, 'UTF-8')) {
+                return ApiResponse::error('Notes must be valid UTF-8 text', 'INVALID_NOTES', 400);
+            }
+            // Single line of plain text: fold line breaks and tabs, drop other control characters.
+            $notes = preg_replace('/[\r\n\t]+/u', ' ', $notes) ?? '';
+            $notes = preg_replace('/[\p{Cc}\p{Cf}]/u', '', $notes) ?? '';
+            $notes = trim($notes);
+            if (mb_strlen($notes) > Allocation::SERVER_NOTES_MAX_LENGTH) {
+                return ApiResponse::error('Notes can be at most ' . Allocation::SERVER_NOTES_MAX_LENGTH . ' characters', 'NOTES_TOO_LONG', 400);
+            }
+            if ($notes === '') {
+                $notes = null;
+            }
+        }
+
+        if (!Allocation::updateServerNotes($allocationId, $serverId, $notes)) {
+            return ApiResponse::error('Failed to update allocation note', 'ALLOCATION_NOTES_UPDATE_FAILED', 500);
+        }
+
+        $node = Node::getNodeById((int) $server['node_id']);
+        if ($node) {
+            $this->logActivity($server, $node, $notes === null ? 'allocation_note_cleared' : 'allocation_note_updated', [
+                'allocation_ip' => $allocation['ip'],
+                'allocation_port' => $allocation['port'],
+            ], $user);
+        }
+
+        return ApiResponse::success([
+            'allocation_id' => $allocationId,
+            'server_notes' => $notes,
+        ], $notes === null ? 'Allocation note cleared' : 'Allocation note saved');
+    }
+
     /**
      * Get available allocations for selection.
      */
@@ -542,10 +645,19 @@ class ServerAllocationController
             return $permissionCheck;
         }
 
+        $query = RequestValidator::query($request, [
+            'page' => 'sometimes|nullable|integer',
+            'limit' => 'sometimes|nullable|integer',
+            'search' => 'sometimes|nullable|string|max:255|single_line',
+        ]);
+        if ($query instanceof Response) {
+            return $query;
+        }
+
         // Get pagination parameters
-        $page = (int) $request->query->get('page', 1);
-        $limit = (int) $request->query->get('limit', 20);
-        $search = $request->query->get('search', '');
+        $page = (int) ($query['page'] ?? 1);
+        $limit = (int) ($query['limit'] ?? 20);
+        $search = (string) ($query['search'] ?? '');
 
         // Validate pagination parameters
         if ($page < 1) {
@@ -670,7 +782,12 @@ class ServerAllocationController
         }
 
         // Get request body to check for optional allocation_id
-        $requestData = json_decode($request->getContent(), true) ?? [];
+        $requestData = RequestValidator::json($request, [
+            'allocation_id' => 'sometimes|nullable|integer|min:1',
+        ], allowEmpty: true);
+        if ($requestData instanceof Response) {
+            return $requestData;
+        }
         $requestedAllocationId = isset($requestData['allocation_id']) ? (int) $requestData['allocation_id'] : null;
 
         $selectedAllocation = null;

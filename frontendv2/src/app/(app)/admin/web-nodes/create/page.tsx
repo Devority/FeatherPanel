@@ -15,6 +15,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { SIDE_TAB_TRIGGER, SIDE_TABS_LIST_MD } from '@/components/ui/side-tabs';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import axios from 'axios';
@@ -28,7 +29,8 @@ import { Textarea } from '@/components/featherui/Textarea';
 import { Select } from '@/components/ui/select-native';
 import { Label } from '@/components/ui/label';
 import { WebHostingAlphaNotice } from '@/components/admin/WebHostingAlphaNotice';
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Tabs, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -64,6 +66,8 @@ import {
     getFirstWebNodeErrorTab,
     getWebNodeTabLabelKey,
 } from '../types';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
 
 interface Location {
     id: number;
@@ -102,6 +106,7 @@ export default function CreateWebNodePage() {
     });
 
     const [form, setForm] = useState<WebNodeForm>(defaultWebNodeForm());
+    const { dirty: unsaved, restore: restoreForm } = useFormBaseline(form, { trackFromStart: true });
     const [errors, setErrors] = useState<Record<string, string>>({});
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-web-nodes-create');
@@ -296,22 +301,18 @@ export default function CreateWebNodePage() {
                     orientation='vertical'
                     className='flex w-full flex-col gap-6 md:flex-row'
                 >
-                    <aside className='w-full shrink-0 overflow-x-auto pb-2 md:w-64 md:overflow-visible md:pb-0'>
-                        <TabsList className='bg-card/30 border-border/50 flex h-auto w-max flex-row gap-2 rounded-2xl border p-2 md:w-full md:flex-col md:gap-1'>
+                    <aside className='w-full shrink-0 md:sticky md:top-24 md:w-64 md:self-start'>
+                        <ScrollableTabsList className={cn(SIDE_TABS_LIST_MD)}>
                             {tabs.map((tab) => {
                                 const Icon = tab.icon;
                                 return (
-                                    <TabsTrigger
-                                        key={tab.id}
-                                        value={tab.id}
-                                        className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 h-auto w-auto justify-start rounded-xl border border-transparent px-4 py-3 text-sm font-normal whitespace-nowrap transition-all data-[state=active]:font-medium md:w-full md:text-base'
-                                    >
-                                        <Icon className='mr-3 h-4 w-4 shrink-0' />
+                                    <TabsTrigger key={tab.id} value={tab.id} className={cn(SIDE_TAB_TRIGGER)}>
+                                        <Icon className='h-4 w-4 shrink-0' />
                                         {tab.label}
                                     </TabsTrigger>
                                 );
                             })}
-                        </TabsList>
+                        </ScrollableTabsList>
                     </aside>
 
                     <div className='min-w-0 flex-1 space-y-6'>
@@ -391,7 +392,7 @@ export default function CreateWebNodePage() {
                         <Button
                             type='button'
                             size='sm'
-                            variant={locationPickerMode === 'select' ? 'default' : 'outline'}
+                            variant={locationPickerMode === 'select' ? 'selected' : 'outline'}
                             onClick={() => {
                                 setLocationPickerMode('select');
                                 setWebHostingAccepted(false);
@@ -402,7 +403,7 @@ export default function CreateWebNodePage() {
                         <Button
                             type='button'
                             size='sm'
-                            variant={locationPickerMode === 'create' ? 'default' : 'outline'}
+                            variant={locationPickerMode === 'create' ? 'selected' : 'outline'}
                             onClick={() => setLocationPickerMode('create')}
                         >
                             <Plus className='mr-1 h-3.5 w-3.5' />
@@ -433,7 +434,7 @@ export default function CreateWebNodePage() {
                                                 setLocationModalOpen(false);
                                             }}
                                             className={cn(
-                                                'hover:bg-muted/50 w-full rounded-xl border p-3 text-left transition-colors',
+                                                'hover:bg-muted/50 w-full rounded-lg border p-3 text-left transition-colors',
                                                 form.location_id === loc.id.toString()
                                                     ? 'border-primary bg-primary/5'
                                                     : 'border-border/40',
@@ -455,6 +456,7 @@ export default function CreateWebNodePage() {
                             {locationPagination.total_pages > 1 && (
                                 <div className='flex items-center justify-between'>
                                     <Button
+                                        aria-label={t('common.previousPage')}
                                         type='button'
                                         size='sm'
                                         variant='outline'
@@ -472,6 +474,7 @@ export default function CreateWebNodePage() {
                                         {locationPagination.current_page} / {locationPagination.total_pages}
                                     </span>
                                     <Button
+                                        aria-label={t('common.nextPage')}
                                         type='button'
                                         size='sm'
                                         variant='outline'
@@ -543,6 +546,17 @@ export default function CreateWebNodePage() {
             </Sheet>
 
             <WidgetRenderer widgets={getWidgets('admin-web-nodes-create', 'bottom-of-page')} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={loading}
+                onSave={() => void handleSubmit()}
+                onDiscard={() => {
+                    const saved = restoreForm();
+                    if (saved) setForm(saved);
+                }}
+                saveLabel={t('common.create')}
+            />
         </div>
     );
 }

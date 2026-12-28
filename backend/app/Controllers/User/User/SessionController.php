@@ -26,7 +26,6 @@ use App\Chat\Activity;
 use App\Chat\MailList;
 use App\Chat\ApiClient;
 use App\Chat\MailQueue;
-use App\Chat\Permission;
 use App\Chat\TicketStatus;
 use App\Chat\TicketMessage;
 use App\Helpers\TimeHelper;
@@ -39,14 +38,18 @@ use OpenApi\Attributes as OA;
 use App\Helpers\CaptchaHelper;
 use App\Config\ConfigInterface;
 use App\Helpers\PermissionHelper;
+use App\Helpers\UploadedFileType;
 use App\Middleware\AuthMiddleware;
 use App\CloudFlare\CloudFlareRealIP;
 use App\Helpers\EmailDomainValidator;
 use App\Plugins\Events\Events\AuthEvent;
 use App\Plugins\Events\Events\UserEvent;
 use App\Plugins\Events\Events\TicketEvent;
+use App\Helpers\Validation\RequestValidator;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use App\Services\Notifications\ExternalNotifier;
+use App\Services\Servers\UserServerAccessRevoker;
 
 #[OA\Schema(
     schema: 'SessionUpdateRequest',
@@ -82,6 +85,11 @@ use Symfony\Component\HttpFoundation\Response;
     schema: 'UserPreferences',
     type: 'object',
     description: 'User preferences stored as localStorage key-value pairs',
+    properties: [
+        new OA\Property(property: 'timezone', type: 'string', nullable: true, description: 'IANA timezone identifier used for date rendering; null means browser default'),
+        new OA\Property(property: 'favorite_server_uuids', type: 'array', items: new OA\Items(type: 'string', format: 'uuid'), description: 'Pinned server UUIDs (max 50)'),
+        new OA\Property(property: 'hide_server_ips', type: 'boolean', description: 'Mask server IP addresses in the panel UI for this account only'),
+    ],
     additionalProperties: true
 )]
 #[OA\Schema(
@@ -108,6 +116,9 @@ use Symfony\Component\HttpFoundation\Response;
 )]
 class SessionController
 {
+    /** Most preference keys one PATCH /api/user/preferences may set. */
+    private const MAX_PREFERENCE_KEYS_PER_UPDATE = 50;
+
     #[OA\Patch(
         path: '/api/user/session',
         summary: 'Update user session',
@@ -134,8 +145,24 @@ class SessionController
         $config = $app->getConfig();
         $data = json_decode($request->getContent(), true);
 
+        // The password, e-mail and 2FA are what the confirmation step checks, so
+        // changing them needs a confirmed session (a stolen session cannot swap them).
+        // Checked before the captcha so the retried request can still use its token.
+        $current = AuthMiddleware::getCurrentUser($request);
+        if (is_array($data) && $current !== null) {
+            $securityChange = (isset($data['password']) && is_scalar($data['password']) && (string) $data['password'] !== '')
+                || (isset($data['email']) && is_scalar($data['email']) && (string) $data['email'] !== (string) ($current['email'] ?? ''))
+                || (($data['two_fa_enabled'] ?? null) === false && ($current['two_fa_enabled'] ?? 'false') === 'true');
+            if ($securityChange) {
+                $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_ACCOUNT_SECURITY);
+                if ($reauth !== null) {
+                    return $reauth;
+                }
+            }
+        }
+
         if ($config->getSetting(ConfigInterface::TURNSTILE_ENABLED, 'false') == 'true') {
-            if (!isset($data['turnstile_token']) || trim($data['turnstile_token']) === '') {
+            if (!isset($data['turnstile_token']) || !is_scalar($data['turnstile_token']) || trim((string) $data['turnstile_token']) === '') {
                 return ApiResponse::error('Captcha token is required', 'CAPTCHA_TOKEN_REQUIRED');
             }
             if (!CaptchaHelper::validate($data['turnstile_token'], CloudFlareRealIP::getRealIP())) {
@@ -151,7 +178,7 @@ class SessionController
         }
 
         // Data was already decoded above, no need to decode again
-        if ($data == null) {
+        if (!is_array($data) || $data === []) {
             return ApiResponse::error('Invalid request data', 'INVALID_REQUEST_DATA', 400, []);
         }
 
@@ -165,10 +192,46 @@ class SessionController
             'ticket_signature',
             'two_fa_enabled',
         ];
+        // Unknown fields are rejected (checked before validation, which drops them)
+        foreach (array_keys($data) as $key) {
+            if (!in_array($key, $validData, true)) {
+                return ApiResponse::error('Invalid field: ' . $key, 'INVALID_FIELD', 400);
+            }
+        }
+
+        // Types and lengths. The password is never trimmed (the validator skips it);
+        // two_fa_enabled keeps its strict boolean check below.
+        $data = RequestValidator::data($data, [
+            'username' => 'sometimes|filled|string|min:3|max:32|single_line',
+            'email' => 'sometimes|filled|string|min:3|max:255|single_line',
+            'first_name' => 'sometimes|filled|string|max:64|single_line',
+            'last_name' => 'sometimes|filled|string|max:64|single_line',
+            'password' => 'sometimes|filled|string|min:8|max:255',
+            'avatar' => 'sometimes|nullable|string|max:255|single_line',
+            'ticket_signature' => 'sometimes|nullable|string|max_bytes:65535|no_control_chars',
+            'two_fa_enabled' => 'sometimes',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
+        }
+
         // Validate two_fa_enabled field
         if (isset($data['two_fa_enabled'])) {
             if (!is_bool($data['two_fa_enabled'])) {
                 return ApiResponse::error('two_fa_enabled must be a boolean value', 'INVALID_2FA_VALUE');
+            }
+            // Enabling must go through PUT /api/user/auth/two-factor, which stores the secret after
+            // verifying a code. Turning the flag on here without a secret locks the account out.
+            if ($data['two_fa_enabled'] && ($user['two_fa_enabled'] ?? 'false') !== 'true') {
+                return ApiResponse::error('Use the two-factor setup to enable 2FA', 'INVALID_2FA_VALUE', 400);
+            }
+            // Security center: a user the 2FA requirement applies to cannot switch it off.
+            if (
+                !$data['two_fa_enabled'] && ($user['two_fa_enabled'] ?? 'false') === 'true'
+                && !$request->attributes->has('impersonator')
+                && \App\Services\Security\SecurityPolicy::twoFactorApplies($user)
+            ) {
+                return ApiResponse::error('Your role requires two-factor authentication, so it cannot be turned off', 'TWO_FACTOR_REQUIRED_BY_POLICY', 403);
             }
             $data['two_fa_enabled'] = $data['two_fa_enabled'] ? 'true' : 'false';
         }
@@ -216,36 +279,12 @@ class SessionController
             }
         }
 
-        // Check if at least one valid field is present
-        $hasValidField = false;
-        foreach ($data as $key => $value) {
-            if (!in_array($key, $validData)) {
-                return ApiResponse::error('Invalid field: ' . $key, 'INVALID_FIELD', 400);
-            }
-            $hasValidField = true;
-        }
-
-        if (!$hasValidField) {
+        if ($data === []) {
             return ApiResponse::error('At least one valid field must be provided', 'NO_FIELDS_PROVIDED', 400);
         }
-        // Validate data length
-        $lengthRules = [
-            'username' => [3, 32],
-            'first_name' => [1, 64],
-            'last_name' => [1, 64],
-            'email' => [3, 255],
-            'password' => [8, 255],
-        ];
-        foreach ($lengthRules as $field => [$min, $max]) {
-            if (isset($data[$field])) {
-                $len = strlen($data[$field]);
-                if ($len < $min) {
-                    return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be at least $min characters long", 'INVALID_DATA_LENGTH');
-                }
-                if ($len > $max) {
-                    return ApiResponse::error(ucfirst(str_replace('_', ' ', $field)) . " must be less than $max characters long", 'INVALID_DATA_LENGTH');
-                }
-            }
+        // Same charset as registration; login only accepts usernames matching it.
+        if (isset($data['username']) && $data['username'] !== $user['username'] && (!is_string($data['username']) || !preg_match('/^[a-zA-Z0-9_]+$/', $data['username']))) {
+            return ApiResponse::error('Username can only contain letters, numbers, and underscores', 'INVALID_USERNAME_FORMAT');
         }
         // Validate email format
         if (isset($data['email'])) {
@@ -259,7 +298,8 @@ class SessionController
                     return ApiResponse::error($domainRejection['message'], $domainRejection['code'], 400);
                 }
                 $existingUser = User::getUserByEmail($data['email']);
-                if ($existingUser) {
+                // Lookups are case-insensitive, so a case-only change finds the current user itself.
+                if ($existingUser && ($existingUser['uuid'] ?? null) !== $user['uuid']) {
                     return ApiResponse::error('Email already exists', 'EMAIL_ALREADY_EXISTS', 409);
                 }
             }
@@ -269,7 +309,7 @@ class SessionController
             // Only check for duplicate username if it's different from the current user's username
             if ($data['username'] !== $user['username']) {
                 $existingUser = User::getUserByUsername($data['username']);
-                if ($existingUser) {
+                if ($existingUser && ($existingUser['uuid'] ?? null) !== $user['uuid']) {
                     return ApiResponse::error('Username already exists', 'USERNAME_ALREADY_EXISTS', 409);
                 }
             }
@@ -279,7 +319,11 @@ class SessionController
 
         // Hash password if provided
         if ($passwordChanging) {
-            $data['password'] = password_hash($data['password'], PASSWORD_BCRYPT);
+            $policyError = \App\Services\Security\SecurityPolicy::validatePassword((string) $data['password']);
+            if ($policyError !== null) {
+                return ApiResponse::error($policyError, 'PASSWORD_POLICY_VIOLATION', 422);
+            }
+            $data['password'] = \App\Helpers\PasswordHasher::hash($data['password']);
             $data['remember_token'] = User::generateAccountToken();
         }
 
@@ -296,6 +340,11 @@ class SessionController
         $userQuery = User::updateUser($user['uuid'], $data);
         if (!$userQuery) {
             return ApiResponse::error('Failed to update user', 'FAILED_TO_UPDATE_USER', 500);
+        }
+
+        // A new password also ends the user's open console and SFTP sessions.
+        if (isset($data['remember_token'])) {
+            UserServerAccessRevoker::revokeEverywhere($user);
         }
 
         // Emit event
@@ -342,8 +391,7 @@ class SessionController
                 description: 'Session information retrieved successfully',
                 content: new OA\JsonContent(ref: '#/components/schemas/SessionResponse')
             ),
-            new OA\Response(response: 400, description: 'Bad request - Invalid authentication token'),
-            new OA\Response(response: 401, description: 'Unauthorized - User not authenticated'),
+            new OA\Response(response: 401, description: 'Unauthorized - User not authenticated or invalid token'),
             new OA\Response(response: 500, description: 'Internal server error - Failed to retrieve session'),
         ]
     )]
@@ -352,10 +400,10 @@ class SessionController
         $app = App::getInstance(true);
         $user = AuthMiddleware::getCurrentUser($request);
         if ($user == null) {
-            return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 400, []);
+            return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 401, []);
         }
-        $permissions = Permission::getPermissionsByRoleId($user['role_id']);
-        $permissions = array_column($permissions, 'permission');
+        // Same (request-memoised) lookup the permission checks below use.
+        $permissions = PermissionHelper::effectiveNodesForUser($user);
 
         // Load role information for the current user
         $roleId = $user['role_id'] ?? null;
@@ -371,7 +419,14 @@ class SessionController
             'color' => $role ? ($role['color'] ?? '#666666') : '#666666',
         ];
 
-        unset($user['password'], $user['two_fa_key']);
+        // Security center: the frontend sends users whose role needs 2FA to the setup page.
+        $impersonator = $request->attributes->get('impersonator');
+        $user['two_fa_required'] = !is_array($impersonator) && \App\Services\Security\SecurityPolicy::requiresTwoFactor($user);
+        $graceUntil = is_array($impersonator) ? null : \App\Services\Security\SecurityPolicy::twoFactorGraceRemaining($user);
+        $user['two_fa_grace_until'] = $graceUntil !== null ? gmdate('Y-m-d H:i:s', $graceUntil) : null;
+
+        $user = User::stripSensitiveFields($user);
+        $user['impersonated_by'] = is_array($impersonator) ? ['uuid' => $impersonator['uuid'], 'username' => $impersonator['username']] : null;
 
         if ($app->isDemoMode()) {
             $user['first_ip'] = $app->getIPIntoFBIFormat();
@@ -382,6 +437,7 @@ class SessionController
             'user_info' => $user,
             'permissions' => $permissions,
             'preferences' => [],
+            'impersonator' => is_array($impersonator) ? ['uuid' => $impersonator['uuid'], 'username' => $impersonator['username']] : null,
         ];
 
         if (
@@ -689,8 +745,12 @@ class SessionController
             $detectedMimeType = $uploadedFile->getMimeType();
         }
 
-        // Validate MIME type
-        if (empty($detectedMimeType) || !in_array($detectedMimeType, $allowedMimeTypes, true)) {
+        // Validate MIME type (and that it matches the extension)
+        if (
+            empty($detectedMimeType)
+            || !in_array($detectedMimeType, $allowedMimeTypes, true)
+            || !UploadedFileType::matches($originalExtension, $detectedMimeType, UploadedFileType::IMAGE_TYPES)
+        ) {
             return ApiResponse::error(
                 'Invalid file type. Only JPEG, PNG, GIF, and WebP images are allowed.',
                 'INVALID_MIME_TYPE',
@@ -762,7 +822,7 @@ class SessionController
             return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 400, []);
         }
 
-        $preferences = UserPreference::getPreferences($user['uuid']);
+        $preferences = $this->applyPreferenceDefaults(UserPreference::getPreferences($user['uuid']));
 
         return ApiResponse::success([
             'preferences' => $preferences,
@@ -806,12 +866,29 @@ class SessionController
             return ApiResponse::error('Invalid request data', 'INVALID_REQUEST_DATA', 400, []);
         }
 
-        if (array_key_exists('favorite_server_uuids', $data)) {
-            if (!is_array($data['favorite_server_uuids'])) {
-                return ApiResponse::error('favorite_server_uuids must be an array', 'INVALID_PREFERENCES', 400, []);
+        // Written only through /api/user/preferences/ui so its merge stays atomic.
+        unset($data[UserPreference::UI_STATE_KEY], $data[ExternalNotifier::PREF_KEY]);
+        // Written only through /api/user/notification-settings, which checks the webhook URL.
+
+        // Free-form store: other keys are kept, but bounded in number and name.
+        if (count($data) > self::MAX_PREFERENCE_KEYS_PER_UPDATE) {
+            return ApiResponse::error('Too many preferences in one update', 'INVALID_PREFERENCES', 400, []);
+        }
+        foreach (array_keys($data) as $key) {
+            if (!is_string($key) || preg_match('/^[A-Za-z0-9_.:-]{1,64}$/', $key) !== 1) {
+                return ApiResponse::error('Invalid preference key', 'INVALID_PREFERENCES', 400, []);
+            }
+        }
+
+        foreach (['favorite_server_uuids', 'favorite_webspace_uuids'] as $favoritesKey) {
+            if (!array_key_exists($favoritesKey, $data)) {
+                continue;
+            }
+            if (!is_array($data[$favoritesKey])) {
+                return ApiResponse::error($favoritesKey . ' must be an array', 'INVALID_PREFERENCES', 400, []);
             }
             $cleanFavorites = [];
-            foreach ($data['favorite_server_uuids'] as $u) {
+            foreach ($data[$favoritesKey] as $u) {
                 if (!is_string($u)) {
                     continue;
                 }
@@ -825,7 +902,13 @@ class SessionController
                     break;
                 }
             }
-            $data['favorite_server_uuids'] = $cleanFavorites;
+            $data[$favoritesKey] = $cleanFavorites;
+        }
+
+        if (array_key_exists('hide_server_ips', $data)) {
+            if (!is_bool($data['hide_server_ips'])) {
+                return ApiResponse::error('hide_server_ips must be a boolean', 'INVALID_PREFERENCES', 400, []);
+            }
         }
 
         if (array_key_exists('timezone', $data)) {
@@ -845,7 +928,7 @@ class SessionController
         }
 
         // Get updated preferences to return
-        $updatedPreferences = UserPreference::getPreferences($user['uuid']);
+        $updatedPreferences = $this->applyPreferenceDefaults(UserPreference::getPreferences($user['uuid']));
 
         return ApiResponse::success([
             'preferences' => $updatedPreferences,
@@ -942,6 +1025,7 @@ class SessionController
         // Process mails to format them properly
         $mails = [];
         foreach ($mailList as $mail) {
+            $mail = MailQueue::redactOneTimeCode($mail);
             $mailData = [
                 'id' => (int) $mail['id'],
                 'subject' => $mail['subject'] ?? '',
@@ -1193,8 +1277,13 @@ class SessionController
     )]
     public function signApiKey(Request $request): Response
     {
+        $user = AuthMiddleware::getCurrentUser($request);
+        if ($user == null) {
+            return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 400, []);
+        }
+
         $data = json_decode($request->getContent(), true);
-        if ($data == null || !isset($data['api_key'])) {
+        if ($data == null || !isset($data['api_key']) || !is_string($data['api_key'])) {
             return ApiResponse::error('API key is required', 'API_KEY_REQUIRED', 400, []);
         }
 
@@ -1211,11 +1300,38 @@ class SessionController
             }
         }
 
+        // Only the owner of the API client may have its key signed.
+        if (($apiClient['user_uuid'] ?? null) !== ($user['uuid'] ?? null)) {
+            return ApiResponse::error('You are not allowed to sign this API key', 'UNAUTHORIZED_ACCESS', 403, []);
+        }
+
         $signature = hash_hmac('sha256', $apiKey, $apiClient['private_key']);
 
         return ApiResponse::success([
             'signature' => $signature,
             'api_key' => $apiKey,
         ], 'API key signed successfully', 200);
+    }
+
+    /**
+     * Adds effective defaults for preferences that hold no stored value yet.
+     *
+     * `hide_server_ips` follows the administrator-wide setting until the user
+     * flips the switch themselves, so a global opt-in stays respected and GET
+     * and PATCH responses always agree.
+     *
+     * @param array $preferences the stored preferences
+     *
+     * @return array the preferences with defaults applied
+     */
+    private function applyPreferenceDefaults(array $preferences): array
+    {
+
+        if (!array_key_exists('hide_server_ips', $preferences)) {
+            $preferences['hide_server_ips'] =
+                App::getInstance(true)->getConfig()->getSetting(ConfigInterface::SERVER_HIDE_IPS, 'false') === 'true';
+        }
+
+        return $preferences;
     }
 }

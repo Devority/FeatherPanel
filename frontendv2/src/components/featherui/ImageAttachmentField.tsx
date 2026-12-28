@@ -61,6 +61,7 @@ export function ImageAttachmentField({
     const inputRef = useRef<HTMLInputElement>(null);
     const [uploading, setUploading] = useState(false);
     const previewUrl = safeImageSrc(resolveAttachmentUrl(value) || value);
+    const encodedPreviewUrl = previewUrl;
 
     const handleUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
@@ -95,21 +96,14 @@ export function ImageAttachmentField({
 
     return (
         <div className={cn('space-y-3', className)}>
-            {label && (
-                <Label htmlFor={id} className='text-base font-medium'>
-                    {label}
-                </Label>
-            )}
+            {label && <Label htmlFor={id}>{label}</Label>}
 
             <div className='flex flex-wrap items-start gap-4'>
-                <div className='border-border bg-muted/40 flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border'>
-                    {previewUrl &&
-                    ((previewUrl.startsWith('/') && !previewUrl.startsWith('//')) ||
-                        previewUrl.startsWith('https://') ||
-                        previewUrl.startsWith('http://')) ? (
+                <div className='border-border bg-muted/40 flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border'>
+                    {encodedPreviewUrl ? (
                         // eslint-disable-next-line @next/next/no-img-element
                         <img
-                            src={previewUrl}
+                            src={encodedPreviewUrl}
                             alt=''
                             className='h-full w-full object-contain'
                             onError={(e) => {

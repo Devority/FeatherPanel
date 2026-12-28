@@ -33,9 +33,13 @@ class MailList
             }
         }
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
         $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-        $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+        $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
         $stmt = $pdo->prepare($sql);
         if ($stmt->execute($data)) {
             return (int) $pdo->lastInsertId();
@@ -75,11 +79,12 @@ class MailList
         }
         unset($data['id']);
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
         $fields = array_keys($data);
         if (empty($fields)) {
             return false;
         }
-        $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+        $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
         $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
         $stmt = $pdo->prepare($sql);
         $data['id'] = $id;
@@ -142,8 +147,10 @@ class MailList
         $params = ['user_uuid' => $userUuid];
 
         if ($search !== null && trim($search) !== '') {
-            $sql .= ' AND (mq.subject LIKE :search OR mq.body LIKE :search)';
+            // Bodies holding a one-time code are not searchable (the search would reveal the code).
+            $sql .= ' AND (mq.subject LIKE :search OR (mq.body LIKE :search AND mq.body NOT LIKE :otc))';
             $params['search'] = '%' . $search . '%';
+            $params['otc'] = '%' . MailQueue::ONE_TIME_CODE_MARKER . '%';
         }
 
         $sql .= ' ORDER BY mq.created_at DESC LIMIT :limit OFFSET :offset';
@@ -169,8 +176,10 @@ class MailList
         $params = ['user_uuid' => $userUuid];
 
         if ($search !== null && trim($search) !== '') {
-            $sql .= ' AND (mq.subject LIKE :search OR mq.body LIKE :search)';
+            // Bodies holding a one-time code are not searchable (the search would reveal the code).
+            $sql .= ' AND (mq.subject LIKE :search OR (mq.body LIKE :search AND mq.body NOT LIKE :otc))';
             $params['search'] = '%' . $search . '%';
+            $params['otc'] = '%' . MailQueue::ONE_TIME_CODE_MARKER . '%';
         }
 
         $stmt = $pdo->prepare($sql);

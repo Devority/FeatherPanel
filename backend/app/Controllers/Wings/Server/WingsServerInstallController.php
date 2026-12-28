@@ -239,25 +239,25 @@ class WingsServerInstallController
 
         // Update server installation status
         try {
-            $status = 'installed'; // Default to installed for successful installations
             $installedAt = new \DateTimeImmutable();
 
-            // Make sure the type of failure is accurate
-            if (!$successful) {
-                $status = 'installation_failed';
+            // A repeated install report must not end a backup restore that is still running.
+            $backupRestoreRunning = \App\Chat\ServerBackupRestore::latestForServer(
+                (int) $server['id'],
+                [\App\Chat\ServerBackupRestore::STATUS_RUNNING]
+            ) !== null;
 
-                if ($reinstall) {
-                    $status = 'reinstall_failed';
-                }
-            }
-
-            // Keep the server suspended if it's already suspended
-            if ($server['status'] === 'suspended') {
-                $status = 'suspended';
-            }
+            $status = self::resolvePostInstallStatus($server, $successful, $backupRestoreRunning);
 
             // Update server status and installed_at timestamp
             Server::updateServerInstallationStatus($server['id'], $status, $installedAt);
+
+            // A server created from a backup gets its files restored now that the node set it up.
+            try {
+                \App\Services\Backup\ServerFromBackupService::onInstallCompleted(array_merge($server, ['status' => $status]), $node, $successful);
+            } catch (\Throwable $e) {
+                \App\App::getInstance(true)->getLogger()->error('Failed to start the backup restore for server ' . $uuid . ': ' . $e->getMessage());
+            }
 
             // Emit event
             global $eventManager;
@@ -278,5 +278,21 @@ class WingsServerInstallController
         } catch (\Exception $e) {
             return ApiResponse::error('Failed to update installation status', 'UPDATE_FAILED', 500);
         }
+    }
+
+    /**
+     * @param array<string, mixed> $server
+     */
+    public static function resolvePostInstallStatus(array $server, bool $successful, bool $backupRestoreRunning = false): string
+    {
+        if ($backupRestoreRunning) {
+            return (string) ($server['status'] ?? 'installed');
+        }
+
+        if (($server['status'] ?? '') === 'suspended') {
+            return 'suspended';
+        }
+
+        return $successful ? 'installed' : Server::STATUS_INSTALL_FAILED;
     }
 }

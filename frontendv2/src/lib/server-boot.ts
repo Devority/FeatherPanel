@@ -14,7 +14,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 */
 
 import { cache } from 'react';
-import { readFile } from 'fs/promises';
+import { headers } from 'next/headers';
+import { readFile, stat } from 'fs/promises';
 import path from 'path';
 import type { AppSettings, CoreInfo } from '@/types/settings';
 import { getBaseUrl, settingsApi } from '@/lib/settings-api';
@@ -28,8 +29,94 @@ export type ServerBootData = {
     core: CoreInfo | null;
     locale: string;
     translations: Record<string, unknown>;
+    /**
+     * True on static public routes (login, status, ...): only the namespaces anonymous
+     * chrome needs are inlined into the RSC payload and the client backfills the full
+     * catalog after hydration (see TranslationProvider).
+     */
+    translationsPartial: boolean;
     iconLibrary: IconLibrary;
 };
+
+/**
+ * Namespaces only reachable behind authentication. The shipped catalog is ~1.4 MB and
+ * was serialized into every page payload - including the anonymous login page, where it
+ * made up almost all of the >1 MB HTML. Public routes skip these namespaces; the client
+ * fetches the full catalog in the background after hydration.
+ */
+const AUTHENTICATED_ONLY_NAMESPACES = new Set([
+    'admin',
+    'admin_updates',
+    'adminWingsBackups',
+    'adminBackupSchedules',
+    'adminInactive',
+    'adminNodeAlerts',
+    'adminSecurity',
+    'adminHealth',
+    'adminServerBandwidth',
+    'adminWebsiteUptime',
+    'webSpaces',
+    'files',
+    'vds',
+    'vms',
+    'featheros',
+    'teams',
+    'servers',
+    'server',
+    'serverConsole',
+    'serverAllocations',
+    'serverActivities',
+    'serverDatabases',
+    'serverBackups',
+    'serverImport',
+    'serverFirewall',
+    'serverFastDl',
+    'serverProxy',
+    'serverSubdomains',
+    'serverSchedules',
+    'serverTasks',
+    'serverSubusers',
+    'serverStartup',
+    'serverSettings',
+    'serverCrashes',
+    'serverDevices',
+    'serverBandwidth',
+    'serverPrivateNetworks',
+    'privateNetworks',
+    'bandwidth',
+    'lifecycleHooks',
+    'keptBackups',
+    'setup_wizard',
+    'onboarding',
+    'globalSearch',
+    'chatbot',
+    'modules',
+    'activityLabels',
+    'breadcrumbs',
+    'shortcuts',
+    'impersonation',
+    'twoFactorGrace',
+    'openSource',
+]);
+
+function pickPublicNamespaces(catalog: Record<string, unknown>): Record<string, unknown> {
+    const subset: Record<string, unknown> = {};
+    for (const key of Object.keys(catalog)) {
+        if (!AUTHENTICATED_ONLY_NAMESPACES.has(key)) {
+            subset[key] = catalog[key];
+        }
+    }
+    return subset;
+}
+
+/** src/proxy.ts marks static public routes so the layout can ship a trimmed catalog. */
+async function isPublicRouteRequest(): Promise<boolean> {
+    try {
+        return (await headers()).get('x-feather-public-route') === '1';
+    } catch {
+        return false;
+    }
+}
 
 const DEFAULT_LOCALE = 'en';
 const PRIMARY_LOCALE = 'en';
@@ -77,12 +164,21 @@ function unwrapTranslationCatalog(data: unknown): Record<string, unknown> {
     return {};
 }
 
+// Parsed catalogs by path, reused while the file's mtime is unchanged. The shipped en.json is
+// over 1 MB: reading and parsing it on every server render was a large share of SSR time.
+const catalogFileCache = new Map<string, { mtimeMs: number; catalog: Record<string, unknown> | null }>();
+
 async function readJsonCatalog(filePath: string): Promise<Record<string, unknown> | null> {
     try {
+        const { mtimeMs } = await stat(filePath);
+        const cached = catalogFileCache.get(filePath);
+        if (cached && cached.mtimeMs === mtimeMs) return cached.catalog;
+
         const raw = await readFile(filePath, 'utf8');
         const parsed: unknown = JSON.parse(raw);
-        if (!isPlainCatalog(parsed) || Object.keys(parsed).length === 0) return null;
-        return parsed;
+        const catalog = isPlainCatalog(parsed) && Object.keys(parsed).length > 0 ? parsed : null;
+        catalogFileCache.set(filePath, { mtimeMs, catalog });
+        return catalog;
     } catch {
         return null;
     }
@@ -104,7 +200,9 @@ async function loadBackendTranslations(lang: string): Promise<Record<string, unk
     try {
         const res = await fetch(`${getBaseUrl()}/api/system/translations/${encodeURIComponent(normalized)}`, {
             // Short cache - admins can install new locales from FeatherCloud at any time.
-            next: { revalidate: 30, tags: ['translations', `translations:${normalized}`] },
+            ...(process.env.NODE_ENV === 'development'
+                ? { cache: 'no-store' as const }
+                : { next: { revalidate: 30, tags: ['translations', `translations:${normalized}`] } }),
             headers: {
                 Accept: 'application/json',
             },
@@ -166,19 +264,26 @@ export const getServerBootData = cache(
         const locale = resolveLocale(cookieLocale, settings);
         const iconLibrary = resolveIconLibrary(cookieIconLibrary);
 
-        let translations = (await loadFrontendLocale(locale)) || (await loadFrontendLocale(PRIMARY_LOCALE)) || {};
+        // Independent sources: load them in parallel instead of one after another.
+        const [frontendCatalog, backendPrimary, backendLang] = await Promise.all([
+            loadFrontendLocale(locale).then(async (c) => c || (await loadFrontendLocale(PRIMARY_LOCALE))),
+            loadBackendTranslations(PRIMARY_LOCALE),
+            locale !== PRIMARY_LOCALE ? loadBackendTranslations(locale) : Promise.resolve<Record<string, unknown>>({}),
+        ]);
+
+        let translations = frontendCatalog || {};
 
         // Backend catalogs are the source of truth for downloaded/custom languages.
-        const backendPrimary = await loadBackendTranslations(PRIMARY_LOCALE);
         if (Object.keys(backendPrimary).length > 0) {
             translations = deepMerge(translations, backendPrimary);
         }
+        if (Object.keys(backendLang).length > 0) {
+            translations = deepMerge(translations, backendLang);
+        }
 
-        if (locale !== PRIMARY_LOCALE) {
-            const backendLang = await loadBackendTranslations(locale);
-            if (Object.keys(backendLang).length > 0) {
-                translations = deepMerge(translations, backendLang);
-            }
+        const translationsPartial = await isPublicRouteRequest();
+        if (translationsPartial) {
+            translations = pickPublicNamespaces(translations);
         }
 
         return {
@@ -186,6 +291,7 @@ export const getServerBootData = cache(
             core,
             locale,
             translations,
+            translationsPartial,
             iconLibrary,
         };
     },

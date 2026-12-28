@@ -18,11 +18,102 @@
 namespace App\Helpers;
 
 use App\App;
+use App\Chat\User;
+use App\Chat\Server;
+use App\Permissions;
 use App\Chat\Subuser;
 use App\SubuserPermissions;
 
 class SubuserPermissionChecker
 {
+    /**
+     * Permissions that stay available to staff holding only `admin.servers.view`.
+     * Everything else on a server needs admin.servers.edit/.delete (or the owner).
+     */
+    private const VIEW_ONLY_PERMISSIONS = [
+        SubuserPermissions::WEBSOCKET_CONNECT,
+        SubuserPermissions::USER_READ,
+        SubuserPermissions::FILE_READ,
+        SubuserPermissions::FILE_READ_CONTENT,
+        SubuserPermissions::BACKUP_READ,
+        SubuserPermissions::ALLOCATION_READ,
+        SubuserPermissions::STARTUP_READ,
+        SubuserPermissions::TEMPLATES_READ,
+        SubuserPermissions::DATABASE_READ,
+        SubuserPermissions::SCHEDULE_READ,
+        SubuserPermissions::ACTIVITY_READ,
+        SubuserPermissions::FIREWALL_READ,
+        SubuserPermissions::PROXY_READ,
+        SubuserPermissions::IMPORT_READ,
+    ];
+    /** @var (\Closure(int, int): ?array)|null test hook: subuser row lookup */
+    public static ?\Closure $subuserResolver = null;
+    /** @var (\Closure(int): ?int)|null test hook: server id to owner id */
+    public static ?\Closure $ownerResolver = null;
+    /** @var (\Closure(int): list<string>)|null test hook: user id to role permission nodes */
+    public static ?\Closure $roleNodesResolver = null;
+
+    /**
+     * Full access without a subuser row: the server owner, or staff whose role can manage
+     * servers (admin.servers.edit/.delete/root - the same admin rule as canUserAccessServer).
+     *
+     * `admin.servers.view` alone is deliberately NOT full access: it opens the server in
+     * the UI for support/overview, while actions stay with hasPermission() and its
+     * read-only subset.
+     */
+    public static function hasFullAccess(int $userId, int $serverId): bool
+    {
+        if ($userId <= 0 || $serverId <= 0) {
+            return false;
+        }
+        $ownerId = self::$ownerResolver !== null
+            ? (self::$ownerResolver)($serverId)
+            : (($s = Server::getServerById($serverId)) !== null ? (int) $s['owner_id'] : null);
+        if ($ownerId === null) {
+            return false;
+        }
+        if ($ownerId === $userId) {
+            return true;
+        }
+        $nodes = self::roleNodes($userId);
+
+        return in_array('admin.root', $nodes, true)
+            || in_array(Permissions::ADMIN_SERVERS_EDIT, $nodes, true)
+            || in_array(Permissions::ADMIN_SERVERS_DELETE, $nodes, true);
+    }
+
+    /**
+     * Whether the user currently has a subuser entry on the server.
+     */
+    public static function isSubuser(int $userId, int $serverId): bool
+    {
+        return self::subuserRow($userId, $serverId) !== null;
+    }
+
+    /**
+     * Whether the user is staff on this server (any admin.servers.* node incl. view).
+     */
+    public static function hasStaffServerAccess(int $userId, int $serverId): bool
+    {
+        if ($userId <= 0 || $serverId <= 0) {
+            return false;
+        }
+        $nodes = self::roleNodes($userId);
+        $staffNodes = [
+            'admin.root',
+            Permissions::ADMIN_SERVERS_VIEW,
+            Permissions::ADMIN_SERVERS_EDIT,
+            Permissions::ADMIN_SERVERS_DELETE,
+        ];
+        foreach ($staffNodes as $node) {
+            if (in_array($node, $nodes, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
      * Check if a user has a specific permission for a server.
      *
@@ -34,16 +125,17 @@ class SubuserPermissionChecker
      */
     public static function hasPermission(int $userId, int $serverId, string $permission): bool
     {
-        // If the user is the owner, they have all permissions
-        // This check is handled by ServerGateway::canUserAccessServer in ServerMiddleware
-        // So if we get here and they can access the server, we need to check if they're a subuser
+        $subuser = self::subuserRow($userId, $serverId);
 
-        // Get subuser record
-        $subuser = Subuser::getSubuserByUserAndServer($userId, $serverId);
-
-        // If not a subuser, they're the owner - grant all permissions
+        // No subuser row: the owner or edit-capable staff get everything, staff holding
+        // only admin.servers.view keep the read-only subset (see VIEW_ONLY_PERMISSIONS).
         if (!$subuser) {
-            return true;
+            if (self::hasFullAccess($userId, $serverId)) {
+                return true;
+            }
+
+            return self::hasStaffServerAccess($userId, $serverId)
+                && in_array($permission, self::VIEW_ONLY_PERMISSIONS, true);
         }
 
         // Parse permissions from JSON
@@ -117,10 +209,16 @@ class SubuserPermissionChecker
      */
     public static function getPermissions(int $userId, int $serverId): ?array
     {
-        $subuser = Subuser::getSubuserByUserAndServer($userId, $serverId);
+        $subuser = self::subuserRow($userId, $serverId);
 
         if (!$subuser) {
-            return null; // Owner — full permission set
+            // Owner or edit-capable server admin: full permission set. Staff with view
+            // only: the read-only subset so the overview still renders. Anyone else: nothing.
+            if (self::hasFullAccess($userId, $serverId)) {
+                return null;
+            }
+
+            return self::hasStaffServerAccess($userId, $serverId) ? self::VIEW_ONLY_PERMISSIONS : [];
         }
 
         $permissions = [];
@@ -241,5 +339,28 @@ class SubuserPermissionChecker
         ];
 
         return $permissionMap[$controller][$action] ?? null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function roleNodes(int $userId): array
+    {
+        if (self::$roleNodesResolver !== null) {
+            return (self::$roleNodesResolver)($userId);
+        }
+        $user = User::getUserById($userId);
+
+        return $user ? PermissionHelper::effectiveNodesForUser($user) : [];
+    }
+
+    private static function subuserRow(int $userId, int $serverId): ?array
+    {
+        $row = self::$subuserResolver !== null
+            ? (self::$subuserResolver)($userId, $serverId)
+            : Subuser::getSubuserByUserAndServer($userId, $serverId);
+
+        // Servers shared with a team act like a subuser entry for its active members.
+        return TeamAccess::merge($row ?: null, TeamAccess::serverGrant($userId, $serverId), $userId, $serverId);
     }
 }

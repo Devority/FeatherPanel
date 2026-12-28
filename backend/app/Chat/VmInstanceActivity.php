@@ -22,7 +22,7 @@ use App\App;
 /**
  * VmInstanceActivity service/model for CRUD operations on the featherpanel_vm_instance_activities table.
  *
- * VM instance–specific activity log (power, subuser, console, etc.), similar to ServerActivity for servers.
+ * VM instance-specific activity log (power, subuser, console, etc.), similar to ServerActivity for servers.
  */
 class VmInstanceActivity
 {
@@ -65,9 +65,13 @@ class VmInstanceActivity
         }
 
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
         $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-        $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+        $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
         $stmt = $pdo->prepare($sql);
 
         return $stmt->execute($data) ? (int) $pdo->lastInsertId() : false;

@@ -19,6 +19,8 @@ import { useCallback, useEffect, useState } from 'react';
 import axios from 'axios';
 import { useRouter } from 'next/navigation';
 import { useTranslation } from '@/contexts/TranslationContext';
+import { useHideServerIps } from '@/contexts/PreferencesContext';
+import { maskEndpoint, maskIpLike } from '@/lib/ip-mask';
 import { getApiErrorMessage } from '@/lib/api-errors';
 import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
@@ -27,6 +29,7 @@ import { Input } from '@/components/featherui/Input';
 import { Textarea } from '@/components/featherui/Textarea';
 import { Dialog, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Checkbox } from '@/components/ui/checkbox';
+import { RestorePowerStateOption } from '@/components/admin/RestorePowerStateOption';
 import { Label } from '@/components/ui/label';
 import {
     AlertDialog,
@@ -61,6 +64,7 @@ import {
 import { ApiNode, ApiAllocation } from '@/types/adminServerTypes';
 import type { ServerRuntimeInfo } from '@/types/server';
 import { supportsDaemonFeature } from '@/lib/daemonCapabilities';
+import { Sensitive } from '@/components/common/Sensitive';
 
 interface ActionsTabProps {
     serverId: string;
@@ -95,12 +99,14 @@ export function ActionsTab({
     onRefresh,
 }: ActionsTabProps) {
     const { t } = useTranslation();
+    const hideIps = useHideServerIps();
     const router = useRouter();
     const supportsReconcile = supportsDaemonFeature(nodeCapabilities, 'reconcile', daemonType);
     const [suspending, setSuspending] = useState(false);
     const [deleting, setDeleting] = useState(false);
     const [isHardDelete, setIsHardDelete] = useState(false);
     const [transferring, setTransferring] = useState(false);
+    const [restorePowerState, setRestorePowerState] = useState(true);
     const [transferDialogOpen, setTransferDialogOpen] = useState(false);
     const [nodeModalOpen, setNodeModalOpen] = useState(false);
     const [allocationModalOpen, setAllocationModalOpen] = useState(false);
@@ -299,9 +305,11 @@ export function ActionsTab({
                 destination_node_id: number;
                 destination_allocation_id?: number;
                 auto_allocate?: boolean;
+                restore_power_state: boolean;
             } = {
                 destination_node_id: selectedNode.id,
                 auto_allocate: autoAllocate,
+                restore_power_state: restorePowerState,
             };
             if (!autoAllocate && selectedAllocation) {
                 payload.destination_allocation_id = selectedAllocation.id;
@@ -634,13 +642,17 @@ export function ActionsTab({
                             }}
                         >
                             <span>
-                                {selectedNode
-                                    ? `${selectedNode.name} (${selectedNode.fqdn})`
-                                    : t('admin.servers.transfer.select_node')}
+                                {selectedNode ? (
+                                    <>
+                                        {selectedNode.name} (<Sensitive>{selectedNode.fqdn}</Sensitive>)
+                                    </>
+                                ) : (
+                                    t('admin.servers.transfer.select_node')
+                                )}
                             </span>
                             <ChevronRight className='h-4 w-4' />
                         </Button>
-                        <label className='flex cursor-pointer items-start gap-3 rounded-xl border p-3'>
+                        <label className='flex cursor-pointer items-start gap-3 rounded-lg border p-3'>
                             <Checkbox
                                 checked={autoAllocate}
                                 onCheckedChange={(v) => {
@@ -668,14 +680,23 @@ export function ActionsTab({
                                 }}
                             >
                                 <span>
-                                    {selectedAllocation
-                                        ? `${selectedAllocation.ip}:${selectedAllocation.port}`
-                                        : t('admin.servers.transfer.select_allocation')}
+                                    {selectedAllocation ? (
+                                        <Sensitive>
+                                            {maskEndpoint(selectedAllocation.ip, selectedAllocation.port, false)}
+                                        </Sensitive>
+                                    ) : (
+                                        t('admin.servers.transfer.select_allocation')
+                                    )}
                                 </span>
                                 <ChevronRight className='h-4 w-4' />
                             </Button>
                         ) : null}
                     </div>
+                    <RestorePowerStateOption
+                        checked={restorePowerState}
+                        onChange={setRestorePowerState}
+                        disabled={transferring}
+                    />
                     <AlertDialogFooter>
                         <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
                         <AlertDialogAction
@@ -723,8 +744,8 @@ export function ActionsTab({
                     <div className='relative'>
                         <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
                         <Input
-                            placeholder='Search nodes...'
-                            className='pl-10'
+                            placeholder={t('ui.admin.servers.edit.actionsTab.searchNodes')}
+                            className='pl-9'
                             value={nodeSearch}
                             onChange={(e) => {
                                 setNodeSearch(e.target.value);
@@ -741,7 +762,7 @@ export function ActionsTab({
                             nodes.map((n) => (
                                 <button
                                     key={n.id}
-                                    className='border-border/50 hover:bg-muted/50 w-full rounded-xl border p-3 text-left'
+                                    className='border-border/50 hover:bg-muted/50 w-full rounded-lg border p-3 text-left'
                                     onClick={() => {
                                         setSelectedNode(n);
                                         setSelectedAllocation(null);
@@ -749,7 +770,9 @@ export function ActionsTab({
                                     }}
                                 >
                                     <div className='font-medium'>{n.name}</div>
-                                    <div className='text-muted-foreground text-xs'>{n.fqdn}</div>
+                                    <div className='text-muted-foreground text-xs'>
+                                        <Sensitive>{n.fqdn}</Sensitive>
+                                    </div>
                                 </button>
                             ))
                         )}
@@ -773,8 +796,8 @@ export function ActionsTab({
                     <div className='relative'>
                         <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
                         <Input
-                            placeholder='Search allocations...'
-                            className='pl-10'
+                            placeholder={t('ui.admin.servers.edit.actionsTab.searchAllocations')}
+                            className='pl-9'
                             value={allocationSearch}
                             onChange={(e) => {
                                 setAllocationSearch(e.target.value);
@@ -791,16 +814,19 @@ export function ActionsTab({
                             allocations.map((a) => (
                                 <button
                                     key={a.id}
-                                    className='border-border/50 hover:bg-muted/50 w-full rounded-xl border p-3 text-left'
+                                    className='border-border/50 hover:bg-muted/50 w-full rounded-lg border p-3 text-left'
                                     onClick={() => {
                                         setSelectedAllocation(a);
                                         setAllocationModalOpen(false);
                                     }}
                                 >
                                     <div className='font-medium'>
-                                        {a.ip}:{a.port}
+                                        <Sensitive>{maskEndpoint(a.ip, a.port, false)}</Sensitive>
                                     </div>
-                                    <div className='text-muted-foreground text-xs'>{a.ip_alias || 'No Alias'}</div>
+                                    <div className='text-muted-foreground text-xs'>
+                                        {maskIpLike(a.ip_alias, hideIps) ||
+                                            t('ui.admin.servers.edit.actionsTab.noAlias')}
+                                    </div>
                                 </button>
                             ))
                         )}

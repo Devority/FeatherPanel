@@ -122,7 +122,7 @@ class ServerDatabase
         }
 
         // Add optional fields if provided
-        $optionalFields = ['remote', 'max_connections', 'created_at', 'updated_at'];
+        $optionalFields = ['remote', 'max_connections', 'created_at', 'updated_at', 'nest_instance_id', 'nest_engine', 'nest_host', 'nest_port', 'nest_exposure', 'nest_limits'];
         foreach ($optionalFields as $field) {
             if (isset($data[$field])) {
                 $insert[$field] = $data[$field];
@@ -275,8 +275,12 @@ class ServerDatabase
         }
 
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
-        $setClause = implode(', ', array_map(fn ($f) => $f . ' = :' . $f, $fields));
+        $setClause = implode(', ', array_map(fn ($f) => '`' . $f . '` = :' . $f, $fields));
         $sql = 'UPDATE ' . self::$table . ' SET ' . $setClause . ' WHERE id = :id';
         $data['id'] = $id;
         $stmt = $pdo->prepare($sql);
@@ -353,7 +357,10 @@ class ServerDatabase
 
         $pdo = Database::getPdoConnection();
         $sql = 'SELECT sd.*, s.name as server_name, s.uuid as server_uuid, 
-                       dh.name as database_host_name, dh.database_type, dh.database_host, dh.database_port
+                       dh.name as database_host_name, dh.database_type as database_host_type,
+                       COALESCE(sd.nest_engine, dh.database_type) as database_type,
+                       COALESCE(sd.nest_host, dh.database_host) as database_host,
+                       COALESCE(sd.nest_port, dh.database_port) as database_port
                 FROM ' . self::$table . ' sd
                 LEFT JOIN featherpanel_servers s ON sd.server_id = s.id
                 LEFT JOIN featherpanel_databases dh ON sd.database_host_id = dh.id
@@ -375,7 +382,10 @@ class ServerDatabase
 
         $pdo = Database::getPdoConnection();
         $sql = 'SELECT sd.*, s.name as server_name, s.uuid as server_uuid, 
-                       dh.name as database_host_name, dh.database_type, dh.database_host, dh.database_port
+                       dh.name as database_host_name, dh.database_type as database_host_type,
+                       COALESCE(sd.nest_engine, dh.database_type) as database_type,
+                       COALESCE(sd.nest_host, dh.database_host) as database_host,
+                       COALESCE(sd.nest_port, dh.database_port) as database_port
                 FROM ' . self::$table . ' sd
                 LEFT JOIN featherpanel_servers s ON sd.server_id = s.id
                 LEFT JOIN featherpanel_databases dh ON sd.database_host_id = dh.id
@@ -398,7 +408,10 @@ class ServerDatabase
 
         $pdo = Database::getPdoConnection();
         $sql = 'SELECT sd.*, s.name as server_name, s.uuid as server_uuid, 
-                       dh.name as database_host_name, dh.database_type, dh.database_host, dh.database_port
+                       dh.name as database_host_name, dh.database_type as database_host_type,
+                       COALESCE(sd.nest_engine, dh.database_type) as database_type,
+                       COALESCE(sd.nest_host, dh.database_host) as database_host,
+                       COALESCE(sd.nest_port, dh.database_port) as database_port
                 FROM ' . self::$table . ' sd
                 LEFT JOIN featherpanel_servers s ON sd.server_id = s.id
                 LEFT JOIN featherpanel_databases dh ON sd.database_host_id = dh.id
@@ -415,12 +428,15 @@ class ServerDatabase
      */
     public static function count(array $conditions = []): int
     {
+        if (Database::unknownColumns(self::$table, $conditions) !== []) {
+            return 0;
+        }
         if (empty($conditions)) {
             return 0;
         }
 
         $pdo = Database::getPdoConnection();
-        $where = implode(' AND ', array_map(static fn ($k) => "$k = :$k", array_keys($conditions)));
+        $where = implode(' AND ', array_map(static fn ($k) => "`$k` = :$k", array_keys($conditions)));
         $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . self::$table . ' WHERE ' . $where);
         $stmt->execute($conditions);
 
@@ -457,11 +473,7 @@ class ServerDatabase
      */
     public static function getColumns(): array
     {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('DESCRIBE ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        return Database::getTableColumnDefinitions(self::$table);
     }
 
     /**

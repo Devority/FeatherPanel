@@ -530,6 +530,7 @@ class WebNode
         int $limit = 10,
         string $search = '',
         ?int $locationId = null,
+        ?array $allowedNodeIds = null,
     ): array {
         $pdo = Database::getPdoConnection();
         $offset = ($page - 1) * $limit;
@@ -547,6 +548,21 @@ class WebNode
         if ($locationId !== null) {
             $sql .= ' AND n.location_id = :location_id';
             $params['location_id'] = $locationId;
+        }
+
+        if ($allowedNodeIds !== null) {
+            $allowedNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedNodeIds === []) {
+                $sql .= ' AND 1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedNodeIds as $index => $nodeId) {
+                    $key = 'allowed_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $sql .= ' AND n.id IN (' . implode(',', $holders) . ')';
+            }
         }
 
         $sql .= ' ORDER BY n.name ASC';
@@ -574,6 +590,7 @@ class WebNode
     public static function getWebNodesCount(
         string $search = '',
         ?int $locationId = null,
+        ?array $allowedNodeIds = null,
     ): int {
         $pdo = Database::getPdoConnection();
         $params = [];
@@ -592,6 +609,21 @@ class WebNode
             $params['location_id'] = $locationId;
         }
 
+        if ($allowedNodeIds !== null) {
+            $allowedNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedNodeIds === []) {
+                $sql .= ' AND 1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedNodeIds as $index => $nodeId) {
+                    $key = 'allowed_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $sql .= ' AND n.id IN (' . implode(',', $holders) . ')';
+            }
+        }
+
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
 
@@ -606,7 +638,7 @@ class WebNode
     public static function updateWebNodeById(int $id, array $data): bool
     {
         if ($id <= 0) {
-            App::getInstance(true)->getLogger()->error('Invalid web node ID: ' . $id . ' with data: ' . json_encode($data));
+            App::getInstance(true)->getLogger()->error('Invalid web node ID: ' . $id . ' with data: ' . \App\Helpers\LogRedactor::json($data));
 
             return false;
         }
@@ -614,13 +646,13 @@ class WebNode
         if (isset($data['location_id'])) {
             $location = Location::getById((int) $data['location_id']);
             if (!$location) {
-                App::getInstance(true)->getLogger()->error('Invalid location_id: ' . $data['location_id'] . ' for web node with data: ' . json_encode($data));
+                App::getInstance(true)->getLogger()->error('Invalid location_id: ' . $data['location_id'] . ' for web node with data: ' . \App\Helpers\LogRedactor::json($data));
 
                 return false;
             }
 
             if (($location['type'] ?? 'game') !== 'web') {
-                App::getInstance(true)->getLogger()->error('Location is not marked as web hosting location_id: ' . $data['location_id'] . ' for web node with data: ' . json_encode($data));
+                App::getInstance(true)->getLogger()->error('Location is not marked as web hosting location_id: ' . $data['location_id'] . ' for web node with data: ' . \App\Helpers\LogRedactor::json($data));
 
                 return false;
             }
@@ -782,11 +814,7 @@ class WebNode
      */
     public static function getColumns(): array
     {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('DESCRIBE ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        return Database::getTableColumnDefinitions(self::$table);
     }
 
     /**
@@ -796,6 +824,9 @@ class WebNode
      */
     public static function count(array $conditions = []): int
     {
+        if (Database::unknownColumns(self::$table, $conditions) !== []) {
+            return 0;
+        }
         $pdo = Database::getPdoConnection();
         if ($conditions === []) {
             $stmt = $pdo->query('SELECT COUNT(*) FROM ' . self::$table);
@@ -803,7 +834,7 @@ class WebNode
             return (int) $stmt->fetchColumn();
         }
 
-        $where = implode(' AND ', array_map(static fn ($k) => "{$k} = :{$k}", array_keys($conditions)));
+        $where = implode(' AND ', array_map(static fn ($k) => "`{$k}` = :{$k}", array_keys($conditions)));
         $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . self::$table . ' WHERE ' . $where);
         $stmt->execute($conditions);
 
@@ -910,8 +941,8 @@ class WebNode
                 $cachedNode = self::getWebNodeById((int) $cachedNodeId);
                 if (
                     $cachedNode !== null
-                    && ($cachedNode['daemon_token_id'] ?? '') === $tokenId
-                    && ($cachedNode['daemon_token'] ?? '') === $tokenSecret
+                    && hash_equals($tokenId, (string) ($cachedNode['daemon_token_id'] ?? ''))
+                    && hash_equals($tokenSecret, (string) ($cachedNode['daemon_token'] ?? ''))
                 ) {
                     return $cachedNode;
                 }
@@ -934,7 +965,7 @@ class WebNode
                     continue;
                 }
 
-                if ($storedId === $tokenId && $storedSecret === $tokenSecret) {
+                if (hash_equals($tokenId, (string) $storedId) && hash_equals($tokenSecret, (string) $storedSecret)) {
                     Cache::put($cacheKey, (int) $row['id'], 5);
 
                     return self::decryptSensitiveFields($row);

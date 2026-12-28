@@ -25,9 +25,67 @@ use App\App;
 class Server
 {
     /**
+     * Status written when an installation (or reinstallation) did not complete successfully.
+     */
+    public const STATUS_INSTALL_FAILED = 'install_failed';
+
+    /**
+     * Status of a server whose install script is running (or was running when the daemon went away).
+     */
+    public const STATUS_INSTALLING = 'installing';
+
+    /**
+     * Every status that means "the last install did not complete". The legacy values were
+     * written by older panel versions and are still treated as failures.
+     *
+     * @var string[]
+     */
+    public const INSTALL_FAILED_STATUSES = [
+        self::STATUS_INSTALL_FAILED,
+        'installation_failed',
+        'reinstall_failed',
+    ];
+
+    private const NOT_SUSPENDED_SQL = "(COALESCE(suspended, 0) = 0 AND COALESCE(status, '') <> 'suspended')";
+
+    // Use the last daemon-reported state for a consistent, paginated list without polling every server.
+    // These are candidates for investigation, not a live check for Docker/containerd drift.
+    private const STATUS_FILTERS = [
+        'all' => '1 = 1',
+        'online' => self::NOT_SUSPENDED_SQL . " AND status = 'running'",
+        'offline' => self::NOT_SUSPENDED_SQL . " AND status IN ('offline', 'stopped')",
+        'suspended' => "COALESCE(suspended, 0) <> 0 OR status = 'suspended'",
+        'needs_reconciliation' => self::NOT_SUSPENDED_SQL . " AND status IN ('crashed', 'error')",
+        'active' => self::NOT_SUSPENDED_SQL,
+    ];
+
+    /**
      * @var string The servers table name
      */
     private static string $table = 'featherpanel_servers';
+
+    /** @return list<string> */
+    public static function statusFilters(): array
+    {
+        return array_keys(self::STATUS_FILTERS);
+    }
+
+    /**
+     * Get the name of the table.
+     */
+    public static function getTableName(): string
+    {
+        return self::$table;
+    }
+
+    /**
+     * Whether a server row is a system (infrastructure) server: owned by the panel, not by a user.
+     * System servers have no owner and no subusers; only staff with server permissions can reach them.
+     */
+    public static function isSystem(?array $server): bool
+    {
+        return $server !== null && (int) ($server['is_system'] ?? 0) === 1;
+    }
 
     /**
      * Create a new server.
@@ -56,6 +114,13 @@ class Server
             'startup',
             'image',
         ];
+
+        // A system server belongs to the panel: it has no owner account.
+        $isSystem = !empty($data['is_system']);
+        if ($isSystem) {
+            $required = array_values(array_diff($required, ['owner_id']));
+            $data['owner_id'] = null;
+        }
 
         $columns = self::getColumns();
         $columns = array_map(fn ($c) => $c['Field'], $columns);
@@ -164,7 +229,7 @@ class Server
             return false;
         }
 
-        if (!User::getUserById($data['owner_id'])) {
+        if (!$isSystem && !User::getUserById((int) $data['owner_id'])) {
             $sanitizedData = self::sanitizeDataForLogging($data);
             App::getInstance(true)->getLogger()->error('Invalid owner_id: ' . $data['owner_id'] . ' for server: ' . ($data['name'] ?? '[unknown]') . ' with data: ' . json_encode($sanitizedData));
 
@@ -198,6 +263,8 @@ class Server
         foreach ($fields as $field) {
             $insert[$field] = $data[$field] ?? null;
         }
+        $insert['is_system'] = $isSystem ? 1 : 0;
+        $fields[] = 'is_system';
 
         // Add optional fields if provided
         $optionalFields = ['description', 'status', 'skip_scripts', 'skip_zerotrust', 'show_on_status', 'auto_start', 'manually_stopped', 'auto_start_delay', 'parent_id', 'external_id', 'threads', 'allocation_limit', 'database_limit', 'backup_limit', 'backup_retention_mode', 'installed_at'];
@@ -251,13 +318,13 @@ class Server
     /**
      * Fetch a server by ID.
      */
-    public static function getServerById(int $id, ?\PDO $pdo = null): ?array
+    public static function getServerById(int $id, ?\PDO $pdo = null, bool $forUpdate = false): ?array
     {
         if ($id <= 0) {
             return null;
         }
         $pdo ??= Database::getPdoConnection();
-        $stmt = $pdo->prepare('SELECT * FROM ' . self::$table . ' WHERE id = :id LIMIT 1');
+        $stmt = $pdo->prepare('SELECT * FROM ' . self::$table . ' WHERE id = :id LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : ''));
         $stmt->execute(['id' => $id]);
 
         return $stmt->fetch(\PDO::FETCH_ASSOC) ?: null;
@@ -301,7 +368,7 @@ class Server
      */
     public static function getServerByExternalId(string $externalId): ?array
     {
-        if (empty($externalId)) {
+        if ($externalId === '') {
             return null;
         }
         $pdo = Database::getPdoConnection();
@@ -461,6 +528,8 @@ class Server
      * @param string|null $uuidShort Filter by short UUID (optional)
      * @param string|null $externalId Filter by external ID (optional)
      * @param string|null $status Filter by server status (optional)
+     * @param int|null $locationId Filter by node location (optional)
+     * @param string|null $statusFilter Admin status category (optional)
      */
     public static function searchServers(
         int $page = 1,
@@ -479,6 +548,10 @@ class Server
         ?string $uuidShort = null,
         ?string $externalId = null,
         ?string $status = null,
+        ?int $locationId = null,
+        ?string $statusFilter = null,
+        ?array $allowedNodeIds = null,
+        ?bool $isSystem = null,
     ): array {
         $pdo = Database::getPdoConnection();
 
@@ -489,67 +562,35 @@ class Server
         }
 
         $sql = "SELECT $selectFields FROM " . self::$table;
-        $where = [];
-        $params = [];
-
-        if (!empty($search)) {
-            $where[] = '(name LIKE :search OR description LIKE :search)';
-            $params['search'] = '%' . $search . '%';
-        }
-
-        if ($ownerId !== null) {
-            $where[] = 'owner_id = :owner_id';
-            $params['owner_id'] = $ownerId;
-        }
-
-        if ($excludeOwnerId !== null) {
-            $where[] = 'owner_id != :exclude_owner_id';
-            $params['exclude_owner_id'] = $excludeOwnerId;
-        }
-
-        if ($nodeId !== null) {
-            $where[] = 'node_id = :node_id';
-            $params['node_id'] = $nodeId;
-        }
-
-        if ($realmId !== null) {
-            $where[] = 'realms_id = :realms_id';
-            $params['realms_id'] = $realmId;
-        }
-
-        if ($spellId !== null) {
-            $where[] = 'spell_id = :spell_id';
-            $params['spell_id'] = $spellId;
-        }
-
-        if ($serverId !== null) {
-            $where[] = 'id = :server_id';
-            $params['server_id'] = $serverId;
-        }
-
-        if ($uuid !== null && $uuid !== '') {
-            $where[] = 'uuid = :uuid';
-            $params['uuid'] = $uuid;
-        }
-
-        if ($uuidShort !== null && $uuidShort !== '') {
-            $where[] = 'uuidShort = :uuid_short';
-            $params['uuid_short'] = $uuidShort;
-        }
-
-        if ($externalId !== null && $externalId !== '') {
-            $where[] = 'external_id = :external_id';
-            $params['external_id'] = $externalId;
-        }
-
-        if ($status !== null && $status !== '') {
-            $where[] = 'status = :status';
-            $params['status'] = $status;
+        [$where, $params] = self::serverListConditions(
+            $search,
+            $ownerId,
+            $excludeOwnerId,
+            $nodeId,
+            $realmId,
+            $spellId,
+            $serverId,
+            $uuid,
+            $uuidShort,
+            $externalId,
+            $status,
+            $locationId,
+            $allowedNodeIds,
+            $isSystem,
+        );
+        if ($statusFilter !== null && isset(self::STATUS_FILTERS[$statusFilter])) {
+            $where[] = '(' . self::STATUS_FILTERS[$statusFilter] . ')';
         }
 
         if (!empty($where)) {
             $sql .= ' WHERE ' . implode(' AND ', $where);
         }
+
+        // Security: only known columns may reach the ORDER BY clause.
+        if (!in_array($sortBy, ['id', 'name', 'created_at', 'updated_at'], true)) {
+            $sortBy = 'id';
+        }
+        $sortOrder = strtoupper($sortOrder) === 'DESC' ? 'DESC' : 'ASC';
 
         $sql .= " ORDER BY $sortBy $sortOrder";
         $offset = max(0, ($page - 1) * $limit);
@@ -602,7 +643,7 @@ class Server
 
                 return false;
             }
-            $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+            $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
             $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE uuid = :uuid';
             $stmt = $pdo->prepare($sql);
             $data['uuid'] = $uuid;
@@ -648,7 +689,7 @@ class Server
 
                 return false;
             }
-            $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+            $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
             $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
             $stmt = $pdo->prepare($sql);
             $data['id'] = $id;
@@ -656,7 +697,7 @@ class Server
             $result = $stmt->execute($data);
             if (!$result) {
                 $errorInfo = $stmt->errorInfo();
-                App::getInstance(true)->getLogger()->error('Failed to update server: ' . ($errorInfo[2] ?? 'Unknown error') . ' | SQL: ' . $sql . ' | Data: ' . json_encode($data));
+                App::getInstance(true)->getLogger()->error('Failed to update server: ' . ($errorInfo[2] ?? 'Unknown error') . ' | SQL: ' . $sql . ' | Data: ' . \App\Helpers\LogRedactor::json($data));
 
                 return false;
             }
@@ -671,8 +712,11 @@ class Server
 
     /**
      * Hard-delete a server.
+     *
+     * @param (callable(\PDO): bool)|null $inTransaction runs in the delete transaction before the
+     *                                                   server row goes; returning false rolls it back
      */
-    public static function hardDeleteServer(int $id): bool
+    public static function hardDeleteServer(int $id, ?callable $inTransaction = null): bool
     {
         if ($id <= 0) {
             return false;
@@ -687,6 +731,11 @@ class Server
                 return false;
             }
             if (!Mount::deletePivotLinksForMountable(Mount::MOUNTABLE_SERVER, $id, $pdo)) {
+                $pdo->rollBack();
+
+                return false;
+            }
+            if ($inTransaction !== null && !$inTransaction($pdo)) {
                 $pdo->rollBack();
 
                 return false;
@@ -781,15 +830,289 @@ class Server
         ?string $uuidShort = null,
         ?string $externalId = null,
         ?string $status = null,
+        ?int $locationId = null,
+        ?array $allowedNodeIds = null,
+        ?bool $isSystem = null,
     ): int {
         $pdo = Database::getPdoConnection();
         $sql = 'SELECT COUNT(*) FROM ' . self::$table;
+        [$where, $params] = self::serverListConditions(
+            $search,
+            $ownerId,
+            $excludeOwnerId,
+            $nodeId,
+            $realmId,
+            $spellId,
+            $serverId,
+            $uuid,
+            $uuidShort,
+            $externalId,
+            $status,
+            $locationId,
+            $allowedNodeIds,
+            $isSystem,
+        );
+        if (!empty($where)) {
+            $sql .= ' WHERE ' . implode(' AND ', $where);
+        }
+
+        $stmt = $pdo->prepare($sql);
+        if (!empty($params)) {
+            $stmt->execute($params);
+        } else {
+            $stmt->execute();
+        }
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /**
+     * Count each admin status category against the same filters as the unpaginated search.
+     *
+     * @return array<string, int>
+     */
+    public static function getStatusCounts(
+        string $search = '',
+        ?int $ownerId = null,
+        ?int $nodeId = null,
+        ?int $realmId = null,
+        ?int $spellId = null,
+        ?int $serverId = null,
+        ?string $uuid = null,
+        ?string $uuidShort = null,
+        ?string $externalId = null,
+        ?int $locationId = null,
+        ?array $allowedNodeIds = null,
+        ?bool $isSystem = null,
+    ): array {
+        [$where, $params] = self::serverListConditions(
+            $search,
+            $ownerId,
+            null,
+            $nodeId,
+            $realmId,
+            $spellId,
+            $serverId,
+            $uuid,
+            $uuidShort,
+            $externalId,
+            null,
+            $locationId,
+            $allowedNodeIds,
+            $isSystem,
+        );
+        $columns = [];
+        foreach (self::STATUS_FILTERS as $key => $condition) {
+            $columns[] = 'COUNT(CASE WHEN ' . $condition . ' THEN 1 END) AS `' . $key . '`';
+        }
+
+        $sql = 'SELECT ' . implode(', ', $columns) . ' FROM ' . self::$table;
+        if ($where !== []) {
+            $sql .= ' WHERE ' . implode(' AND ', $where);
+        }
+
+        $stmt = Database::getPdoConnection()->prepare($sql);
+        $stmt->execute($params);
+
+        return array_map('intval', $stmt->fetch(\PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * Get table columns.
+     */
+    public static function getColumns(): array
+    {
+        return Database::getTableColumnDefinitions(self::$table);
+    }
+
+    /**
+     * Generate a UUID for a new server.
+     */
+    public static function generateUuid(): string
+    {
+        return sprintf(
+            '%04x%04x-%04x-%04x-%04x-%04x%04x%04x',
+            mt_rand(0, 0xFFFF),
+            mt_rand(0, 0xFFFF),
+            mt_rand(0, 0xFFFF),
+            mt_rand(0, 0x0FFF) | 0x4000,
+            mt_rand(0, 0x3FFF) | 0x8000,
+            mt_rand(0, 0xFFFF),
+            mt_rand(0, 0xFFFF),
+            mt_rand(0, 0xFFFF)
+        );
+    }
+
+    /**
+     * Generate a UUID Short for a new server.
+     */
+    public static function generateUuidShort(): string
+    {
+        return sprintf('%08x', mt_rand(0, 0xFFFFFFFF));
+    }
+
+    /**
+     * Reset server statuses for a node after the daemon (re)booted.
+     *
+     * Runtime states are cleared (the daemon reports fresh ones right after), but an install that
+     * was still running when the daemon went away can never complete, so it is marked as
+     * install_failed. Servers that already failed to install or are suspended keep their status.
+     *
+     * @return bool True if successful, false otherwise
+     */
+    public static function resetAllServerStatuses(int $nodeId): bool
+    {
+        try {
+            $pdo = Database::getPdoConnection();
+            $preserved = array_merge(self::INSTALL_FAILED_STATUSES, ['suspended']);
+            $placeholders = [];
+            foreach ($preserved as $i => $status) {
+                $placeholders[] = ':preserved_' . $i;
+            }
+
+            $stmt = $pdo->prepare(
+                'UPDATE ' . self::$table . ' SET `status` = CASE WHEN `status` = :installing THEN :install_failed ELSE NULL END'
+                . ' WHERE node_id = :node_id AND (`status` IS NULL OR `status` NOT IN (' . implode(', ', $placeholders) . '))'
+            );
+            $stmt->bindValue(':installing', self::STATUS_INSTALLING, \PDO::PARAM_STR);
+            $stmt->bindValue(':install_failed', self::STATUS_INSTALL_FAILED, \PDO::PARAM_STR);
+            $stmt->bindValue(':node_id', $nodeId, \PDO::PARAM_INT);
+            foreach ($preserved as $i => $status) {
+                $stmt->bindValue(':preserved_' . $i, $status, \PDO::PARAM_STR);
+            }
+
+            return $stmt->execute();
+        } catch (\Exception $e) {
+            App::getInstance(true)->getLogger()->error('Failed to reset server statuses: ' . $e->getMessage());
+
+            return false;
+        }
+    }
+
+    /**
+     * Update a server's status.
+     *
+     * @param int $serverId The server ID
+     * @param string|null $status The new status
+     *
+     * @return bool True if successful, false otherwise
+     */
+    public static function updateServerStatus(int $serverId, ?string $status): bool
+    {
+        try {
+            $pdo = Database::getPdoConnection();
+            $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET `status` = :status WHERE id = :server_id');
+            $stmt->bindValue(':status', $status, \PDO::PARAM_STR);
+            $stmt->bindValue(':server_id', $serverId, \PDO::PARAM_INT);
+
+            return $stmt->execute();
+        } catch (\Exception $e) {
+            App::getInstance(true)->getLogger()->error('Failed to update server status: ' . $e->getMessage());
+
+            return false;
+        }
+    }
+
+    /**
+     * Mark a server as installing after a reinstall was accepted by the daemon.
+     *
+     * The update is skipped when the daemon already reported the install result after $since
+     * (installed_at is written by the install callback), so a fast install cannot be overwritten.
+     *
+     * @param int $serverId The server ID
+     * @param \DateTimeImmutable $since When the reinstall request was sent
+     *
+     * @return bool True if successful, false otherwise
+     */
+    public static function markInstalling(int $serverId, \DateTimeImmutable $since): bool
+    {
+        try {
+            $pdo = Database::getPdoConnection();
+            $stmt = $pdo->prepare(
+                'UPDATE ' . self::$table . ' SET `status` = :status'
+                . ' WHERE id = :server_id AND (`status` IS NULL OR `status` <> :suspended)'
+                . ' AND (`installed_at` IS NULL OR `installed_at` < :since)'
+            );
+            $stmt->bindValue(':status', self::STATUS_INSTALLING, \PDO::PARAM_STR);
+            $stmt->bindValue(':suspended', 'suspended', \PDO::PARAM_STR);
+            $stmt->bindValue(':since', $since->format('Y-m-d H:i:s'), \PDO::PARAM_STR);
+            $stmt->bindValue(':server_id', $serverId, \PDO::PARAM_INT);
+
+            return $stmt->execute();
+        } catch (\Exception $e) {
+            App::getInstance(true)->getLogger()->error('Failed to mark server as installing: ' . $e->getMessage());
+
+            return false;
+        }
+    }
+
+    /**
+     * Update a server's installation status and timestamp.
+     *
+     * @param int $serverId The server ID
+     * @param string $status The new status
+     * @param \DateTimeImmutable|null $installedAt The installation timestamp (optional)
+     *
+     * @return bool True if successful, false otherwise
+     */
+    public static function updateServerInstallationStatus(int $serverId, string $status, ?\DateTimeImmutable $installedAt = null): bool
+    {
+        try {
+            $pdo = Database::getPdoConnection();
+            $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET `status` = :status, `installed_at` = :installed_at WHERE id = :server_id');
+            $stmt->bindValue(':status', $status, \PDO::PARAM_STR);
+
+            // Use provided timestamp or current time
+            $timestamp = $installedAt ? $installedAt->format('Y-m-d H:i:s') : date('Y-m-d H:i:s');
+            $stmt->bindValue(':installed_at', $timestamp, \PDO::PARAM_STR);
+            $stmt->bindValue(':server_id', $serverId, \PDO::PARAM_INT);
+
+            return $stmt->execute();
+        } catch (\Exception $e) {
+            App::getInstance(true)->getLogger()->error('Failed to update server installation status: ' . $e->getMessage());
+
+            return false;
+        }
+    }
+
+    /**
+     * Get the count of servers based on conditions.
+     */
+    public static function count(array $conditions): int
+    {
+        if (Database::unknownColumns(self::$table, $conditions) !== []) {
+            return 0;
+        }
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . self::$table . ' WHERE ' . implode(' AND ', array_map(fn ($k) => "`$k` = :$k", array_keys($conditions))));
+        $stmt->execute($conditions);
+
+        return (int) $stmt->fetchColumn();
+    }
+
+    /** @return array{list<string>, array<string, int|string>} */
+    private static function serverListConditions(
+        string $search,
+        ?int $ownerId,
+        ?int $excludeOwnerId,
+        ?int $nodeId,
+        ?int $realmId,
+        ?int $spellId,
+        ?int $serverId,
+        ?string $uuid,
+        ?string $uuidShort,
+        ?string $externalId,
+        ?string $status,
+        ?int $locationId,
+        ?array $allowedNodeIds = null,
+        ?bool $isSystem = null,
+    ): array {
         $where = [];
         $params = [];
 
         if ($search !== '') {
-            $where[] = '(name LIKE :search OR description LIKE :search)';
-            $params['search'] = '%' . $search . '%';
+            $where[] = '(name LIKE :search OR description LIKE :search_description)';
+            $params['search'] = $params['search_description'] = '%' . $search . '%';
         }
 
         if ($ownerId !== null) {
@@ -798,8 +1121,13 @@ class Server
         }
 
         if ($excludeOwnerId !== null) {
-            $where[] = 'owner_id != :exclude_owner_id';
+            // System servers have no owner (NULL) and are not "owned by" the excluded user either.
+            $where[] = '(owner_id IS NULL OR owner_id != :exclude_owner_id)';
             $params['exclude_owner_id'] = $excludeOwnerId;
+        }
+
+        if ($isSystem !== null) {
+            $where[] = $isSystem ? 'is_system = 1' : 'is_system = 0';
         }
 
         if ($nodeId !== null) {
@@ -842,141 +1170,27 @@ class Server
             $params['status'] = $status;
         }
 
-        if (!empty($where)) {
-            $sql .= ' WHERE ' . implode(' AND ', $where);
+        if ($locationId !== null) {
+            $where[] = 'node_id IN (SELECT id FROM featherpanel_nodes WHERE location_id = :location_id)';
+            $params['location_id'] = $locationId;
         }
 
-        $stmt = $pdo->prepare($sql);
-        if (!empty($params)) {
-            $stmt->execute($params);
-        } else {
-            $stmt->execute();
+        if ($allowedNodeIds !== null) {
+            $allowedNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedNodeIds === []) {
+                $where[] = '1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedNodeIds as $index => $nodeId) {
+                    $key = 'allowed_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $where[] = 'node_id IN (' . implode(',', $holders) . ')';
+            }
         }
 
-        return (int) $stmt->fetchColumn();
-    }
-
-    /**
-     * Get table columns.
-     */
-    public static function getColumns(): array
-    {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('SHOW COLUMNS FROM ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
-    }
-
-    /**
-     * Generate a UUID for a new server.
-     */
-    public static function generateUuid(): string
-    {
-        return sprintf(
-            '%04x%04x-%04x-%04x-%04x-%04x%04x%04x',
-            mt_rand(0, 0xFFFF),
-            mt_rand(0, 0xFFFF),
-            mt_rand(0, 0xFFFF),
-            mt_rand(0, 0x0FFF) | 0x4000,
-            mt_rand(0, 0x3FFF) | 0x8000,
-            mt_rand(0, 0xFFFF),
-            mt_rand(0, 0xFFFF),
-            mt_rand(0, 0xFFFF)
-        );
-    }
-
-    /**
-     * Generate a UUID Short for a new server.
-     */
-    public static function generateUuidShort(): string
-    {
-        return sprintf('%08x', mt_rand(0, 0xFFFFFFFF));
-    }
-
-    /**
-     * Reset all server statuses to null.
-     *
-     * @return bool True if successful, false otherwise
-     */
-    public static function resetAllServerStatuses(int $nodeId): bool
-    {
-        try {
-            $pdo = Database::getPdoConnection();
-            $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET `status` = NULL WHERE node_id = :node_id');
-            $stmt->bindValue(':node_id', $nodeId, \PDO::PARAM_INT);
-
-            return $stmt->execute();
-        } catch (\Exception $e) {
-            App::getInstance(true)->getLogger()->error('Failed to reset server statuses: ' . $e->getMessage());
-
-            return false;
-        }
-    }
-
-    /**
-     * Update a server's status.
-     *
-     * @param int $serverId The server ID
-     * @param string|null $status The new status
-     *
-     * @return bool True if successful, false otherwise
-     */
-    public static function updateServerStatus(int $serverId, ?string $status): bool
-    {
-        try {
-            $pdo = Database::getPdoConnection();
-            $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET `status` = :status WHERE id = :server_id');
-            $stmt->bindValue(':status', $status, \PDO::PARAM_STR);
-            $stmt->bindValue(':server_id', $serverId, \PDO::PARAM_INT);
-
-            return $stmt->execute();
-        } catch (\Exception $e) {
-            App::getInstance(true)->getLogger()->error('Failed to update server status: ' . $e->getMessage());
-
-            return false;
-        }
-    }
-
-    /**
-     * Update a server's installation status and timestamp.
-     *
-     * @param int $serverId The server ID
-     * @param string $status The new status
-     * @param \DateTimeImmutable|null $installedAt The installation timestamp (optional)
-     *
-     * @return bool True if successful, false otherwise
-     */
-    public static function updateServerInstallationStatus(int $serverId, string $status, ?\DateTimeImmutable $installedAt = null): bool
-    {
-        try {
-            $pdo = Database::getPdoConnection();
-            $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET `status` = :status, `installed_at` = :installed_at WHERE id = :server_id');
-            $stmt->bindValue(':status', $status, \PDO::PARAM_STR);
-
-            // Use provided timestamp or current time
-            $timestamp = $installedAt ? $installedAt->format('Y-m-d H:i:s') : date('Y-m-d H:i:s');
-            $stmt->bindValue(':installed_at', $timestamp, \PDO::PARAM_STR);
-            $stmt->bindValue(':server_id', $serverId, \PDO::PARAM_INT);
-
-            return $stmt->execute();
-        } catch (\Exception $e) {
-            App::getInstance(true)->getLogger()->error('Failed to update server installation status: ' . $e->getMessage());
-
-            return false;
-        }
-    }
-
-    /**
-     * Get the count of servers based on conditions.
-     */
-    public static function count(array $conditions): int
-    {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . self::$table . ' WHERE ' . implode(' AND ', array_map(fn ($k) => "$k = :$k", array_keys($conditions))));
-        $stmt->execute($conditions);
-
-        return (int) $stmt->fetchColumn();
+        return [$where, $params];
     }
 
     /**

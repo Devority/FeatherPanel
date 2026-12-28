@@ -24,7 +24,9 @@ use App\Helpers\DemoGuard;
 use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
 use App\Config\ConfigInterface;
+use App\Helpers\ServerBandwidth;
 use App\Telemetry\UmamiTelemetry;
+use App\Mail\MailTemplateRenderer;
 use App\CloudFlare\CloudFlareRealIP;
 use App\Telemetry\UmamiTelemetryState;
 use App\Plugins\Events\Events\SettingsEvent;
@@ -147,10 +149,64 @@ use Symfony\Component\HttpFoundation\Response;
 ),]
 class SettingsController
 {
+    /** Whole-number bandwidth settings and their allowed range. */
+    private const SERVER_BANDWIDTH_RANGES = [
+        ConfigInterface::SERVER_BANDWIDTH_QUOTA_GB => [0, ServerBandwidth::MAX_QUOTA_GB],
+        ConfigInterface::SERVER_BANDWIDTH_THROTTLE_MBIT => [1, ServerBandwidth::MAX_MBIT],
+        ConfigInterface::SERVER_BANDWIDTH_RATE_LIMIT_MBIT => [0, ServerBandwidth::MAX_MBIT],
+        ConfigInterface::SERVER_BANDWIDTH_WARN_PERCENT => [0, 100],
+    ];
+
+    /** Settings whose value must be one of their declared options. */
+    private const STRICT_OPTION_SETTINGS = [
+        ConfigInterface::MODULE_GAME_ENABLED,
+        ConfigInterface::SERVER_AUTO_NODE_ENABLED,
+        ConfigInterface::SERVER_AUTO_NODE_DEFAULT,
+        ConfigInterface::MODULE_WEB_ENABLED,
+        ConfigInterface::MODULE_VDS_ENABLED,
+        ConfigInterface::PTERODACTYL_IMPORTER_VISIBILITY,
+        ConfigInterface::VNC_PROXY_VIA_PANEL,
+        ConfigInterface::VNC_USE_PVE_REDIRECT,
+        ConfigInterface::VDS_GRAPHS_ENABLED,
+        ConfigInterface::VDS_GRAPHS_MAX_TIMEFRAME,
+        ConfigInterface::VDS_CONSOLE_PASTE_ENABLED,
+        ConfigInterface::VDS_CONSOLE_SCREENSHOT_ENABLED,
+        ConfigInterface::VDS_CTRL_ALT_DEL_ENABLED,
+        ConfigInterface::VDS_ISO_MODE,
+        ConfigInterface::VDS_ISO_LIBRARY_ONLY,
+        ConfigInterface::VDS_ISO_USER_UPLOAD_ENABLED,
+        ConfigInterface::VDS_ISO_USER_URL_ENABLED,
+        ConfigInterface::VDS_ISO_USER_REQUIRE_APPROVAL,
+        ConfigInterface::VDS_RESCUE_ENABLED,
+        ConfigInterface::VDS_SNAPSHOTS_ENABLED,
+        ConfigInterface::VDS_SNAPSHOTS_INCLUDE_RAM,
+        ConfigInterface::VDS_MONITOR_ENABLED,
+        ConfigInterface::VDS_NOTIFY_DOWN_ENABLED,
+        ConfigInterface::VDS_NOTIFY_HIGH_CPU_ENABLED,
+        ConfigInterface::VDS_NOTIFY_BACKUP_FAILED_ENABLED,
+        ConfigInterface::VDS_FIREWALL_ENABLED,
+        ConfigInterface::VDS_FIREWALL_ALLOW_POLICY,
+        ConfigInterface::VDS_SCHEDULES_ENABLED,
+        ConfigInterface::VDS_SCHEDULES_ALLOW_HOURLY,
+        ConfigInterface::VDS_REAUTH_MODE,
+        ConfigInterface::VDS_BANDWIDTH_ENABLED,
+        ConfigInterface::VDS_BANDWIDTH_COUNT,
+        ConfigInterface::VDS_BANDWIDTH_ACTION,
+        ConfigInterface::SERVER_BANDWIDTH_ENABLED,
+        ConfigInterface::SERVER_BANDWIDTH_PERIOD,
+        ConfigInterface::SERVER_BANDWIDTH_COUNT,
+        ConfigInterface::SERVER_BANDWIDTH_ACTION,
+        ConfigInterface::VDS_SUSPEND_SHOW_REASON,
+        ConfigInterface::VDS_EXPIRY_STOP_VM,
+        ConfigInterface::VDS_PLACEMENT_STRATEGY,
+        ConfigInterface::VDS_MIGRATION_ENABLED,
+    ];
+
     private $app;
     private $settings;
     private $sensitiveSettings = [
         ConfigInterface::SMTP_PASS,
+        ConfigInterface::MAIL_API_KEY,
         ConfigInterface::TURNSTILE_KEY_PRIV,
         ConfigInterface::CHATBOT_GOOGLE_AI_API_KEY,
         ConfigInterface::CHATBOT_OPENROUTER_API_KEY,
@@ -158,12 +214,14 @@ class SettingsController
         ConfigInterface::CHATBOT_GROK_API_KEY,
         ConfigInterface::CHATBOT_PERPLEXITY_API_KEY,
         ConfigInterface::DISCORD_OAUTH_CLIENT_SECRET,
+        ConfigInterface::SSO_GOOGLE_CLIENT_SECRET,
+        ConfigInterface::SSO_GITHUB_CLIENT_SECRET,
         ConfigInterface::HCAPTCHA_SECRET_KEY,
         ConfigInterface::RECAPTCHA_SECRET_KEY,
         ConfigInterface::FRIENDLY_CAPTCHA_SECRET_KEY,
-        ConfigInterface::REFORGE_CAPTCHA_SECRET_KEY,
         ConfigInterface::ABUSEIPDB_API_KEY,
         ConfigInterface::TEMP_FILES_API_TOKEN,
+        ConfigInterface::APP_PWA_VAPID_PRIVATE,
         // Add other sensitive settings here
     ];
 
@@ -181,8 +239,10 @@ class SettingsController
                 ConfigInterface::APP_TIMEZONE,
                 ConfigInterface::APP_SSO_REDIRECT_PATH,
                 ConfigInterface::APP_SSO_TOKEN_LIFETIME_MINUTES,
+                ConfigInterface::API_CLIENTS_ALLOW_PUBLIC_KEY_AUTH,
                 ConfigInterface::APP_BACKGROUND_IMAGE_URL,
                 ConfigInterface::APP_BACKGROUND_LOCK,
+                ConfigInterface::APP_SOURCE_CODE_URL,
                 ConfigInterface::APP_LOCALE_DEFAULT,
                 ConfigInterface::APP_LOCALE_LOCK,
                 ConfigInterface::APP_SERVER_SPELL_BANNER_STYLE,
@@ -205,6 +265,79 @@ class SettingsController
                 ConfigInterface::APP_BACKGROUND_IMAGE_FIT_LOCK,
                 ConfigInterface::TEMP_FILES_ENABLED,
                 ConfigInterface::TEMP_FILES_API_TOKEN,
+            ],
+        ],
+        'modules' => [
+            'name' => 'Modules',
+            'description' => 'Turn whole panel modules on or off. A disabled module disappears from sidebars, dashboard and search, and its API refuses requests.',
+            'icon' => 'boxes',
+            'settings' => [
+                ConfigInterface::MODULE_GAME_ENABLED,
+                ConfigInterface::MODULE_WEB_ENABLED,
+                ConfigInterface::MODULE_VDS_ENABLED,
+                ConfigInterface::PTERODACTYL_IMPORTER_VISIBILITY,
+            ],
+        ],
+        'vds' => [
+            'name' => 'VDS',
+            'description' => 'Virtual server (Proxmox) console, VNC, graphs, snapshots, rescue/ISO actions and monitoring notifications. Panel proxy needs async-runner and reverse-proxy /vnc-proxy* → :9100.',
+            'icon' => 'server',
+            'settings' => [
+                ConfigInterface::VNC_PROXY_VIA_PANEL,
+                ConfigInterface::VNC_USE_PVE_REDIRECT,
+                ConfigInterface::VDS_GRAPHS_ENABLED,
+                ConfigInterface::VDS_GRAPHS_MAX_TIMEFRAME,
+                ConfigInterface::VDS_CONSOLE_PASTE_ENABLED,
+                ConfigInterface::VDS_CONSOLE_PASTE_MAX_CHARS,
+                ConfigInterface::VDS_CONSOLE_SCREENSHOT_ENABLED,
+                ConfigInterface::VDS_CTRL_ALT_DEL_ENABLED,
+                ConfigInterface::VDS_ISO_MODE,
+                ConfigInterface::VDS_ISO_ALLOWED_ISOS,
+                ConfigInterface::VDS_ISO_LIBRARY_ONLY,
+                ConfigInterface::VDS_ISO_USER_UPLOAD_ENABLED,
+                ConfigInterface::VDS_ISO_USER_URL_ENABLED,
+                ConfigInterface::VDS_ISO_USER_MAX_SIZE_MB,
+                ConfigInterface::VDS_ISO_USER_MAX_PER_USER,
+                ConfigInterface::VDS_ISO_USER_URL_DOMAINS,
+                ConfigInterface::VDS_ISO_USER_REQUIRE_APPROVAL,
+                ConfigInterface::VDS_RESCUE_ENABLED,
+                ConfigInterface::VDS_SNAPSHOTS_ENABLED,
+                ConfigInterface::VDS_SNAPSHOTS_DEFAULT_LIMIT,
+                ConfigInterface::VDS_SNAPSHOTS_INCLUDE_RAM,
+                ConfigInterface::VDS_MONITOR_ENABLED,
+                ConfigInterface::VDS_MONITOR_INTERVAL_MINUTES,
+                ConfigInterface::VDS_NOTIFY_DOWN_ENABLED,
+                ConfigInterface::VDS_NOTIFY_HIGH_CPU_ENABLED,
+                ConfigInterface::VDS_HIGH_CPU_THRESHOLD,
+                ConfigInterface::VDS_HIGH_CPU_DURATION_MINUTES,
+                ConfigInterface::VDS_NOTIFY_BACKUP_FAILED_ENABLED,
+                ConfigInterface::VDS_NOTIFY_COOLDOWN_HOURS,
+                ConfigInterface::VDS_SUSPEND_SHOW_REASON,
+                ConfigInterface::VDS_SUSPEND_MESSAGE,
+                ConfigInterface::VDS_EXPIRY_WARN_DAYS,
+                ConfigInterface::VDS_EXPIRY_STOP_VM,
+                ConfigInterface::VDS_PLACEMENT_STRATEGY,
+                ConfigInterface::VDS_PLACEMENT_OVERCOMMIT_PERCENT,
+                ConfigInterface::VDS_MIGRATION_ENABLED,
+                ConfigInterface::VDS_CONSOLE_BRAND_NAME,
+                ConfigInterface::VDS_CONSOLE_BRAND_LOGO,
+                ConfigInterface::VDS_REAUTH_MODE,
+                ConfigInterface::VDS_REAUTH_ACTIONS,
+                ConfigInterface::VDS_BANDWIDTH_ENABLED,
+                ConfigInterface::VDS_BANDWIDTH_LIMIT_GB,
+                ConfigInterface::VDS_BANDWIDTH_COUNT,
+                ConfigInterface::VDS_BANDWIDTH_ACTION,
+                ConfigInterface::VDS_BANDWIDTH_THROTTLE_MBIT,
+                ConfigInterface::VDS_BANDWIDTH_WARN_PERCENT,
+                ConfigInterface::VDS_FIREWALL_ENABLED,
+                ConfigInterface::VDS_FIREWALL_MAX_RULES,
+                ConfigInterface::VDS_FIREWALL_ALLOW_POLICY,
+                ConfigInterface::VDS_FIREWALL_PRESETS,
+                ConfigInterface::VDS_SCHEDULES_ENABLED,
+                ConfigInterface::VDS_SCHEDULES_MAX_PER_VDS,
+                ConfigInterface::VDS_SCHEDULES_ACTIONS,
+                ConfigInterface::VDS_SCHEDULES_ALLOW_HOURLY,
+                ConfigInterface::VDS_SCHEDULES_MAX_KEEP,
             ],
         ],
         'links' => [
@@ -241,6 +374,8 @@ class SettingsController
                 ConfigInterface::AUTH_SSO_SUBHEADLINE,
                 ConfigInterface::AUTH_SHOW_MARKETING_PANEL,
                 ConfigInterface::AUTH_ASIDE_IMAGE_URL,
+                ConfigInterface::AUTH_TEMPLATE,
+                ConfigInterface::AUTH_VISUAL_PRESET,
                 ConfigInterface::AUTH_SHOW_QR_LOGIN,
                 ConfigInterface::AUTH_FORM_DENSITY,
                 ConfigInterface::AUTH_SECONDARY_LAYOUT,
@@ -249,6 +384,7 @@ class SettingsController
                 ConfigInterface::LOGIN_DEFAULT_METHOD,
                 ConfigInterface::LOGIN_METHODS_ORDER,
                 ConfigInterface::LOGIN_HIDDEN_METHODS,
+                ConfigInterface::OIDC_ALLOW_UNVERIFIED_ID_TOKEN,
             ],
         ],
         'telemetry' => [
@@ -276,13 +412,6 @@ class SettingsController
                 ConfigInterface::RECAPTCHA_V3_ACTION,
                 ConfigInterface::FRIENDLY_CAPTCHA_SITE_KEY,
                 ConfigInterface::FRIENDLY_CAPTCHA_SECRET_KEY,
-                ConfigInterface::REFORGE_CAPTCHA_SITE_KEY,
-                ConfigInterface::REFORGE_CAPTCHA_SECRET_KEY,
-                ConfigInterface::REFORGE_CAPTCHA_WIDGET_TYPE,
-                ConfigInterface::REFORGE_CAPTCHA_THEME,
-                ConfigInterface::REFORGE_CAPTCHA_SIZE,
-                ConfigInterface::REFORGE_CAPTCHA_LANG,
-                ConfigInterface::REFORGE_CAPTCHA_MIN_SCORE,
                 ConfigInterface::REGISTRATION_ENABLED,
 
                 ConfigInterface::REGISTRATION_REQUIRE_EMAIL_VERIFICATION,
@@ -317,12 +446,17 @@ class SettingsController
             'icon' => 'mail',
             'settings' => [
                 ConfigInterface::SMTP_ENABLED,
+                ConfigInterface::MAIL_PROVIDER_PRESET,
+                ConfigInterface::MAIL_TRANSPORT,
+                ConfigInterface::SMTP_FROM,
                 ConfigInterface::SMTP_HOST,
                 ConfigInterface::SMTP_PORT,
                 ConfigInterface::SMTP_USER,
                 ConfigInterface::SMTP_PASS,
-                ConfigInterface::SMTP_FROM,
                 ConfigInterface::SMTP_ENCRYPTION,
+                ConfigInterface::MAIL_API_KEY,
+                ConfigInterface::MAIL_API_DOMAIN,
+                ConfigInterface::MAIL_API_REGION,
             ],
         ],
         'status_page' => [
@@ -331,6 +465,8 @@ class SettingsController
             'icon' => 'activity',
             'settings' => [
                 ConfigInterface::STATUS_PAGE_ENABLED,
+                ConfigInterface::MAINTENANCE_MODE_ENABLED,
+                ConfigInterface::MAINTENANCE_MODE_MESSAGE,
                 ConfigInterface::STATUS_PAGE_PUBLIC_ENABLED,
                 ConfigInterface::STATUS_PAGE_SHOW_NODE_STATUS,
                 ConfigInterface::STATUS_PAGE_SHOW_LOAD_USAGE,
@@ -340,6 +476,10 @@ class SettingsController
                 ConfigInterface::STATUS_PAGE_SHOW_RAW_VALUES,
                 ConfigInterface::STATUS_PAGE_SHOW_PLAYER_COUNT,
                 ConfigInterface::STATUS_PAGE_SERVERS_VISIBLE_BY_DEFAULT,
+                ConfigInterface::STATUS_PAGE_SHOW_WEB_NODES,
+                ConfigInterface::STATUS_PAGE_SHOW_VDS_NODES,
+                ConfigInterface::STATUS_PAGE_SHOW_INCIDENTS,
+                ConfigInterface::STATUS_PAGE_SHOW_MAP,
             ],
         ],
         'knowledgebase' => [
@@ -357,12 +497,21 @@ class SettingsController
         ],
         'oauth' => [
             'name' => 'OAuth',
-            'description' => 'Discord OAuth configuration. For OIDC/SSO use Admin → OIDC / SSO Providers.',
+            'description' => 'Discord, Google and GitHub sign-in, plus shared SSO rules. For OIDC/SSO use Admin → OIDC / SSO Providers.',
             'icon' => 'shield',
             'settings' => [
                 ConfigInterface::DISCORD_OAUTH_ENABLED,
                 ConfigInterface::DISCORD_OAUTH_CLIENT_ID,
                 ConfigInterface::DISCORD_OAUTH_CLIENT_SECRET,
+                ConfigInterface::SSO_GOOGLE_ENABLED,
+                ConfigInterface::SSO_GOOGLE_CLIENT_ID,
+                ConfigInterface::SSO_GOOGLE_CLIENT_SECRET,
+                ConfigInterface::SSO_GITHUB_ENABLED,
+                ConfigInterface::SSO_GITHUB_CLIENT_ID,
+                ConfigInterface::SSO_GITHUB_CLIENT_SECRET,
+                ConfigInterface::SSO_ALLOWED_EMAIL_DOMAINS,
+                ConfigInterface::SSO_ALLOW_REGISTRATION,
+                ConfigInterface::SSO_AUTO_LINK_VERIFIED_EMAIL,
             ],
         ],
         'servers' => [
@@ -381,22 +530,47 @@ class SettingsController
                 ConfigInterface::SERVER_BACKUP_RETENTION_MODE,
                 ConfigInterface::SERVER_ALLOW_USER_BACKUP_POLICY_EDIT,
                 ConfigInterface::SERVER_ALLOW_ALLOCATION_SELECT,
+                ConfigInterface::SERVER_AUTO_NODE_ENABLED,
+                ConfigInterface::SERVER_AUTO_NODE_DEFAULT,
+                ConfigInterface::SERVER_AUTO_NODE_METRICS_MAX_AGE,
                 ConfigInterface::SERVER_ALLOW_USER_MADE_FIREWALL,
                 ConfigInterface::SERVER_ALLOW_USER_MADE_PROXY,
                 ConfigInterface::SERVER_PROXY_MAX_PER_SERVER,
+                ConfigInterface::SERVER_UPLOAD_CHUNK_SIZE_MB,
                 ConfigInterface::SERVER_ALLOW_CROSS_REALM_SPELL_CHANGE,
                 ConfigInterface::SERVER_ALLOW_USER_SERVER_DELETION,
                 ConfigInterface::SERVER_ALLOW_USER_MADE_IMPORT,
                 ConfigInterface::SERVER_ALLOW_USER_MADE_FASTDL,
                 ConfigInterface::SERVER_ALLOW_USER_MADE_SUBDOMAINS,
+                ConfigInterface::SERVER_REQUIRE_SUBDOMAIN,
                 ConfigInterface::SERVER_AUTO_START_ON_NODE_RECONNECT,
                 ConfigInterface::SERVER_AUTO_START_STAGGER_SECONDS,
                 ConfigInterface::SERVER_AUTO_START_INITIAL_DELAY_SECONDS,
                 ConfigInterface::SERVER_ALLOW_USER_AUTO_START,
                 ConfigInterface::SERVER_HIDE_IPS,
+                ConfigInterface::NODE_VIEWER_ENABLED,
+                ConfigInterface::NODE_DAEMON_HEALTH_ENABLED,
+                ConfigInterface::NODE_DIAGNOSTICS_ENABLED,
+                ConfigInterface::NODE_SYSTEM_LOGS_ENABLED,
+                ConfigInterface::SERVER_DATABASE_BROWSER_ENABLED,
+                ConfigInterface::SERVER_FILE_HISTORY_ENABLED,
+                ConfigInterface::SERVER_FILE_COLLABORATION_ENABLED,
+                ConfigInterface::USER_NODE_VIEWER_ENABLED,
+                ConfigInterface::SERVER_COMMAND_SNIPPETS_ENABLED,
+                ConfigInterface::SERVER_CRASH_HISTORY_ENABLED,
+                ConfigInterface::TEAMS_ENABLED,
+                ConfigInterface::SERVER_GROUPS_ENABLED,
                 ConfigInterface::FILE_TRASH_ENABLED,
                 ConfigInterface::FILE_TRASH_MAX_SIZE_MB,
                 ConfigInterface::FILE_TRASH_RETENTION_DAYS,
+                ConfigInterface::SERVER_BANDWIDTH_ENABLED,
+                ConfigInterface::SERVER_BANDWIDTH_QUOTA_GB,
+                ConfigInterface::SERVER_BANDWIDTH_PERIOD,
+                ConfigInterface::SERVER_BANDWIDTH_COUNT,
+                ConfigInterface::SERVER_BANDWIDTH_ACTION,
+                ConfigInterface::SERVER_BANDWIDTH_THROTTLE_MBIT,
+                ConfigInterface::SERVER_BANDWIDTH_RATE_LIMIT_MBIT,
+                ConfigInterface::SERVER_BANDWIDTH_WARN_PERCENT,
             ],
         ],
         'chatbot' => [
@@ -405,6 +579,7 @@ class SettingsController
             'icon' => 'bot',
             'settings' => [
                 ConfigInterface::CHATBOT_ENABLED,
+                ConfigInterface::CHATBOT_EDITOR_HELPER_ENABLED,
                 ConfigInterface::CHATBOT_AI_PROVIDER,
                 ConfigInterface::CHATBOT_TEMPERATURE,
                 ConfigInterface::CHATBOT_MAX_TOKENS,
@@ -458,6 +633,9 @@ class SettingsController
                 ConfigInterface::APP_PWA_DESCRIPTION,
                 ConfigInterface::APP_PWA_THEME_COLOR,
                 ConfigInterface::APP_PWA_BG_COLOR,
+                ConfigInterface::APP_PWA_PUSH_ENABLED,
+                ConfigInterface::APP_PWA_VAPID_SUBJECT,
+                ConfigInterface::APP_PWA_VAPID_PUBLIC,
             ],
         ],
         'other' => [
@@ -476,7 +654,809 @@ class SettingsController
     public function __construct()
     {
         $this->app = App::getInstance(true);
+        $this->settingsCategories[\App\Services\Storage\StorageSettings::CATEGORY] = \App\Services\Storage\StorageSettings::category();
+        $this->sensitiveSettings = array_merge($this->sensitiveSettings, \App\Services\Storage\StorageSettings::SENSITIVE);
         $this->settings = [
+            ConfigInterface::MODULE_GAME_ENABLED => [
+                'name' => ConfigInterface::MODULE_GAME_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::MODULE_GAME_ENABLED,
+                        'true',
+                    ),
+                'description' => 'Game servers module (Wings nodes, servers, spells and realms)',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'modules',
+            ],
+            ConfigInterface::MODULE_WEB_ENABLED => [
+                'name' => ConfigInterface::MODULE_WEB_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::MODULE_WEB_ENABLED,
+                        'true',
+                    ),
+                'description' => 'Web hosting module (WebSpaces, web nodes, mail and DNS hosts)',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'modules',
+            ],
+            ConfigInterface::MODULE_VDS_ENABLED => [
+                'name' => ConfigInterface::MODULE_VDS_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::MODULE_VDS_ENABLED,
+                        'true',
+                    ),
+                'description' => 'VDS module (virtual servers on Proxmox)',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'modules',
+            ],
+            ConfigInterface::VNC_PROXY_VIA_PANEL => [
+                'name' => ConfigInterface::VNC_PROXY_VIA_PANEL,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::VNC_PROXY_VIA_PANEL,
+                        'false',
+                    ),
+                'description' => 'Proxy VNC through the panel (wss://panel/vnc-proxy/{token}). Requires async-runner and reverse-proxy forwarding /vnc-proxy* to it. Hides Proxmox from the browser.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VNC_USE_PVE_REDIRECT => [
+                'name' => ConfigInterface::VNC_USE_PVE_REDIRECT,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::VNC_USE_PVE_REDIRECT,
+                        'false',
+                    ),
+                'description' => 'Open Proxmox noVNC in a new tab (creates a short-lived PVE console user). Takes priority over the panel VNC proxy when enabled.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_GRAPHS_ENABLED => [
+                'name' => ConfigInterface::VDS_GRAPHS_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_GRAPHS_ENABLED, 'true'),
+                'description' => 'Show resource history graphs (Proxmox RRD data) on the VDS console.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_GRAPHS_MAX_TIMEFRAME => [
+                'name' => ConfigInterface::VDS_GRAPHS_MAX_TIMEFRAME,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_GRAPHS_MAX_TIMEFRAME, 'week'),
+                'description' => 'Longest time range users can pick in the VDS resource graphs.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'week',
+                'validation' => 'required|string|in:hour,day,week,month,year',
+                'options' => ['hour', 'day', 'week', 'month', 'year'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_CONSOLE_PASTE_ENABLED => [
+                'name' => ConfigInterface::VDS_CONSOLE_PASTE_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_CONSOLE_PASTE_ENABLED, 'true'),
+                'description' => 'Allow typing text and pasting the clipboard into the VDS console (sent as key presses over VNC).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_CONSOLE_PASTE_MAX_CHARS => [
+                'name' => ConfigInterface::VDS_CONSOLE_PASTE_MAX_CHARS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_CONSOLE_PASTE_MAX_CHARS, '2000'),
+                'description' => 'Maximum number of characters a single paste may send to the VDS console.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '2000',
+                'validation' => 'required|integer|min:1|max:20000',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_CONSOLE_SCREENSHOT_ENABLED => [
+                'name' => ConfigInterface::VDS_CONSOLE_SCREENSHOT_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_CONSOLE_SCREENSHOT_ENABLED, 'true'),
+                'description' => 'Show the screenshot button on the VDS console (captured in the browser as PNG).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_CTRL_ALT_DEL_ENABLED => [
+                'name' => ConfigInterface::VDS_CTRL_ALT_DEL_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_CTRL_ALT_DEL_ENABLED, 'true'),
+                'description' => 'Allow sending Ctrl+Alt+Del from the VDS console actions menu.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_MODE => [
+                'name' => ConfigInterface::VDS_ISO_MODE,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_MODE, 'provider'),
+                'description' => 'Who can supply ISOs for VDS users: provider = only ISOs from the admin library / allowed storages, provider_user = users may also upload or download their own ISOs, disabled = no ISO mounting for users. Can be overridden per VDS.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'provider',
+                'validation' => 'required|string|in:provider,provider_user,disabled',
+                'options' => ['provider', 'provider_user', 'disabled'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_ALLOWED_STORAGES => [
+                'name' => ConfigInterface::VDS_ISO_ALLOWED_STORAGES,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_ALLOWED_STORAGES, ''),
+                'description' => 'Comma separated Proxmox storages users may pick ISOs from. Empty = every storage with ISO content.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:1024',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_ALLOWED_ISOS => [
+                'name' => ConfigInterface::VDS_ISO_ALLOWED_ISOS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_ALLOWED_ISOS, ''),
+                'description' => 'Comma or newline separated ISO file names or volids (wildcards * allowed) users may mount. Empty = all ISOs on the allowed storages.',
+                'type' => 'textarea',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:8192',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_FIREWALL_ENABLED => [
+                'name' => ConfigInterface::VDS_FIREWALL_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_FIREWALL_ENABLED, 'false'),
+                'description' => 'Let VDS users manage their own Proxmox VM firewall (rules, presets, inbound policy). Requires the Proxmox datacenter firewall to be enabled. Off by default.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_FIREWALL_MAX_RULES => [
+                'name' => ConfigInterface::VDS_FIREWALL_MAX_RULES,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_FIREWALL_MAX_RULES, '50'),
+                'description' => 'Maximum firewall rules per VDS.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '50',
+                'validation' => 'required|integer|min:1|max:500',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_FIREWALL_ALLOW_POLICY => [
+                'name' => ConfigInterface::VDS_FIREWALL_ALLOW_POLICY,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_FIREWALL_ALLOW_POLICY, 'true'),
+                'description' => 'Allow users to change the default inbound policy (ACCEPT / DROP / REJECT) of their VDS firewall.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_FIREWALL_PRESETS => [
+                'name' => ConfigInterface::VDS_FIREWALL_PRESETS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_FIREWALL_PRESETS, 'ssh,web,rdp,mail,dns,ping'),
+                'description' => 'Comma separated rule presets offered to users: ssh, web, rdp, mail, dns, ping, ftp, mysql, minecraft. Empty = no presets.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'ssh,web,rdp,mail,dns,ping',
+                'validation' => 'nullable|string|max:500',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SCHEDULES_ENABLED => [
+                'name' => ConfigInterface::VDS_SCHEDULES_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SCHEDULES_ENABLED, 'true'),
+                'description' => 'Let VDS users create scheduled tasks (auto reboot, auto snapshot with rotation) executed by the panel cron.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SCHEDULES_MAX_PER_VDS => [
+                'name' => ConfigInterface::VDS_SCHEDULES_MAX_PER_VDS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SCHEDULES_MAX_PER_VDS, '5'),
+                'description' => 'Maximum scheduled tasks per VDS.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '5',
+                'validation' => 'required|integer|min:0|max:50',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SCHEDULES_ACTIONS => [
+                'name' => ConfigInterface::VDS_SCHEDULES_ACTIONS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SCHEDULES_ACTIONS, 'reboot,snapshot'),
+                'description' => 'Comma separated schedule actions users may pick: reboot, snapshot.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'reboot,snapshot',
+                'validation' => 'nullable|string|max:200',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SCHEDULES_ALLOW_HOURLY => [
+                'name' => ConfigInterface::VDS_SCHEDULES_ALLOW_HOURLY,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SCHEDULES_ALLOW_HOURLY, 'false'),
+                'description' => 'Allow hourly schedules (otherwise only daily and weekly).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SCHEDULES_MAX_KEEP => [
+                'name' => ConfigInterface::VDS_SCHEDULES_MAX_KEEP,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SCHEDULES_MAX_KEEP, '5'),
+                'description' => 'Maximum automatic snapshots a snapshot schedule may keep (still limited by the VDS snapshot limit).',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '5',
+                'validation' => 'required|integer|min:1|max:50',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_REAUTH_MODE => [
+                'name' => ConfigInterface::VDS_REAUTH_MODE,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_REAUTH_MODE, 'off'),
+                'description' => 'Ask users to re-confirm dangerous VDS actions: off, password = account password, 2fa_or_password = 2FA code when the user has 2FA enabled, otherwise the password.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'off',
+                'validation' => 'required|string|in:off,password,2fa_or_password',
+                'options' => ['off', 'password', '2fa_or_password'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_REAUTH_ACTIONS => [
+                'name' => ConfigInterface::VDS_REAUTH_ACTIONS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_REAUTH_ACTIONS, 'reinstall,rollback,restore'),
+                'description' => 'Comma separated actions that need re-confirmation: reinstall, rollback (snapshot), restore (backup), firewall_policy.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'reinstall,rollback,restore',
+                'validation' => 'nullable|string|max:200',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_ENABLED => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_ENABLED, 'true'),
+                'description' => 'Collect the daily network traffic of game servers from FeatherWings (every 15 minutes) and show it to admins and server owners. Quotas and speed limits below are sent to Wings either way; nodes need a FeatherWings version with bandwidth support.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_QUOTA_GB => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_QUOTA_GB,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_QUOTA_GB, '0'),
+                'description' => 'Default transfer quota per server and period in GB. 0 = unlimited. Can be overridden per server.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '0',
+                'validation' => 'required|integer|min:0|max:10000000',
+                'options' => [],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_PERIOD => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_PERIOD,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_PERIOD, 'month'),
+                'description' => 'Quota period: calendar month or day (both in UTC). The quota resets when the next period starts.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'month',
+                'validation' => 'required|string|in:month,day',
+                'options' => ['month', 'day'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_COUNT => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_COUNT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_COUNT, 'both'),
+                'description' => 'Which traffic counts towards the quota: both directions, outbound only (sent by the server) or inbound only.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'both',
+                'validation' => 'required|string|in:both,out,in',
+                'options' => ['both', 'out', 'in'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_ACTION => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_ACTION,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_ACTION, 'notify'),
+                'description' => 'What happens when a server uses up its quota: notify the owner, throttle it to the speed below, or stop it (it cannot start again until the next period). Throttle and stop end automatically when the next period starts.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'notify',
+                'validation' => 'required|string|in:notify,throttle,stop',
+                'options' => ['notify', 'throttle', 'stop'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_THROTTLE_MBIT => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_THROTTLE_MBIT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_THROTTLE_MBIT, '10'),
+                'description' => 'Network speed (Mbit/s, each direction) applied by the throttle action. Needs tc, ip and nsenter on the node.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '10',
+                'validation' => 'required|integer|min:1|max:100000',
+                'options' => [],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_RATE_LIMIT_MBIT => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_RATE_LIMIT_MBIT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_RATE_LIMIT_MBIT, '0'),
+                'description' => 'Default permanent speed limit per server in Mbit/s, each direction. 0 = none. Can be overridden per server. Needs tc, ip and nsenter on the node.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '0',
+                'validation' => 'required|integer|min:0|max:100000',
+                'options' => [],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_BANDWIDTH_WARN_PERCENT => [
+                'name' => ConfigInterface::SERVER_BANDWIDTH_WARN_PERCENT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SERVER_BANDWIDTH_WARN_PERCENT, '80'),
+                'description' => 'Notify the server owner when this percentage of the quota is used. 0 = no early warning.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '80',
+                'validation' => 'required|integer|min:0|max:100',
+                'options' => [],
+                'category' => 'servers',
+            ],
+            ConfigInterface::VDS_BANDWIDTH_ENABLED => [
+                'name' => ConfigInterface::VDS_BANDWIDTH_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_BANDWIDTH_ENABLED, 'true'),
+                'description' => 'Count monthly VDS traffic (sampled by the VDS monitor cron, which must be enabled).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_BANDWIDTH_LIMIT_GB => [
+                'name' => ConfigInterface::VDS_BANDWIDTH_LIMIT_GB,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_BANDWIDTH_LIMIT_GB, '0'),
+                'description' => 'Default monthly traffic limit per VDS in GB. 0 = unlimited. Can be overridden per VDS.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '0',
+                'validation' => 'required|integer|min:0|max:10000000',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_BANDWIDTH_COUNT => [
+                'name' => ConfigInterface::VDS_BANDWIDTH_COUNT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_BANDWIDTH_COUNT, 'both'),
+                'description' => 'Which traffic counts towards the limit: both directions, outbound only or inbound only.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'both',
+                'validation' => 'required|string|in:both,out,in',
+                'options' => ['both', 'out', 'in'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_BANDWIDTH_ACTION => [
+                'name' => ConfigInterface::VDS_BANDWIDTH_ACTION,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_BANDWIDTH_ACTION, 'notify'),
+                'description' => 'What happens when a VDS exceeds its monthly limit: notify only, throttle the network interfaces, or suspend the VDS. Throttle/suspend are lifted automatically when the next month starts.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'notify',
+                'validation' => 'required|string|in:notify,throttle,suspend',
+                'options' => ['notify', 'throttle', 'suspend'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_BANDWIDTH_THROTTLE_MBIT => [
+                'name' => ConfigInterface::VDS_BANDWIDTH_THROTTLE_MBIT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_BANDWIDTH_THROTTLE_MBIT, '10'),
+                'description' => 'Network speed (Mbit/s) applied to every interface of a throttled VDS.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '10',
+                'validation' => 'required|integer|min:1|max:100000',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_BANDWIDTH_WARN_PERCENT => [
+                'name' => ConfigInterface::VDS_BANDWIDTH_WARN_PERCENT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_BANDWIDTH_WARN_PERCENT, '80'),
+                'description' => 'Notify users when this percentage of the monthly limit is used. 0 = no early warning.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '80',
+                'validation' => 'required|integer|min:0|max:100',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SUSPEND_SHOW_REASON => [
+                'name' => ConfigInterface::VDS_SUSPEND_SHOW_REASON,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SUSPEND_SHOW_REASON, 'true'),
+                'description' => 'Show the suspension reason to the VDS owner on the suspended screen.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SUSPEND_MESSAGE => [
+                'name' => ConfigInterface::VDS_SUSPEND_MESSAGE,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SUSPEND_MESSAGE, ''),
+                'description' => 'Custom message shown to users on a suspended VDS (e.g. how to contact billing). Empty = default text.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:500',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_EXPIRY_WARN_DAYS => [
+                'name' => ConfigInterface::VDS_EXPIRY_WARN_DAYS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_EXPIRY_WARN_DAYS, '3'),
+                'description' => 'Notify the owner this many days before a VDS expires (0 = no warning).',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '3',
+                'validation' => 'required|integer|min:0|max:60',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_EXPIRY_STOP_VM => [
+                'name' => ConfigInterface::VDS_EXPIRY_STOP_VM,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_EXPIRY_STOP_VM, 'true'),
+                'description' => 'Also power off a VDS when it is auto-suspended because it expired.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_PLACEMENT_STRATEGY => [
+                'name' => ConfigInterface::VDS_PLACEMENT_STRATEGY,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_PLACEMENT_STRATEGY, 'most_free_memory'),
+                'description' => 'How the recommended node for new VDS is picked in the node capacity overview and the create form.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'most_free_memory',
+                'validation' => 'required|string|in:most_free_memory,most_free_disk,fewest_instances',
+                'options' => ['most_free_memory', 'most_free_disk', 'fewest_instances'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_PLACEMENT_OVERCOMMIT_PERCENT => [
+                'name' => ConfigInterface::VDS_PLACEMENT_OVERCOMMIT_PERCENT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_PLACEMENT_OVERCOMMIT_PERCENT, '100'),
+                'description' => 'Memory that may be allocated per node, as a percentage of its physical RAM (100 = no overcommit). Full nodes are never recommended.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '100',
+                'validation' => 'required|integer|min:50|max:1000',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_MIGRATION_ENABLED => [
+                'name' => ConfigInterface::VDS_MIGRATION_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_MIGRATION_ENABLED, 'false'),
+                'description' => 'Allow admins to live-migrate a VDS to another Proxmox node of the same cluster (needs shared or migratable storage).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_CONSOLE_BRAND_NAME => [
+                'name' => ConfigInterface::VDS_CONSOLE_BRAND_NAME,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_CONSOLE_BRAND_NAME, ''),
+                'description' => 'White-label name shown on the VDS console screen header. Empty = default.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:64',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_CONSOLE_BRAND_LOGO => [
+                'name' => ConfigInterface::VDS_CONSOLE_BRAND_LOGO,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_CONSOLE_BRAND_LOGO, ''),
+                'description' => 'White-label logo URL (https) shown on the VDS console screen header. Empty = none.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:500',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_LIBRARY_ONLY => [
+                'name' => ConfigInterface::VDS_ISO_LIBRARY_ONLY,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_LIBRARY_ONLY, 'true'),
+                'description' => 'Default on: only offer provider ISOs registered in Admin → VDS ISO library. Set to false to also list unregistered ISO files on the allowed storages (advanced).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_USER_STORAGE => [
+                'name' => ConfigInterface::VDS_ISO_USER_STORAGE,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_USER_STORAGE, ''),
+                'description' => 'Proxmox storage (must allow ISO content) that receives user uploaded / downloaded ISOs on the node of each VDS. Required for user ISOs.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:64',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_USER_UPLOAD_ENABLED => [
+                'name' => ConfigInterface::VDS_ISO_USER_UPLOAD_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_USER_UPLOAD_ENABLED, 'true'),
+                'description' => 'Let users upload an ISO file from their computer (when the ISO mode allows user ISOs).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_USER_URL_ENABLED => [
+                'name' => ConfigInterface::VDS_ISO_USER_URL_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_USER_URL_ENABLED, 'true'),
+                'description' => 'Let users have Proxmox download an ISO from a URL (when the ISO mode allows user ISOs).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_USER_MAX_SIZE_MB => [
+                'name' => ConfigInterface::VDS_ISO_USER_MAX_SIZE_MB,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_USER_MAX_SIZE_MB, '4096'),
+                'description' => 'Maximum size of a user ISO in MB.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '4096',
+                'validation' => 'required|integer|min:1|max:102400',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_USER_MAX_PER_USER => [
+                'name' => ConfigInterface::VDS_ISO_USER_MAX_PER_USER,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_USER_MAX_PER_USER, '3'),
+                'description' => 'Maximum number of ISOs a single user may keep (across all VDS).',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '3',
+                'validation' => 'required|integer|min:0|max:100',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_USER_URL_DOMAINS => [
+                'name' => ConfigInterface::VDS_ISO_USER_URL_DOMAINS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_USER_URL_DOMAINS, ''),
+                'description' => 'Comma or newline separated domains users may download ISOs from (subdomains included, e.g. debian.org). Empty = any public host.',
+                'type' => 'textarea',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:4096',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_ISO_USER_REQUIRE_APPROVAL => [
+                'name' => ConfigInterface::VDS_ISO_USER_REQUIRE_APPROVAL,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_ISO_USER_REQUIRE_APPROVAL, 'false'),
+                'description' => 'New user ISOs stay pending until an admin approves them in the VDS ISO library.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_RESCUE_ENABLED => [
+                'name' => ConfigInterface::VDS_RESCUE_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_RESCUE_ENABLED, 'false'),
+                'description' => 'Allow users to reboot their VDS into a rescue ISO from the console actions menu (QEMU only).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_RESCUE_ISO => [
+                'name' => ConfigInterface::VDS_RESCUE_ISO,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_RESCUE_ISO, ''),
+                'description' => 'Proxmox volid of the rescue ISO, e.g. local:iso/systemrescue.iso. Rescue mode stays hidden while empty.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'nullable|string|max:512',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SNAPSHOTS_ENABLED => [
+                'name' => ConfigInterface::VDS_SNAPSHOTS_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SNAPSHOTS_ENABLED, 'true'),
+                'description' => 'Enable the VDS snapshots tab (Proxmox snapshots: list, create, rollback, delete).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SNAPSHOTS_DEFAULT_LIMIT => [
+                'name' => ConfigInterface::VDS_SNAPSHOTS_DEFAULT_LIMIT,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SNAPSHOTS_DEFAULT_LIMIT, '3'),
+                'description' => 'Default number of snapshots per VDS. Can be overridden per VDS in the admin instance editor. 0 disables creating snapshots.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '3',
+                'validation' => 'required|integer|min:0|max:100',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_SNAPSHOTS_INCLUDE_RAM => [
+                'name' => ConfigInterface::VDS_SNAPSHOTS_INCLUDE_RAM,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_SNAPSHOTS_INCLUDE_RAM, 'false'),
+                'description' => 'Let users include the RAM state when creating a snapshot of a running QEMU VDS (uses more storage).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_MONITOR_ENABLED => [
+                'name' => ConfigInterface::VDS_MONITOR_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_MONITOR_ENABLED, 'true'),
+                'description' => 'Run the VDS monitor cron that powers the down, high CPU and backup failed notifications.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_MONITOR_INTERVAL_MINUTES => [
+                'name' => ConfigInterface::VDS_MONITOR_INTERVAL_MINUTES,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_MONITOR_INTERVAL_MINUTES, '5'),
+                'description' => 'How often (minutes) the VDS monitor checks Proxmox.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '5',
+                'validation' => 'required|integer|min:1|max:60',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_NOTIFY_DOWN_ENABLED => [
+                'name' => ConfigInterface::VDS_NOTIFY_DOWN_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_NOTIFY_DOWN_ENABLED, 'true'),
+                'description' => 'Notify users when their VDS stops unexpectedly (not through a panel power action).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_NOTIFY_HIGH_CPU_ENABLED => [
+                'name' => ConfigInterface::VDS_NOTIFY_HIGH_CPU_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_NOTIFY_HIGH_CPU_ENABLED, 'true'),
+                'description' => 'Notify users when their VDS stays above the CPU threshold.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_HIGH_CPU_THRESHOLD => [
+                'name' => ConfigInterface::VDS_HIGH_CPU_THRESHOLD,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_HIGH_CPU_THRESHOLD, '90'),
+                'description' => 'CPU usage (percent of all vCPUs) that counts as high for VDS notifications.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '90',
+                'validation' => 'required|integer|min:1|max:100',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_HIGH_CPU_DURATION_MINUTES => [
+                'name' => ConfigInterface::VDS_HIGH_CPU_DURATION_MINUTES,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_HIGH_CPU_DURATION_MINUTES, '15'),
+                'description' => 'How long (minutes) CPU must stay above the threshold before users are notified.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '15',
+                'validation' => 'required|integer|min:1|max:1440',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_NOTIFY_BACKUP_FAILED_ENABLED => [
+                'name' => ConfigInterface::VDS_NOTIFY_BACKUP_FAILED_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_NOTIFY_BACKUP_FAILED_ENABLED, 'true'),
+                'description' => 'Notify users when a VDS backup fails.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|in:true,false',
+                'options' => ['true', 'false'],
+                'category' => 'vds',
+            ],
+            ConfigInterface::VDS_NOTIFY_COOLDOWN_HOURS => [
+                'name' => ConfigInterface::VDS_NOTIFY_COOLDOWN_HOURS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::VDS_NOTIFY_COOLDOWN_HOURS, '6'),
+                'description' => 'Minimum hours between two notifications of the same kind for the same VDS and user.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '6',
+                'validation' => 'required|integer|min:1|max:168',
+                'options' => [],
+                'category' => 'vds',
+            ],
+            ConfigInterface::PTERODACTYL_IMPORTER_VISIBILITY => [
+                'name' => ConfigInterface::PTERODACTYL_IMPORTER_VISIBILITY,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::PTERODACTYL_IMPORTER_VISIBILITY,
+                        'auto',
+                    ),
+                'description' => 'When the Pterodactyl importer shows up in the admin sidebar and search',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'auto',
+                'validation' => 'required|string|in:auto,always,hidden',
+                'options' => ['auto', 'always', 'hidden'],
+                'category' => 'modules',
+            ],
             ConfigInterface::APP_NAME => [
                 'name' => ConfigInterface::APP_NAME,
                 'value' => $this->app
@@ -514,6 +1494,19 @@ class SettingsController
                 'placeholder' => 'false',
                 'validation' => 'required|string|max:255',
                 'options' => ['true', 'false'],
+                'category' => 'app',
+            ],
+            ConfigInterface::APP_SOURCE_CODE_URL => [
+                'name' => ConfigInterface::APP_SOURCE_CODE_URL,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::APP_SOURCE_CODE_URL, ''),
+                'description' => 'Public URL of the source code this panel runs. FeatherPanel is AGPL-3.0: if you changed the code, link your own repository here so users can get your modified source. Leave empty to link the upstream FeatherPanel repository.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'https://github.com/MythicalLTD/FeatherPanel',
+                'validation' => 'string|max:2048',
+                'options' => [],
                 'category' => 'app',
             ],
             ConfigInterface::APP_LOCALE_DEFAULT => [
@@ -686,12 +1679,25 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::APP_SSO_TOKEN_LIFETIME_MINUTES, '5'),
-                'description' => 'Default lifetime in minutes for admin-generated SSO login tokens (1–1440)',
+                'description' => 'Default lifetime in minutes for admin-generated SSO login tokens (1-1440)',
                 'type' => 'number',
                 'required' => true,
                 'placeholder' => '5',
                 'validation' => 'required|integer|min:1|max:1440',
                 'options' => [],
+                'category' => 'app',
+            ],
+            ConfigInterface::API_CLIENTS_ALLOW_PUBLIC_KEY_AUTH => [
+                'name' => ConfigInterface::API_CLIENTS_ALLOW_PUBLIC_KEY_AUTH,
+                'value' => \App\Middleware\AuthMiddleware::normalizePublicKeyAuthMode($this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::API_CLIENTS_ALLOW_PUBLIC_KEY_AUTH, 'legacy')),
+                'description' => 'Public key sign-in for API clients (deprecated). legacy: keys created before v1.6.0 may still use their public key as a Bearer token. false: only the private key works.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'legacy',
+                'validation' => 'required|string|max:255',
+                'options' => ['legacy', 'false'],
                 'category' => 'app',
             ],
             ConfigInterface::APP_TIMEZONE => [
@@ -909,7 +1915,7 @@ class SettingsController
                         ConfigInterface::APP_BACKDROP_DARKEN_DEFAULT,
                         '0',
                     ),
-                'description' => 'Default backdrop darken overlay in percent (0–100)',
+                'description' => 'Default backdrop darken overlay in percent (0-100)',
                 'type' => 'number',
                 'required' => true,
                 'placeholder' => '0',
@@ -1103,7 +2109,7 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::SMTP_ENABLED, 'false'),
-                'description' => 'The SMTP enabled of the application',
+                'description' => 'Enable outbound panel email (SMTP or HTTP API providers)',
                 'type' => 'select',
                 'required' => true,
                 'placeholder' => 'false',
@@ -1111,16 +2117,77 @@ class SettingsController
                 'options' => ['true', 'false'],
                 'category' => 'email',
             ],
+            ConfigInterface::MAIL_PROVIDER_PRESET => [
+                'name' => ConfigInterface::MAIL_PROVIDER_PRESET,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::MAIL_PROVIDER_PRESET, 'custom'),
+                'description' => 'UI provider preset (autofills transport and SMTP defaults; not used by the mail runner)',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'custom',
+                'validation' => 'required|string|max:64',
+                'options' => [
+                    'custom',
+                    'resend',
+                    'resend_smtp',
+                    'brevo',
+                    'brevo_smtp',
+                    'sendgrid',
+                    'sendgrid_smtp',
+                    'mailgun',
+                    'mailgun_smtp',
+                    'postmark',
+                    'postmark_smtp',
+                    'mailersend',
+                    'mailersend_smtp',
+                    'sparkpost',
+                    'sparkpost_smtp',
+                    'ses',
+                    'ses_smtp',
+                    'mailkube',
+                    'mailkube_smtp',
+                    'gmail',
+                    'outlook',
+                    'mailtrap',
+                    'smtp2go',
+                ],
+                'category' => 'email',
+            ],
+            ConfigInterface::MAIL_TRANSPORT => [
+                'name' => ConfigInterface::MAIL_TRANSPORT,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::MAIL_TRANSPORT, 'smtp'),
+                'description' => 'Delivery method: smtp (lettre) or an HTTP API provider',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'smtp',
+                'validation' => 'required|string|in:smtp,resend,sendgrid,mailgun,postmark,brevo,mailersend,sparkpost,ses,mailkube',
+                'options' => [
+                    'smtp',
+                    'resend',
+                    'sendgrid',
+                    'mailgun',
+                    'postmark',
+                    'brevo',
+                    'mailersend',
+                    'sparkpost',
+                    'ses',
+                    'mailkube',
+                ],
+                'category' => 'email',
+            ],
             ConfigInterface::SMTP_HOST => [
                 'name' => ConfigInterface::SMTP_HOST,
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::SMTP_HOST, 'localhost'),
-                'description' => 'The SMTP host of the application',
+                'description' => 'SMTP hostname (used when mail transport is smtp)',
                 'type' => 'text',
-                'required' => true,
+                'required' => false,
                 'placeholder' => 'localhost',
-                'validation' => 'required|string|max:255',
+                'validation' => 'string|max:255',
                 'options' => [],
                 'category' => 'email',
             ],
@@ -1129,11 +2196,11 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::SMTP_PORT, '587'),
-                'description' => 'The SMTP port of the application',
+                'description' => 'SMTP port (used when mail transport is smtp)',
                 'type' => 'number',
-                'required' => true,
+                'required' => false,
                 'placeholder' => '587',
-                'validation' => 'required|integer|min:1|max:65535',
+                'validation' => 'integer|min:1|max:65535',
                 'options' => [],
                 'category' => 'email',
             ],
@@ -1145,11 +2212,11 @@ class SettingsController
                         ConfigInterface::SMTP_USER,
                         'example@example.com',
                     ),
-                'description' => 'The SMTP user of the application',
+                'description' => 'SMTP username (used when mail transport is smtp)',
                 'type' => 'text',
-                'required' => true,
+                'required' => false,
                 'placeholder' => 'example@example.com',
-                'validation' => 'required|string|max:255',
+                'validation' => 'string|max:255',
                 'options' => [],
                 'category' => 'email',
             ],
@@ -1159,9 +2226,9 @@ class SettingsController
                     ConfigInterface::SMTP_PASS,
                     'password',
                 ),
-                'description' => 'The SMTP password of the application',
+                'description' => 'SMTP password or app password (used when mail transport is smtp)',
                 'type' => 'password',
-                'required' => true,
+                'required' => false,
                 'placeholder' => 'Enter password to change',
                 'validation' => 'string|max:255',
                 'options' => [],
@@ -1176,7 +2243,7 @@ class SettingsController
                         ConfigInterface::SMTP_FROM,
                         'noreply@featherpanel.com',
                     ),
-                'description' => 'The SMTP from of the application',
+                'description' => 'From address for all outbound panel mail (must be verified with your provider)',
                 'type' => 'text',
                 'required' => true,
                 'placeholder' => 'noreply@featherpanel.com',
@@ -1189,12 +2256,54 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::SMTP_ENCRYPTION, 'tls'),
-                'description' => 'SMTP encryption: starttls/tls for port 587 (e.g. Brevo), ssl for port 465 SMTPS, none for plain SMTP',
+                'description' => 'SMTP encryption: starttls/tls for port 587, ssl for port 465 SMTPS, none for plain SMTP',
                 'type' => 'select',
-                'required' => true,
+                'required' => false,
                 'placeholder' => 'starttls',
-                'validation' => 'required|string|in:starttls,tls,ssl,none',
+                'validation' => 'string|in:starttls,tls,ssl,none',
                 'options' => ['starttls', 'tls', 'ssl', 'none'],
+                'category' => 'email',
+            ],
+            ConfigInterface::MAIL_API_KEY => [
+                'name' => ConfigInterface::MAIL_API_KEY,
+                'value' => $this->maskSensitiveSetting(
+                    ConfigInterface::MAIL_API_KEY,
+                    '',
+                ),
+                'description' => 'API key for HTTP mail providers. For Amazon SES use ACCESS_KEY:SECRET_KEY',
+                'type' => 'password',
+                'required' => false,
+                'placeholder' => 'Enter API key to change',
+                'validation' => 'string|max:512',
+                'options' => [],
+                'category' => 'email',
+                'sensitive' => true,
+                'max_length' => 512,
+            ],
+            ConfigInterface::MAIL_API_DOMAIN => [
+                'name' => ConfigInterface::MAIL_API_DOMAIN,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::MAIL_API_DOMAIN, ''),
+                'description' => 'Mailgun sending domain (required for Mailgun API)',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'mg.example.com',
+                'validation' => 'string|max:255',
+                'options' => [],
+                'category' => 'email',
+            ],
+            ConfigInterface::MAIL_API_REGION => [
+                'name' => ConfigInterface::MAIL_API_REGION,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::MAIL_API_REGION, 'us'),
+                'description' => 'Provider region: us/eu (Mailgun, SparkPost), or AWS SES region (e.g. us-east-1)',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'us',
+                'validation' => 'string|max:64',
+                'options' => [],
                 'category' => 'email',
             ],
             ConfigInterface::CAPTCHA_PROVIDER => [
@@ -1202,7 +2311,7 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::CAPTCHA_PROVIDER, 'turnstile'),
-                'description' => 'Captcha service provider (Turnstile, hCaptcha, Google reCAPTCHA, Friendly Captcha, or reForge Captcha)',
+                'description' => 'Captcha service provider (Turnstile, hCaptcha, Google reCAPTCHA, or Friendly Captcha)',
                 'type' => 'select',
                 'required' => true,
                 'placeholder' => 'turnstile',
@@ -1212,7 +2321,6 @@ class SettingsController
                     'hcaptcha',
                     'recaptcha',
                     'friendlycaptcha',
-                    'reforge',
                 ],
                 'category' => 'security',
             ],
@@ -1331,7 +2439,7 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::RECAPTCHA_V3_MIN_SCORE, '0.5'),
-                'description' => 'Minimum v3 score (0.0–1.0). Higher is stricter. Ignored when version is v2.',
+                'description' => 'Minimum v3 score (0.0-1.0). Higher is stricter. Ignored when version is v2.',
                 'type' => 'text',
                 'required' => true,
                 'placeholder' => '0.5',
@@ -1380,99 +2488,6 @@ class SettingsController
                 'category' => 'security',
                 'sensitive' => true,
             ],
-            ConfigInterface::REFORGE_CAPTCHA_SITE_KEY => [
-                'name' => ConfigInterface::REFORGE_CAPTCHA_SITE_KEY,
-                'value' => $this->app
-                    ->getConfig()
-                    ->getSetting(ConfigInterface::REFORGE_CAPTCHA_SITE_KEY, ''),
-                'description' => 'reForge Captcha public site key (from dashboard → Sites)',
-                'type' => 'text',
-                'required' => false,
-                'placeholder' => 'site_...',
-                'validation' => 'string|max:255',
-                'options' => [],
-                'category' => 'security',
-            ],
-            ConfigInterface::REFORGE_CAPTCHA_SECRET_KEY => [
-                'name' => ConfigInterface::REFORGE_CAPTCHA_SECRET_KEY,
-                'value' => $this->maskSensitiveSetting(
-                    ConfigInterface::REFORGE_CAPTCHA_SECRET_KEY,
-                    '',
-                ),
-                'description' => 'reForge Captcha secret key (server-side only; never expose to the browser)',
-                'type' => 'password',
-                'required' => false,
-                'placeholder' => 'Enter secret key to change',
-                'validation' => 'string|max:255',
-                'options' => [],
-                'category' => 'security',
-                'sensitive' => true,
-            ],
-            ConfigInterface::REFORGE_CAPTCHA_WIDGET_TYPE => [
-                'name' => ConfigInterface::REFORGE_CAPTCHA_WIDGET_TYPE,
-                'value' => $this->app
-                    ->getConfig()
-                    ->getSetting(ConfigInterface::REFORGE_CAPTCHA_WIDGET_TYPE, 'checkbox'),
-                'description' => 'reForge Captcha widget challenge type (checkbox or image)',
-                'type' => 'select',
-                'required' => true,
-                'placeholder' => 'checkbox',
-                'validation' => 'required|string|max:32',
-                'options' => ['checkbox', 'image'],
-                'category' => 'security',
-            ],
-            ConfigInterface::REFORGE_CAPTCHA_THEME => [
-                'name' => ConfigInterface::REFORGE_CAPTCHA_THEME,
-                'value' => $this->app
-                    ->getConfig()
-                    ->getSetting(ConfigInterface::REFORGE_CAPTCHA_THEME, 'auto'),
-                'description' => 'reForge Captcha widget colour theme',
-                'type' => 'select',
-                'required' => true,
-                'placeholder' => 'auto',
-                'validation' => 'required|string|max:16',
-                'options' => ['auto', 'dark', 'light'],
-                'category' => 'security',
-            ],
-            ConfigInterface::REFORGE_CAPTCHA_SIZE => [
-                'name' => ConfigInterface::REFORGE_CAPTCHA_SIZE,
-                'value' => $this->app
-                    ->getConfig()
-                    ->getSetting(ConfigInterface::REFORGE_CAPTCHA_SIZE, 'normal'),
-                'description' => 'reForge Captcha widget size',
-                'type' => 'select',
-                'required' => true,
-                'placeholder' => 'normal',
-                'validation' => 'required|string|max:16',
-                'options' => ['normal', 'compact'],
-                'category' => 'security',
-            ],
-            ConfigInterface::REFORGE_CAPTCHA_LANG => [
-                'name' => ConfigInterface::REFORGE_CAPTCHA_LANG,
-                'value' => $this->app
-                    ->getConfig()
-                    ->getSetting(ConfigInterface::REFORGE_CAPTCHA_LANG, ''),
-                'description' => 'Optional reForge Captcha widget UI language (e.g. en, nl, de). Leave empty for default.',
-                'type' => 'text',
-                'required' => false,
-                'placeholder' => 'en',
-                'validation' => 'string|max:16',
-                'options' => [],
-                'category' => 'security',
-            ],
-            ConfigInterface::REFORGE_CAPTCHA_MIN_SCORE => [
-                'name' => ConfigInterface::REFORGE_CAPTCHA_MIN_SCORE,
-                'value' => $this->app
-                    ->getConfig()
-                    ->getSetting(ConfigInterface::REFORGE_CAPTCHA_MIN_SCORE, '0.5'),
-                'description' => 'Minimum reForge Captcha verify score (0.0–1.0) when the verify API returns a score (stricter = higher)',
-                'type' => 'text',
-                'required' => true,
-                'placeholder' => '0.5',
-                'validation' => 'required|string|max:10',
-                'options' => [],
-                'category' => 'security',
-            ],
             ConfigInterface::EMAIL_LOGIN_ENABLED => [
                 'name' => ConfigInterface::EMAIL_LOGIN_ENABLED,
                 'value' => $this->app
@@ -1485,6 +2500,19 @@ class SettingsController
                 'validation' => 'required|string|max:255',
                 'options' => ['true', 'false'],
                 'category' => 'security',
+            ],
+            ConfigInterface::OIDC_ALLOW_UNVERIFIED_ID_TOKEN => [
+                'name' => ConfigInterface::OIDC_ALLOW_UNVERIFIED_ID_TOKEN,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::OIDC_ALLOW_UNVERIFIED_ID_TOKEN, 'false') === 'true' ? 'true' : 'false',
+                'description' => 'Accept an OIDC id_token whose signature cannot be checked (provider without a usable JWKS). Off by default; invalid tokens are always rejected.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'auth_page',
             ],
             ConfigInterface::LOGIN_DEFAULT_METHOD => [
                 'name' => ConfigInterface::LOGIN_DEFAULT_METHOD,
@@ -1530,7 +2558,7 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::AUTH_SHELL_TAGLINE, ''),
-                'description' => 'Short marketing line under the brand on the auth left panel. This is auth-only copy — it does NOT use SEO description. Leave empty for the default translated tagline.',
+                'description' => 'Short marketing line under the brand on the auth left panel. This is auth-only copy - it does NOT use SEO description. Leave empty for the default translated tagline.',
                 'type' => 'textarea',
                 'required' => false,
                 'placeholder' => 'Manage your game servers from anywhere.',
@@ -1653,6 +2681,32 @@ class SettingsController
                 'placeholder' => 'https://example.com/auth-hero.jpg',
                 'validation' => 'nullable|string|max:2048',
                 'options' => [],
+                'category' => 'auth_page',
+            ],
+            ConfigInterface::AUTH_TEMPLATE => [
+                'name' => ConfigInterface::AUTH_TEMPLATE,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::AUTH_TEMPLATE, 'split'),
+                'description' => 'Choose the login page template: split (form plus marketing panel), centered (focused form), or spotlight (form with a compact brand panel).',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'split',
+                'validation' => 'required|string|max:32',
+                'options' => ['split', 'centered', 'spotlight'],
+                'category' => 'auth_page',
+            ],
+            ConfigInterface::AUTH_VISUAL_PRESET => [
+                'name' => ConfigInterface::AUTH_VISUAL_PRESET,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::AUTH_VISUAL_PRESET, 'aurora'),
+                'description' => 'Choose the visual treatment for auth backgrounds and surfaces: aurora, glass, minimal, or contrast.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'aurora',
+                'validation' => 'required|string|max:32',
+                'options' => ['aurora', 'glass', 'minimal', 'contrast'],
                 'category' => 'auth_page',
             ],
             ConfigInterface::AUTH_SHOW_QR_LOGIN => [
@@ -2183,6 +3237,103 @@ class SettingsController
                 'sensitive' => true,
                 'category' => 'oauth',
             ],
+            ConfigInterface::SSO_GOOGLE_ENABLED => [
+                'name' => ConfigInterface::SSO_GOOGLE_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SSO_GOOGLE_ENABLED, 'false'),
+                'description' => 'Enable sign in with Google. Callback URL: ' . $this->app->getConfig()->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems') . '/api/user/auth/sso/google/callback',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_GOOGLE_CLIENT_ID => [
+                'name' => ConfigInterface::SSO_GOOGLE_CLIENT_ID,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SSO_GOOGLE_CLIENT_ID, ''),
+                'description' => 'The Google OAuth client ID',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'string|max:2048',
+                'options' => [],
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_GOOGLE_CLIENT_SECRET => [
+                'name' => ConfigInterface::SSO_GOOGLE_CLIENT_SECRET,
+                'value' => $this->maskSensitiveSetting(ConfigInterface::SSO_GOOGLE_CLIENT_SECRET, ''),
+                'description' => 'The Google OAuth client secret',
+                'type' => 'password',
+                'required' => false,
+                'placeholder' => 'Enter client secret to change',
+                'sensitive' => true,
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_GITHUB_ENABLED => [
+                'name' => ConfigInterface::SSO_GITHUB_ENABLED,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SSO_GITHUB_ENABLED, 'false'),
+                'description' => 'Enable sign in with GitHub. Callback URL: ' . $this->app->getConfig()->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems') . '/api/user/auth/sso/github/callback',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_GITHUB_CLIENT_ID => [
+                'name' => ConfigInterface::SSO_GITHUB_CLIENT_ID,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SSO_GITHUB_CLIENT_ID, ''),
+                'description' => 'The GitHub OAuth app client ID',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'string|max:2048',
+                'options' => [],
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_GITHUB_CLIENT_SECRET => [
+                'name' => ConfigInterface::SSO_GITHUB_CLIENT_SECRET,
+                'value' => $this->maskSensitiveSetting(ConfigInterface::SSO_GITHUB_CLIENT_SECRET, ''),
+                'description' => 'The GitHub OAuth app client secret',
+                'type' => 'password',
+                'required' => false,
+                'placeholder' => 'Enter client secret to change',
+                'sensitive' => true,
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_ALLOWED_EMAIL_DOMAINS => [
+                'name' => ConfigInterface::SSO_ALLOWED_EMAIL_DOMAINS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SSO_ALLOWED_EMAIL_DOMAINS, ''),
+                'description' => 'Comma separated email domains allowed to sign in or register through Google, GitHub or OIDC (for example example.com, corp.example.org). Leave empty to allow any domain.',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => '',
+                'validation' => 'string|max:2048',
+                'options' => [],
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_ALLOW_REGISTRATION => [
+                'name' => ConfigInterface::SSO_ALLOW_REGISTRATION,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SSO_ALLOW_REGISTRATION, 'false'),
+                'description' => 'Create a new panel account when someone signs in with Google or GitHub and no account is linked yet. Also requires registration to be enabled.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'oauth',
+            ],
+            ConfigInterface::SSO_AUTO_LINK_VERIFIED_EMAIL => [
+                'name' => ConfigInterface::SSO_AUTO_LINK_VERIFIED_EMAIL,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::SSO_AUTO_LINK_VERIFIED_EMAIL, 'false'),
+                'description' => 'Link a Google, GitHub or OIDC sign-in to an existing account with the same verified email. Off by default: users link providers from their account settings instead.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'oauth',
+            ],
             ConfigInterface::SERVER_ALLOW_EGG_CHANGE => [
                 'name' => ConfigInterface::SERVER_ALLOW_EGG_CHANGE,
                 'value' => $this->app
@@ -2253,7 +3404,7 @@ class SettingsController
                     ->getConfig()
                     ->getSetting(
                         ConfigInterface::SERVER_ALLOW_STARTUP_CHANGE,
-                        'true',
+                        'false',
                     ),
                 'type' => 'select',
                 'required' => true,
@@ -2410,6 +3561,54 @@ class SettingsController
                 'options' => ['true', 'false'],
                 'category' => 'servers',
             ],
+            ConfigInterface::SERVER_AUTO_NODE_ENABLED => [
+                'name' => ConfigInterface::SERVER_AUTO_NODE_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::SERVER_AUTO_NODE_ENABLED,
+                        'true',
+                    ),
+                'description' => 'Allow "auto" as the node when creating a server (admin form, Application API, billing modules). The least loaded node that has room, a free allocation and is not in maintenance is chosen. Servers created with a node ID are not affected.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_AUTO_NODE_DEFAULT => [
+                'name' => ConfigInterface::SERVER_AUTO_NODE_DEFAULT,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::SERVER_AUTO_NODE_DEFAULT,
+                        'false',
+                    ),
+                'description' => 'Make automatic node selection the default: "Auto (least loaded)" is preselected in the create form, and API callers that send no node get one chosen. Needs automatic node selection to be enabled.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_AUTO_NODE_METRICS_MAX_AGE => [
+                'name' => ConfigInterface::SERVER_AUTO_NODE_METRICS_MAX_AGE,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::SERVER_AUTO_NODE_METRICS_MAX_AGE,
+                        '300',
+                    ),
+                'description' => 'Seconds a node health reading (CPU, RAM, disk) stays usable for automatic node selection. An older reading triggers a live check. If that check finds the node offline the node is skipped; if no reading can be obtained the node is ranked by its allocated share instead.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '300',
+                'validation' => 'required|integer|min:30|max:3600',
+                'options' => [],
+                'category' => 'servers',
+            ],
             ConfigInterface::SERVER_ALLOW_USER_MADE_FIREWALL => [
                 'name' => ConfigInterface::SERVER_ALLOW_USER_MADE_FIREWALL,
                 'value' => $this->app
@@ -2458,6 +3657,22 @@ class SettingsController
                 'options' => [],
                 'category' => 'servers',
             ],
+            ConfigInterface::SERVER_UPLOAD_CHUNK_SIZE_MB => [
+                'name' => ConfigInterface::SERVER_UPLOAD_CHUNK_SIZE_MB,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::SERVER_UPLOAD_CHUNK_SIZE_MB,
+                        '50',
+                    ),
+                'description' => 'Part size in MB for chunked file uploads to FeatherWings nodes. Keep it below your proxy\'s request limit (Cloudflare allows 100 MB). Files larger than this are sent in parts and can resume after a reload.',
+                'type' => 'number',
+                'required' => true,
+                'placeholder' => '50',
+                'validation' => 'required|integer|min:5|max:90',
+                'options' => [],
+                'category' => 'servers',
+            ],
             ConfigInterface::SERVER_ALLOW_USER_MADE_IMPORT => [
                 'name' => ConfigInterface::SERVER_ALLOW_USER_MADE_IMPORT,
                 'value' => $this->app
@@ -2483,6 +3698,22 @@ class SettingsController
                         'false',
                     ),
                 'description' => 'Allow users to create and manage server subdomains',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_REQUIRE_SUBDOMAIN => [
+                'name' => ConfigInterface::SERVER_REQUIRE_SUBDOMAIN,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(
+                        ConfigInterface::SERVER_REQUIRE_SUBDOMAIN,
+                        'false',
+                    ),
+                'description' => 'Require users to create a panel subdomain before starting a server. Hides allocation IPs until a subdomain exists. Enable "Allow user-made subdomains" first. Roles with user.servers.bypass_subdomain_requirement are exempt.',
                 'type' => 'select',
                 'required' => true,
                 'placeholder' => 'false',
@@ -2559,10 +3790,166 @@ class SettingsController
                 'value' => $this->app
                     ->getConfig()
                     ->getSetting(ConfigInterface::SERVER_HIDE_IPS, 'false'),
-                'description' => 'Hide IP addresses in server activity logs and other views. When enabled, IPs will be masked with "***.***.***.***" to protect user privacy.',
+                'description' => 'Default for privacy mode. When true, IP addresses are masked in activity logs, and privacy mode (hides IPs, hosts, emails, keys and credentials in the panel) starts on for users who have not chosen a value. Each user can still switch it from the top bar.',
                 'type' => 'select',
                 'required' => true,
                 'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::NODE_VIEWER_ENABLED => [
+                'name' => ConfigInterface::NODE_VIEWER_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::NODE_VIEWER_ENABLED, 'true'),
+                'description' => 'Show the node viewer tabs (utilization, Docker disk usage and system information) in the admin node pages. When off, the tabs are hidden and their endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::NODE_DAEMON_HEALTH_ENABLED => [
+                'name' => ConfigInterface::NODE_DAEMON_HEALTH_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::NODE_DAEMON_HEALTH_ENABLED, 'true'),
+                'description' => 'Show the node daemon health panel and live metrics for game and web nodes. When off, the panel and badges are hidden and their endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::NODE_DIAGNOSTICS_ENABLED => [
+                'name' => ConfigInterface::NODE_DIAGNOSTICS_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::NODE_DIAGNOSTICS_ENABLED, 'true'),
+                'description' => 'Show the node diagnostics report for game and web nodes. When off, the tab and the diagnostics endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::NODE_SYSTEM_LOGS_ENABLED => [
+                'name' => ConfigInterface::NODE_SYSTEM_LOGS_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::NODE_SYSTEM_LOGS_ENABLED, 'true'),
+                'description' => 'Show the node system log viewer for game and web nodes. When off, the log viewer is hidden and its endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_DATABASE_BROWSER_ENABLED => [
+                'name' => ConfigInterface::SERVER_DATABASE_BROWSER_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::SERVER_DATABASE_BROWSER_ENABLED, 'true'),
+                'description' => 'Let users browse and edit the tables and rows of their server databases from the panel. When off, the browser is hidden and its endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_FILE_HISTORY_ENABLED => [
+                'name' => ConfigInterface::SERVER_FILE_HISTORY_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::SERVER_FILE_HISTORY_ENABLED, 'true'),
+                'description' => 'Show file history (saved revisions, diff and restore) in the server file editor. When off, the history panel is hidden and its endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_FILE_COLLABORATION_ENABLED => [
+                'name' => ConfigInterface::SERVER_FILE_COLLABORATION_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::SERVER_FILE_COLLABORATION_ENABLED, 'true'),
+                'description' => 'Allow live collaborative editing (shared cursors and presence) in the server file editor. When off, the editor always works on its own.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::USER_NODE_VIEWER_ENABLED => [
+                'name' => ConfigInterface::USER_NODE_VIEWER_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::USER_NODE_VIEWER_ENABLED, 'true'),
+                'description' => 'Show the node status page (node health, load usage and map) to users and visitors. When off, the status menu entry and page are hidden and the status endpoints answer FEATURE_DISABLED. The page still needs the status page switch above to be on.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_COMMAND_SNIPPETS_ENABLED => [
+                'name' => ConfigInterface::SERVER_COMMAND_SNIPPETS_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::SERVER_COMMAND_SNIPPETS_ENABLED, 'true'),
+                'description' => 'Show the saved command snippets bar in the server console. When off, the bar is hidden and the command snippet endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_CRASH_HISTORY_ENABLED => [
+                'name' => ConfigInterface::SERVER_CRASH_HISTORY_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::SERVER_CRASH_HISTORY_ENABLED, 'true'),
+                'description' => 'Show the crash history of servers (recorded crashes and their details). When off, the viewer is hidden and its endpoints answer FEATURE_DISABLED. Crash alerts and auto restart keep working.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::TEAMS_ENABLED => [
+                'name' => ConfigInterface::TEAMS_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::TEAMS_ENABLED, 'true'),
+                'description' => 'Let users create and manage teams. When off, the teams pages are hidden and the team management endpoints answer FEATURE_DISABLED. Access already granted through existing teams is not removed.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'servers',
+            ],
+            ConfigInterface::SERVER_GROUPS_ENABLED => [
+                'name' => ConfigInterface::SERVER_GROUPS_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::SERVER_GROUPS_ENABLED, 'true'),
+                'description' => 'Let users organize their servers into groups on the dashboard. When off, the group bar is hidden and the server group endpoints answer FEATURE_DISABLED.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
                 'validation' => 'required|string|max:255',
                 'options' => ['true', 'false'],
                 'category' => 'servers',
@@ -2613,6 +4000,19 @@ class SettingsController
                 'type' => 'select',
                 'required' => true,
                 'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'chatbot',
+            ],
+            ConfigInterface::CHATBOT_EDITOR_HELPER_ENABLED => [
+                'name' => ConfigInterface::CHATBOT_EDITOR_HELPER_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::CHATBOT_EDITOR_HELPER_ENABLED, 'true'),
+                'description' => 'Enable the optional AI helper in the server file editor and crash console (explains errors and suggests a diff; never auto-writes files). Requires the chatbot to be enabled with a real AI provider.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
                 'validation' => 'required|string|max:255',
                 'options' => ['true', 'false'],
                 'category' => 'chatbot',
@@ -2751,6 +4151,45 @@ class SettingsController
                 'required' => true,
                 'placeholder' => '#ffffff',
                 'validation' => 'required|string|max:7',
+                'options' => [],
+                'category' => 'pwa',
+            ],
+            ConfigInterface::APP_PWA_PUSH_ENABLED => [
+                'name' => ConfigInterface::APP_PWA_PUSH_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::APP_PWA_PUSH_ENABLED, 'false'),
+                'description' => 'Allow users to enable Web Push notifications (requires PWA on; VAPID keys are generated automatically)',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'pwa',
+            ],
+            ConfigInterface::APP_PWA_VAPID_SUBJECT => [
+                'name' => ConfigInterface::APP_PWA_VAPID_SUBJECT,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::APP_PWA_VAPID_SUBJECT, ''),
+                'description' => 'VAPID contact (mailto:you@example.com or https://your.panel). Leave blank to use mailto:noreply@APP_URL host',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'mailto:admin@example.com',
+                'validation' => 'nullable|string|max:255',
+                'options' => [],
+                'category' => 'pwa',
+            ],
+            ConfigInterface::APP_PWA_VAPID_PUBLIC => [
+                'name' => ConfigInterface::APP_PWA_VAPID_PUBLIC,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::APP_PWA_VAPID_PUBLIC, ''),
+                'description' => 'VAPID public key (auto-generated when Web Push is enabled; read-only)',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'Generated automatically',
+                'validation' => 'nullable|string|max:255',
                 'options' => [],
                 'category' => 'pwa',
             ],
@@ -3068,6 +4507,32 @@ class SettingsController
                 'options' => ['true', 'false'],
                 'category' => 'status_page',
             ],
+            ConfigInterface::MAINTENANCE_MODE_ENABLED => [
+                'name' => ConfigInterface::MAINTENANCE_MODE_ENABLED,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::MAINTENANCE_MODE_ENABLED, 'false'),
+                'description' => 'Maintenance mode: only staff with admin dashboard access can use the panel. Everyone else sees the maintenance notice and the status page',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'false',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'status_page',
+            ],
+            ConfigInterface::MAINTENANCE_MODE_MESSAGE => [
+                'name' => ConfigInterface::MAINTENANCE_MODE_MESSAGE,
+                'value' => $this->app
+                    ->getConfig()
+                    ->getSetting(ConfigInterface::MAINTENANCE_MODE_MESSAGE, ''),
+                'description' => 'Message shown to users during maintenance (optional)',
+                'type' => 'text',
+                'required' => false,
+                'placeholder' => 'We are upgrading the panel and will be back shortly.',
+                'validation' => 'nullable|string|max:1000',
+                'options' => [],
+                'category' => 'status_page',
+            ],
             ConfigInterface::STATUS_PAGE_PUBLIC_ENABLED => [
                 'name' => ConfigInterface::STATUS_PAGE_PUBLIC_ENABLED,
                 'value' => $this->app
@@ -3205,6 +4670,50 @@ class SettingsController
                         'true',
                     ),
                 'description' => 'Default "Show on Status Page" value for newly created servers. Existing servers are unchanged; set false to hide new servers from the public status page unless explicitly opted in.',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'status_page',
+            ],
+            ConfigInterface::STATUS_PAGE_SHOW_WEB_NODES => [
+                'name' => ConfigInterface::STATUS_PAGE_SHOW_WEB_NODES,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::STATUS_PAGE_SHOW_WEB_NODES, 'true'),
+                'description' => 'Show web hosting (FeatherQuilld) node health on the public status page',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'status_page',
+            ],
+            ConfigInterface::STATUS_PAGE_SHOW_VDS_NODES => [
+                'name' => ConfigInterface::STATUS_PAGE_SHOW_VDS_NODES,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::STATUS_PAGE_SHOW_VDS_NODES, 'true'),
+                'description' => 'Show VDS / Proxmox node health on the public status page',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'status_page',
+            ],
+            ConfigInterface::STATUS_PAGE_SHOW_INCIDENTS => [
+                'name' => ConfigInterface::STATUS_PAGE_SHOW_INCIDENTS,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::STATUS_PAGE_SHOW_INCIDENTS, 'true'),
+                'description' => 'Show sanitized open node incidents (node down / disk full) on the status page',
+                'type' => 'select',
+                'required' => true,
+                'placeholder' => 'true',
+                'validation' => 'required|string|max:255',
+                'options' => ['true', 'false'],
+                'category' => 'status_page',
+            ],
+            ConfigInterface::STATUS_PAGE_SHOW_MAP => [
+                'name' => ConfigInterface::STATUS_PAGE_SHOW_MAP,
+                'value' => $this->app->getConfig()->getSetting(ConfigInterface::STATUS_PAGE_SHOW_MAP, 'true'),
+                'description' => 'Show a location map of game, web and VDS nodes that have coordinates',
                 'type' => 'select',
                 'required' => true,
                 'placeholder' => 'true',
@@ -3402,6 +4911,7 @@ class SettingsController
                 'category' => 'other',
             ],
         ];
+        $this->settings = array_merge($this->settings, \App\Services\Storage\StorageSettings::definitions(fn (string $k, string $d): string => $this->maskSensitiveSetting($k, $d)));
     }
 
     public function telemetryStatus(Request $request): Response
@@ -3621,7 +5131,7 @@ class SettingsController
     public function getSettingsByCategory(string $category): Response
     {
         if (!isset($this->settingsCategories[$category])) {
-            return ApiResponse::error('Category not found', 404);
+            return ApiResponse::error('Category not found', 'NOT_FOUND', 404);
         }
 
         $categorySettings = [];
@@ -3697,7 +5207,7 @@ class SettingsController
     public function show(Request $request, string $setting): Response
     {
         if (!isset($this->settings[$setting])) {
-            return ApiResponse::error('Setting not found', 404);
+            return ApiResponse::error('Setting not found', 'NOT_FOUND', 404);
         }
 
         // Emit event
@@ -3764,7 +5274,7 @@ class SettingsController
     ),]
     public function update(Request $request): Response
     {
-        // Demo panels may change settings — periodic wipe / reset restores defaults.
+        // Demo panels may change settings - periodic wipe / reset restores defaults.
 
         $raw = $request->getContent();
         $data = json_decode($raw ?? '', true);
@@ -3782,7 +5292,26 @@ class SettingsController
         $app = App::getInstance(true);
         $updatedSettings = [];
 
-        // Validate and update each setting
+        $mailValidationError = $this->validateMailSettingsBeforeUpdate($data);
+        if ($mailValidationError !== null) {
+            return $mailValidationError;
+        }
+
+        // Custom JavaScript runs in every visitor's browser: changing it needs a confirmed session.
+        if (array_key_exists(ConfigInterface::CUSTOM_JS, $data) && isset($this->settings[ConfigInterface::CUSTOM_JS])) {
+            $normalizeJs = static fn (string $js): string => trim(str_replace("\r\n", "\n", $js));
+            $incomingJs = $this->normalizeSettingValueForStorage($this->settings[ConfigInterface::CUSTOM_JS], $data[ConfigInterface::CUSTOM_JS]);
+            $currentJs = (string) ($this->settings[ConfigInterface::CUSTOM_JS]['value'] ?? '');
+            if ($normalizeJs((string) $incomingJs) !== $normalizeJs($currentJs)) {
+                $reauth = \App\Helpers\StepUpAuth::require($request, \App\Helpers\StepUpAuth::ACTION_CUSTOM_JS);
+                if ($reauth !== null) {
+                    return $reauth;
+                }
+            }
+        }
+
+        // Validate every setting first and save nothing until all of them are valid.
+        $valuesToSave = [];
         foreach ($data as $setting => $value) {
             if (!is_string($setting) || !isset($this->settings[$setting])) {
                 return ApiResponse::error(
@@ -3793,6 +5322,14 @@ class SettingsController
             }
 
             $settingConfig = $this->settings[$setting];
+
+            // VAPID keys are generated by the panel; ignore client writes to them.
+            if (
+                $setting === ConfigInterface::APP_PWA_VAPID_PUBLIC
+                || $setting === ConfigInterface::APP_PWA_VAPID_PRIVATE
+            ) {
+                continue;
+            }
 
             // Handle sensitive settings - only update if value is not masked
             if ($this->isSensitiveSetting($setting)) {
@@ -3814,10 +5351,39 @@ class SettingsController
                 return ApiResponse::error('Telemetry must be enabled or disabled', 'INVALID_SETTING_VALUE', 400);
             }
 
+            // Module and importer switches only accept their listed options.
+            if (
+                in_array($setting, self::STRICT_OPTION_SETTINGS, true)
+                && !in_array($stringValue, $settingConfig['options'] ?? [], true)
+            ) {
+                return ApiResponse::error("Invalid value for {$setting}", 'INVALID_SETTING_VALUE', 400);
+            }
+
+            // The reader clamps this to 30..3600, so a value outside that range would not be what is used.
+            if (
+                $setting === ConfigInterface::SERVER_AUTO_NODE_METRICS_MAX_AGE
+                && (preg_match('/^\d+$/', $stringValue) !== 1 || (int) $stringValue < 30 || (int) $stringValue > 3600)
+            ) {
+                return ApiResponse::error("{$setting} must be a whole number of seconds between 30 and 3600", 'INVALID_SETTING_VALUE', 400);
+            }
+
+            // The bandwidth reader clamps these, so a value outside the range would silently become another one.
+            // The submitted value is checked as sent, because numeric normalization would round or
+            // underflow values such as "0.99999999999999999" or "-1e-400" into accepted ones.
+            $bandwidthRange = self::SERVER_BANDWIDTH_RANGES[$setting] ?? null;
+            if ($bandwidthRange !== null) {
+                $whole = self::wholeNumberFromRequest($value);
+                if ($whole === null || $whole < $bandwidthRange[0] || $whole > $bandwidthRange[1]) {
+                    return ApiResponse::error("{$setting} must be a whole number from {$bandwidthRange[0]} to {$bandwidthRange[1]}", 'INVALID_SETTING_VALUE', 400);
+                }
+                $stringValue = (string) $whole;
+            }
+
             // Basic validation (use normalized string so 0 / "false" are handled correctly)
             if ($settingConfig['required'] && $stringValue === '') {
                 return ApiResponse::error(
                     "Setting {$setting} is required",
+                    'BAD_REQUEST',
                     400,
                 );
             }
@@ -3830,10 +5396,17 @@ class SettingsController
             ) {
                 return ApiResponse::error(
                     "Setting {$setting} value is too long (max {$maxLength} characters)",
+                    'BAD_REQUEST',
                     400,
                 );
             }
 
+            $valuesToSave[$setting] = $stringValue;
+        }
+
+        // Every submitted value is valid: save them only now, so that a rejected
+        // request leaves all settings as they were.
+        foreach ($valuesToSave as $setting => $stringValue) {
             $app->getLogger()->debug(
                 "Updating setting: {$setting} with value: " .
                     ($this->isSensitiveSetting($setting)
@@ -3841,12 +5414,12 @@ class SettingsController
                         : $stringValue),
             );
 
-            // Update the setting
             if ($app->getConfig()->setSetting($setting, $stringValue)) {
                 $updatedSettings[] = $setting;
             } else {
                 return ApiResponse::error(
                     "Failed to update setting: {$setting}",
+                    'INTERNAL_SERVER_ERROR',
                     500,
                 );
             }
@@ -3854,6 +5427,13 @@ class SettingsController
 
         // Log the activity
         if (!empty($updatedSettings)) {
+            if (
+                in_array(ConfigInterface::APP_PWA_PUSH_ENABLED, $updatedSettings, true)
+                && $app->getConfig()->getSetting(ConfigInterface::APP_PWA_PUSH_ENABLED, 'false') === 'true'
+            ) {
+                \App\Services\Notifications\WebPushNotifier::ensureVapidKeys();
+            }
+
             if (
                 in_array(ConfigInterface::CUSTOM_CSS, $updatedSettings, true)
                 || in_array(ConfigInterface::CUSTOM_JS, $updatedSettings, true)
@@ -4067,7 +5647,7 @@ class SettingsController
     #[OA\Post(
         path: '/api/admin/settings/email/test',
         summary: 'Send test email to current user',
-        description: 'Send a test email to the currently authenticated user to verify SMTP configuration. This is useful for testing email settings, especially with providers like SendGrid that require email verification.',
+        description: 'Send a test email to the currently authenticated user to verify email configuration (SMTP or HTTP API providers).',
         tags: ['Admin - Settings'],
         responses: [
             new OA\Response(
@@ -4090,7 +5670,7 @@ class SettingsController
             ),
             new OA\Response(
                 response: 400,
-                description: 'Bad request - SMTP not enabled or user has no email',
+                description: 'Bad request - email not enabled or user has no email',
             ),
             new OA\Response(response: 401, description: 'Unauthorized'),
             new OA\Response(
@@ -4118,13 +5698,13 @@ class SettingsController
             );
         }
 
-        // Check if SMTP is enabled
+        // Check if outbound mail is enabled
         $smtpEnabled = $this->app
             ->getConfig()
             ->getSetting(ConfigInterface::SMTP_ENABLED, 'false');
         if ($smtpEnabled !== 'true') {
             return ApiResponse::error(
-                'SMTP is not enabled. Please enable and configure SMTP settings first.',
+                'Email is not enabled. Please enable and configure email settings first.',
                 'SMTP_NOT_ENABLED',
                 400,
             );
@@ -4141,7 +5721,14 @@ class SettingsController
             );
 
         // Create test email content
+        $sentAt = date('Y-m-d H:i:s');
         $subject = '[TEST] Email Configuration Test from ' . $appName;
+        $mailUser = [
+            'username' => MailTemplateRenderer::escape($user['username'] ?? ''),
+            'email' => MailTemplateRenderer::escape($user['email'] ?? ''),
+        ];
+        $mailAppName = MailTemplateRenderer::escape($appName);
+        $mailAppUrl = MailTemplateRenderer::escape($appUrl);
         $body = <<<HTML
         <!DOCTYPE html>
         <html>
@@ -4163,10 +5750,10 @@ class SettingsController
                             <tr>
                                 <td style="padding: 40px;">
                                     <p style="margin: 0 0 20px 0; color: #374151; font-size: 16px; line-height: 1.6;">
-                                        Hello <strong>{$user['username']}</strong>,
+                                        Hello <strong>{$mailUser['username']}</strong>,
                                     </p>
                                     <p style="margin: 0 0 20px 0; color: #374151; font-size: 16px; line-height: 1.6;">
-                                        This is a test email from <strong>{$appName}</strong> to verify that your SMTP email configuration is working correctly.
+                                        This is a test email from <strong>{$mailAppName}</strong> to verify that your email configuration is working correctly.
                                     </p>
                                     <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 16px; margin: 20px 0; border-radius: 4px;">
                                         <p style="margin: 0; color: #065f46; font-size: 14px; line-height: 1.5;">
@@ -4175,19 +5762,19 @@ class SettingsController
                                     </div>
                                     <p style="margin: 20px 0 0 0; color: #6b7280; font-size: 14px; line-height: 1.6;">
                                         <strong>Email Details:</strong><br>
-                                        • Recipient: {$user['email']}<br>
-                                        • Sent at: {date('Y-m-d H:i:s')}<br>
-                                        • From: {$appName}
+                                        • Recipient: {$mailUser['email']}<br>
+                                        • Sent at: {$sentAt}<br>
+                                        • From: {$mailAppName}
                                     </p>
                                 </td>
                             </tr>
                             <tr>
                                 <td style="padding: 30px 40px; background-color: #f9fafb; border-top: 1px solid #e5e7eb; border-radius: 0 0 8px 8px;">
                                     <p style="margin: 0 0 10px 0; color: #6b7280; font-size: 13px; text-align: center;">
-                                        This is an automated test email from {$appName}
+                                        This is an automated test email from {$mailAppName}
                                     </p>
                                     <p style="margin: 0; color: #9ca3af; font-size: 12px; text-align: center;">
-                                        <a href="{$appUrl}" style="color: #8b5cf6; text-decoration: none;">{$appUrl}</a>
+                                        <a href="{$mailAppUrl}" style="color: #8b5cf6; text-decoration: none;">{$mailAppUrl}</a>
                                     </p>
                                 </td>
                             </tr>
@@ -4214,7 +5801,7 @@ class SettingsController
 
         if ($queueId === true) {
             return ApiResponse::error(
-                'SMTP disabled skipping enqueue/send',
+                'Email disabled skipping enqueue/send',
                 'SMTP_DISABLED',
                 400,
             );
@@ -4296,104 +5883,223 @@ class SettingsController
             );
         }
 
-        $updaterUrl = trim((string) ($_ENV['DOCKER_UPDATER_URL'] ?? ''));
-        $updaterToken = trim((string) ($_ENV['DOCKER_UPDATER_TOKEN'] ?? ''));
+        $input = json_decode((string) $request->getContent(), true);
+        $input = is_array($input) ? $input : [];
 
-        if ($updaterUrl === '' || $updaterToken === '') {
-            return ApiResponse::error(
-                'Docker updater is not configured. Missing DOCKER_UPDATER_URL or DOCKER_UPDATER_TOKEN.',
-                'DOCKER_UPDATER_NOT_CONFIGURED',
-                500,
-            );
+        $channel = isset($input['channel']) ? strtolower(trim((string) $input['channel'])) : '';
+        if ($channel !== '' && !in_array($channel, ['stable', 'dev'], true)) {
+            return ApiResponse::error('Channel must be "stable" or "dev".', 'DOCKER_UPDATE_INVALID_CHANNEL', 400);
+        }
+        $branch = isset($input['branch']) ? trim((string) $input['branch']) : '';
+        if ($branch !== '' && preg_match('/^[A-Za-z0-9._\/-]{1,100}$/', $branch) !== 1) {
+            return ApiResponse::error('Invalid branch name.', 'DOCKER_UPDATE_INVALID_BRANCH', 400);
+        }
+        $sha = isset($input['sha']) ? trim((string) $input['sha']) : '';
+        if ($sha !== '' && preg_match('/^[0-9a-fA-F]{7,40}$/', $sha) !== 1) {
+            return ApiResponse::error('Commit SHA must be 7-40 hex characters.', 'DOCKER_UPDATE_INVALID_SHA', 400);
         }
 
         $user = $request->attributes->get('user');
-        $payload = json_encode([
+        $payload = [
             'requested_by' => [
                 'uuid' => $user['uuid'] ?? null,
                 'username' => $user['username'] ?? null,
                 'email' => $user['email'] ?? null,
             ],
             'requested_at' => date('c'),
-        ]);
-        if ($payload === false) {
-            return ApiResponse::error(
-                'Failed to build updater request payload.',
-                'DOCKER_UPDATER_PAYLOAD_ERROR',
-                500,
-            );
+        ];
+        if ($channel !== '') {
+            $payload['channel'] = $channel;
+        }
+        if ($channel === 'dev' && $branch !== '') {
+            $payload['branch'] = $branch;
+        }
+        if ($channel === 'dev' && $sha !== '') {
+            $payload['sha'] = $sha;
+        }
+        if (array_key_exists('backup', $input)) {
+            $payload['backup'] = (bool) $input['backup'];
         }
 
-        $responseHeaders = [];
-        $responseBody = false;
-        try {
-            $responseBody = @file_get_contents(
-                $updaterUrl,
-                false,
-                stream_context_create([
-                    'http' => [
-                        'method' => 'POST',
-                        'header' => implode("\r\n", [
-                            'Content-Type: application/json',
-                            'X-Featherpanel-Update-Token: ' . $updaterToken,
-                        ]),
-                        'content' => $payload,
-                        'timeout' => 600,
-                        'ignore_errors' => true,
-                    ],
-                ]),
-            );
-            $responseHeaders = $http_response_header ?? [];
-        } catch (\Throwable $exception) {
-            $this->app->getLogger()->error('Docker updater request failed: ' . $exception->getMessage());
-
-            return ApiResponse::error(
-                'Docker updater request failed.',
-                'DOCKER_UPDATER_REQUEST_FAILED',
-                500,
-            );
-        }
-
-        $statusCode = $this->extractStatusCodeFromHttpHeaders($responseHeaders);
-        $decodedResponse = null;
-        if (is_string($responseBody) && $responseBody !== '') {
-            $decoded = json_decode($responseBody, true);
-            if (is_array($decoded)) {
-                $decodedResponse = $decoded;
-            }
+        // The FeatherCLI updater answers right away (202) and runs the update in the background.
+        // The legacy socat updater answers only when done, so keep a long timeout for it.
+        [$statusCode, $decodedResponse, $error] = $this->callDockerUpdater('POST', '/update', $payload, 600);
+        if ($error !== null) {
+            return $error;
         }
 
         if ($statusCode >= 200 && $statusCode < 300 && is_array($decodedResponse) && ($decodedResponse['success'] ?? false) === true) {
             Activity::createActivity([
                 'user_uuid' => $user['uuid'] ?? null,
                 'name' => 'trigger_docker_panel_update',
-                'context' => 'Triggered Docker panel update from admin settings',
+                'context' => 'Triggered Docker panel update from admin settings'
+                    . ($channel !== '' ? ' (channel: ' . $channel . ($branch !== '' ? ', branch: ' . $branch : '') . ($sha !== '' ? ', sha: ' . $sha : '') . ')' : ''),
                 'ip_address' => CloudFlareRealIP::getRealIP(),
             ]);
 
             return ApiResponse::success(
                 [
                     'updater' => $decodedResponse['data'] ?? null,
+                    'async' => $statusCode === 202,
                 ],
                 (string) ($decodedResponse['message'] ?? 'Docker update started successfully.'),
                 200,
             );
         }
 
-        $message = 'Failed to trigger Docker update.';
-        if (is_array($decodedResponse) && isset($decodedResponse['message']) && is_string($decodedResponse['message'])) {
-            $message = $decodedResponse['message'];
+        return $this->dockerUpdaterError($statusCode, $decodedResponse, 'Failed to trigger Docker update.', 'DOCKER_UPDATE_FAILED');
+    }
+
+    #[OA\Get(
+        path: '/api/admin/settings/docker/updater',
+        summary: 'Docker updater status',
+        description: 'Release channel, branch, images and the latest update job, as reported by the host updater.',
+        tags: ['Admin - Settings'],
+        responses: [
+            new OA\Response(response: 200, description: 'Updater status'),
+            new OA\Response(response: 501, description: 'The host updater is too old for this feature'),
+        ],
+    )]
+    public function getDockerUpdaterStatus(Request $request): Response
+    {
+        return $this->proxyDockerUpdaterGet('/status', 'Updater status');
+    }
+
+    #[OA\Get(
+        path: '/api/admin/settings/docker/updater/job',
+        summary: 'Docker update progress',
+        description: 'Latest (or given) update job with its log. Pass since=<log_next> to receive only new lines.',
+        tags: ['Admin - Settings'],
+        parameters: [
+            new OA\Parameter(name: 'id', in: 'query', required: false, schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'since', in: 'query', required: false, schema: new OA\Schema(type: 'integer')),
+        ],
+        responses: [new OA\Response(response: 200, description: 'Update job')],
+    )]
+    public function getDockerUpdateJob(Request $request): Response
+    {
+        $query = [];
+        $id = (string) $request->query->get('id', '');
+        if ($id !== '' && preg_match('/^[a-z0-9-]{1,40}$/', $id) === 1) {
+            $query['id'] = $id;
+        }
+        $query['since'] = max(0, (int) $request->query->get('since', 0));
+
+        return $this->proxyDockerUpdaterGet('/job?' . http_build_query($query), 'Update job');
+    }
+
+    #[OA\Get(
+        path: '/api/admin/settings/docker/updater/branches',
+        summary: 'Branches available for development builds',
+        tags: ['Admin - Settings'],
+        responses: [new OA\Response(response: 200, description: 'Branches')],
+    )]
+    public function getDockerUpdaterBranches(Request $request): Response
+    {
+        return $this->proxyDockerUpdaterGet('/branches', 'Branches');
+    }
+
+    private function proxyDockerUpdaterGet(string $path, string $label): Response
+    {
+        if (!$this->isDockerDeployment()) {
+            return ApiResponse::error('Available only for Docker deployments.', 'DOCKER_DEPLOYMENT_REQUIRED', 400);
+        }
+        [$statusCode, $decoded, $error] = $this->callDockerUpdater('GET', $path, null, 15);
+        if ($error !== null) {
+            return $error;
+        }
+        if ($statusCode === 200 && is_array($decoded) && ($decoded['success'] ?? false) === true) {
+            return ApiResponse::success($decoded['data'] ?? null, $label, 200);
+        }
+        // The socat updater from older installers only knows POST /update.
+        if ($statusCode === 404 && !is_array($decoded['data'] ?? null) && ($decoded['message'] ?? '') === 'Not found') {
+            return ApiResponse::error(
+                'The host updater is too old for this. Run "feathercli install updater setup" on the server.',
+                'DOCKER_UPDATER_OUTDATED',
+                501,
+            );
         }
 
-        $errorStatus = $statusCode >= 400 ? $statusCode : 500;
+        return $this->dockerUpdaterError($statusCode, $decoded, $label . ' unavailable.', 'DOCKER_UPDATER_ERROR');
+    }
+
+    /**
+     * @param array<string,mixed>|null $body
+     *
+     * @return array{0:int,1:array<string,mixed>|null,2:Response|null}
+     */
+    private function callDockerUpdater(string $method, string $path, ?array $body, int $timeout): array
+    {
+        $updaterUrl = trim((string) App::env('DOCKER_UPDATER_URL', ''));
+        $updaterToken = trim((string) App::env('DOCKER_UPDATER_TOKEN', ''));
+        if ($updaterUrl === '' || $updaterToken === '') {
+            return [0, null, ApiResponse::error(
+                'Docker updater is not configured. Missing DOCKER_UPDATER_URL or DOCKER_UPDATER_TOKEN.',
+                'DOCKER_UPDATER_NOT_CONFIGURED',
+                500,
+            )];
+        }
+
+        // DOCKER_UPDATER_URL points at /update; the other endpoints live next to it.
+        $base = preg_replace('#/update/?$#', '', rtrim($updaterUrl, '/'));
+        $content = $body === null ? null : json_encode($body);
+        if ($body !== null && $content === false) {
+            return [0, null, ApiResponse::error('Failed to build updater request payload.', 'DOCKER_UPDATER_PAYLOAD_ERROR', 500)];
+        }
+
+        $http = [
+            'method' => $method,
+            'header' => implode("\r\n", array_filter([
+                $content !== null ? 'Content-Type: application/json' : null,
+                'X-Featherpanel-Update-Token: ' . $updaterToken,
+            ])),
+            'timeout' => $timeout,
+            'ignore_errors' => true,
+        ];
+        if ($content !== null) {
+            $http['content'] = $content;
+        }
+
+        $responseBody = @file_get_contents($base . $path, false, stream_context_create(['http' => $http]));
+        // PHP 8.4+: http_get_last_response_headers() replaces the magic $http_response_header.
+        $headers = function_exists('http_get_last_response_headers')
+            ? (http_get_last_response_headers() ?? [])
+            : ($http_response_header ?? []);
+        if ($responseBody === false && empty($headers)) {
+            $this->app->getLogger()->error('Docker updater request failed: ' . $method . ' ' . $path);
+
+            return [0, null, ApiResponse::error(
+                'The host updater is not reachable. Check "systemctl status featherpanel-docker-updater" on the server.',
+                'DOCKER_UPDATER_REQUEST_FAILED',
+                502,
+            )];
+        }
+
+        $decoded = null;
+        if (is_string($responseBody) && $responseBody !== '') {
+            $json = json_decode($responseBody, true);
+            if (is_array($json)) {
+                $decoded = $json;
+            }
+        }
+
+        return [$this->extractStatusCodeFromHttpHeaders($headers), $decoded, null];
+    }
+
+    /**
+     * @param array<string,mixed>|null $decoded
+     */
+    private function dockerUpdaterError(int $statusCode, ?array $decoded, string $fallback, string $code): Response
+    {
+        $message = is_array($decoded) && isset($decoded['message']) && is_string($decoded['message']) ? $decoded['message'] : $fallback;
 
         return ApiResponse::error(
             $message,
-            'DOCKER_UPDATE_FAILED',
-            $errorStatus,
+            $statusCode === 409 ? 'DOCKER_UPDATE_RUNNING' : $code,
+            $statusCode >= 400 ? $statusCode : 500,
             [
                 'updater_status' => $statusCode,
-                'updater_response' => $decodedResponse,
+                'updater_response' => $decoded,
             ],
         );
     }
@@ -4444,7 +6150,7 @@ class SettingsController
 
     private function isDockerDeployment(): bool
     {
-        $flag = strtolower(trim((string) ($_ENV['PANEL_DOCKER_DEPLOYMENT'] ?? 'false')));
+        $flag = strtolower(trim((string) App::env('PANEL_DOCKER_DEPLOYMENT', 'false')));
 
         return in_array($flag, ['1', 'true', 'yes', 'on'], true);
     }
@@ -4488,6 +6194,143 @@ class SettingsController
     }
 
     /**
+     * Validate outbound mail settings using the merged request + existing config before writes.
+     *
+     * @param array<string,mixed> $data Keys submitted in this request
+     */
+    private function validateMailSettingsBeforeUpdate(array $data): ?Response
+    {
+        $mailKeys = [
+            ConfigInterface::SMTP_ENABLED,
+            ConfigInterface::MAIL_TRANSPORT,
+            ConfigInterface::SMTP_HOST,
+            ConfigInterface::SMTP_PORT,
+            ConfigInterface::SMTP_USER,
+            ConfigInterface::SMTP_FROM,
+            ConfigInterface::MAIL_API_KEY,
+            ConfigInterface::MAIL_API_DOMAIN,
+            ConfigInterface::MAIL_API_REGION,
+        ];
+        $touchedMail = false;
+        foreach ($mailKeys as $key) {
+            if (array_key_exists($key, $data)) {
+                $touchedMail = true;
+                break;
+            }
+        }
+        if (!$touchedMail) {
+            return null;
+        }
+
+        $config = $this->app->getConfig();
+        $resolve = function (string $key, string $default = '') use ($data, $config): string {
+            if (!array_key_exists($key, $data)) {
+                return (string) $config->getSetting($key, $default);
+            }
+            $value = $data[$key];
+            if ($this->isSensitiveSetting($key) && ($value === '••••••••' || $value === '' || $value === null)) {
+                return (string) $config->getSetting($key, $default);
+            }
+            if (is_bool($value)) {
+                return $value ? 'true' : 'false';
+            }
+            if (is_array($value) || is_object($value)) {
+                return $default;
+            }
+
+            return trim((string) $value);
+        };
+
+        $enabled = $resolve(ConfigInterface::SMTP_ENABLED, 'false') === 'true';
+        if (!$enabled) {
+            return null;
+        }
+
+        $transport = strtolower($resolve(ConfigInterface::MAIL_TRANSPORT, 'smtp'));
+        $from = $resolve(ConfigInterface::SMTP_FROM, '');
+        if ($from === '' || !filter_var($from, FILTER_VALIDATE_EMAIL)) {
+            return ApiResponse::error(
+                'A valid From address (smtp_from) is required when email is enabled',
+                'MAIL_FROM_REQUIRED',
+                400,
+            );
+        }
+
+        $apiTransports = [
+            'resend',
+            'sendgrid',
+            'mailgun',
+            'postmark',
+            'brevo',
+            'mailersend',
+            'sparkpost',
+            'ses',
+            'mailkube',
+        ];
+
+        if ($transport === 'smtp') {
+            $host = $resolve(ConfigInterface::SMTP_HOST, '');
+            if ($host === '') {
+                return ApiResponse::error(
+                    'SMTP host is required when mail transport is smtp',
+                    'MAIL_SMTP_HOST_REQUIRED',
+                    400,
+                );
+            }
+
+            return null;
+        }
+
+        if (!in_array($transport, $apiTransports, true)) {
+            return ApiResponse::error(
+                'Invalid mail_transport value',
+                'INVALID_MAIL_TRANSPORT',
+                400,
+            );
+        }
+
+        $apiKey = $resolve(ConfigInterface::MAIL_API_KEY, '');
+        if ($apiKey === '') {
+            return ApiResponse::error(
+                'API key (mail_api_key) is required for HTTP mail providers',
+                'MAIL_API_KEY_REQUIRED',
+                400,
+            );
+        }
+
+        if ($transport === 'mailgun') {
+            $domain = $resolve(ConfigInterface::MAIL_API_DOMAIN, '');
+            if ($domain === '') {
+                return ApiResponse::error(
+                    'Mailgun sending domain (mail_api_domain) is required',
+                    'MAIL_API_DOMAIN_REQUIRED',
+                    400,
+                );
+            }
+        }
+
+        if ($transport === 'ses') {
+            $region = $resolve(ConfigInterface::MAIL_API_REGION, '');
+            if ($region === '') {
+                return ApiResponse::error(
+                    'AWS SES region (mail_api_region) is required (e.g. us-east-1)',
+                    'MAIL_API_REGION_REQUIRED',
+                    400,
+                );
+            }
+            if (!str_contains($apiKey, ':')) {
+                return ApiResponse::error(
+                    'Amazon SES API key must be ACCESS_KEY:SECRET_KEY',
+                    'MAIL_SES_KEY_FORMAT',
+                    400,
+                );
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Normalize an incoming setting value to the string stored in the database.
      *
      * @param array<string,mixed> $settingConfig
@@ -4516,6 +6359,22 @@ class SettingsController
         }
 
         return (string) $value;
+    }
+
+    /**
+     * A whole number as submitted: an integer, or a string of digits only.
+     * Anything else (a float, a sign, an exponent, a decimal point) gives null.
+     */
+    private static function wholeNumberFromRequest(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^\d{1,18}\z/', $value) === 1) {
+            return (int) $value;
+        }
+
+        return null;
     }
 
     private function settingValueTextLength(string $value): int

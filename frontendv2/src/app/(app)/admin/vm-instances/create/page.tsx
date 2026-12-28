@@ -55,6 +55,7 @@ import {
     ClipboardCheck,
     Network,
 } from 'lucide-react';
+import { useIpMask } from '@/hooks/useIpMask';
 
 interface VmNode {
     id: number;
@@ -73,6 +74,9 @@ interface FreeIp {
     ip: string;
     cidr: number | null;
     gateway: string | null;
+    address_scope?: 'public' | 'private';
+    assignment_mode?: 'static' | 'dhcp';
+    pve_node?: string | null;
 }
 
 interface VmTemplate {
@@ -99,6 +103,7 @@ type VmChoiceKind = 'node' | 'pveNode' | 'storage' | 'bridge' | 'retention';
 
 export default function VmInstancesCreatePage() {
     const { t } = useTranslation();
+    const privacyMask = useIpMask();
     const router = useRouter();
 
     const [currentStep, setCurrentStep] = useState(1);
@@ -119,6 +124,7 @@ export default function VmInstancesCreatePage() {
     const [creatingMessage, setCreatingMessage] = useState<string | null>(null);
 
     const [selectedOwner, setSelectedOwner] = useState<OwnerUser | null>(null);
+    const [isSystem, setIsSystem] = useState(false);
     const [ownerModalOpen, setOwnerModalOpen] = useState(false);
     const [owners, setOwners] = useState<OwnerUser[]>([]);
     const [ownerSearch, setOwnerSearch] = useState('');
@@ -140,16 +146,16 @@ export default function VmInstancesCreatePage() {
 
     const wizardSteps = [
         {
-            title: t('admin.vmInstances.wizard.step1_title') ?? 'Node & template',
-            subtitle: t('admin.vmInstances.wizard.step1_subtitle') ?? 'Choose node, template, and IP',
+            title: t('admin.vmInstances.wizard.step1_title'),
+            subtitle: t('admin.vmInstances.wizard.step1_subtitle'),
         },
         {
-            title: t('admin.vmInstances.wizard.step2_title') ?? 'Resources',
-            subtitle: t('admin.vmInstances.wizard.step2_subtitle') ?? 'CPU, memory, disk, and network',
+            title: t('admin.vmInstances.wizard.step2_title'),
+            subtitle: t('admin.vmInstances.wizard.step2_subtitle'),
         },
         {
-            title: t('admin.vmInstances.wizard.step3_title') ?? 'Details & owner',
-            subtitle: t('admin.vmInstances.wizard.step3_subtitle') ?? 'Hostname and assign owner',
+            title: t('admin.vmInstances.wizard.step3_title'),
+            subtitle: t('admin.vmInstances.wizard.step3_subtitle'),
         },
         {
             title: t('admin.vmInstances.wizard.step4_title'),
@@ -159,6 +165,7 @@ export default function VmInstancesCreatePage() {
 
     const [nodes, setNodes] = useState<VmNode[]>([]);
     const [nodeId, setNodeId] = useState<number>(0);
+    const [recommendedNodeId, setRecommendedNodeId] = useState<number | null>(null);
     const [pveNodes, setPveNodes] = useState<VmClusterNode[]>([]);
     const [pveNode, setPveNode] = useState('');
     const [memory, setMemory] = useState(1024);
@@ -213,6 +220,19 @@ export default function VmInstancesCreatePage() {
             .then((res) => setNodes(res.data.data?.vm_nodes ?? []))
             .catch((error) => toast.error(getApiErrorMessage(error, t, 'admin.vmInstances.errors.fetch_failed')))
             .finally(() => setLoadingPlans(false));
+        // Auto-placement: preselect the node recommended by the capacity overview.
+        axios
+            .get('/api/admin/vm-capacity')
+            .then((res) => {
+                const rec = res.data?.data?.recommended_node_id;
+                if (typeof rec === 'number') {
+                    setRecommendedNodeId(rec);
+                    setNodeId((cur) => (cur > 0 ? cur : rec));
+                }
+            })
+            .catch(() => {
+                // Without capacity info the admin simply picks a node.
+            });
     }, [t]);
 
     useEffect(() => {
@@ -246,7 +266,7 @@ export default function VmInstancesCreatePage() {
                 ]);
                 const ips = (ipsRes.data.data?.free_ips ?? []) as FreeIp[];
                 const tpls = (tplRes.data.data?.templates ?? []) as VmTemplate[];
-                setFreeIps(ips);
+                setFreeIps(ips); // refined once pveNode is known
                 setTemplates(tpls);
 
                 const preserve = opts?.preserveSelections === true;
@@ -280,6 +300,36 @@ export default function VmInstancesCreatePage() {
         if (nodeId > 0) setTemplateId(0);
         void loadNodeMeta();
     }, [nodeId, loadNodeMeta]);
+
+    useEffect(() => {
+        if (nodeId <= 0) return;
+        let cancelled = false;
+        (async () => {
+            try {
+                const { data } = await axios.get(`/api/admin/vm-nodes/${nodeId}/free-ips`, {
+                    params: pveNode ? { pve_node: pveNode } : undefined,
+                });
+                if (cancelled) return;
+                let ips = (data.data?.free_ips ?? []) as FreeIp[];
+                if (isLxcTemplate) {
+                    ips = ips.filter((ip) => (ip.assignment_mode ?? 'static') !== 'dhcp');
+                }
+                setFreeIps(ips);
+                setNetworks((prev) =>
+                    prev.map((row) =>
+                        row.vm_ip_id != null && ips.some((ip) => ip.id === row.vm_ip_id)
+                            ? row
+                            : { ...row, vm_ip_id: null },
+                    ),
+                );
+            } catch {
+                if (!cancelled) setFreeIps([]);
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [nodeId, pveNode, isLxcTemplate]);
 
     useEffect(() => {
         if (nodeId <= 0 || pveNode === '') {
@@ -352,7 +402,7 @@ export default function VmInstancesCreatePage() {
         }
         if (currentStep === 1) {
             if (nodeId <= 0) {
-                toast.error(t('admin.vmInstances.select_node') ?? 'Select a node first.');
+                toast.error(t('admin.vmInstances.select_node'));
                 return;
             }
             if (!pveNode) {
@@ -360,7 +410,7 @@ export default function VmInstancesCreatePage() {
                 return;
             }
             if (templateId <= 0) {
-                toast.error(t('admin.vmInstances.select_template') ?? 'Select a template.');
+                toast.error(t('admin.vmInstances.select_template'));
                 return;
             }
         }
@@ -370,7 +420,7 @@ export default function VmInstancesCreatePage() {
                 return;
             }
             if (primaryNetwork?.vm_ip_id == null) {
-                toast.error(t('admin.vmInstances.select_ip') ?? 'Select a primary IP.');
+                toast.error(t('admin.vmInstances.select_ip'));
                 return;
             }
             const selectedIps = networks.map((row) => row.vm_ip_id).filter((id): id is number => id != null);
@@ -388,7 +438,7 @@ export default function VmInstancesCreatePage() {
                 toast.error(t('admin.vmInstances.errors.hostname_required'));
                 return;
             }
-            if (!selectedOwner) {
+            if (!isSystem && !selectedOwner) {
                 toast.error(t('admin.vmInstances.errors.owner_required'));
                 return;
             }
@@ -434,7 +484,14 @@ export default function VmInstancesCreatePage() {
 
     const choiceOptions: ChoiceOption[] =
         choicePicker === 'node'
-            ? nodes.map((node) => ({ id: node.id, name: node.name, description: node.fqdn }))
+            ? nodes.map((node) => ({
+                  id: node.id,
+                  name:
+                      node.id === recommendedNodeId
+                          ? `${node.name} ★ ${t('admin.vdsCapacity.recommended')}`
+                          : node.name,
+                  description: node.fqdn,
+              }))
             : choicePicker === 'pveNode'
               ? pveNodes.map((node) => ({ id: node.node, name: node.node, description: node.status }))
               : choicePicker === 'storage'
@@ -491,7 +548,7 @@ export default function VmInstancesCreatePage() {
     const canProceedStep1 = nodeId > 0 && pveNode !== '' && templateId > 0;
     const noFreeIpsAvailable = nodeId > 0 && !loadingMeta && freeIps.length === 0;
     const hostnameValid = hostname.trim().length > 0;
-    const ownerSelected = selectedOwner != null;
+    const ownerSelected = isSystem || selectedOwner != null;
     const ciFieldsValid = isLxcTemplate || (ciUser.trim().length > 0 && ciPassword.trim().length > 0);
     const canCreate =
         currentStep === totalSteps &&
@@ -555,7 +612,10 @@ export default function VmInstancesCreatePage() {
             icon: UserCircle,
             items: [
                 { label: t('admin.vmInstances.hostname'), value: hostname.trim() },
-                { label: t('admin.vmInstances.owner'), value: selectedOwner?.username },
+                {
+                    label: t('admin.vmInstances.owner'),
+                    value: isSystem ? t('admin.system_resources.badge') : selectedOwner?.username,
+                },
                 ...(!isLxcTemplate ? [{ label: t('admin.vmInstances.ci_user_label'), value: ciUser.trim() }] : []),
             ],
         },
@@ -579,39 +639,37 @@ export default function VmInstancesCreatePage() {
             return;
         }
         if (!canProceedStep1) {
-            toast.error(
-                t('admin.vmInstances.select_node_template') ?? 'Select a node, template, and ensure IPs are available',
-            );
+            toast.error(t('admin.vmInstances.select_node_template'));
             return;
         }
         if (templateId <= 0) {
-            toast.error(t('admin.vmInstances.select_template') ?? 'Select a template');
+            toast.error(t('admin.vmInstances.select_template'));
             return;
         }
         if (freeIps.length === 0) {
-            toast.error(t('admin.vmInstances.no_free_ips') ?? 'No free IPs for this node.');
+            toast.error(t('admin.vmInstances.no_free_ips'));
             return;
         }
         if (primaryNetwork?.vm_ip_id == null) {
-            toast.error(t('admin.vmInstances.no_free_ips') ?? 'No free IPs for this node.');
+            toast.error(t('admin.vmInstances.no_free_ips'));
             return;
         }
         if (!hostname.trim()) {
-            toast.error(t('admin.vmInstances.errors.hostname_required') ?? 'Hostname is required.');
+            toast.error(t('admin.vmInstances.errors.hostname_required'));
             return;
         }
         if (!isLxcTemplate) {
             if (!ciUser.trim()) {
-                toast.error(t('admin.vmInstances.errors.ci_user_required') ?? 'Cloud-init username is required.');
+                toast.error(t('admin.vmInstances.errors.ci_user_required'));
                 return;
             }
             if (!ciPassword.trim()) {
-                toast.error(t('admin.vmInstances.errors.ci_password_required') ?? 'Cloud-init password is required.');
+                toast.error(t('admin.vmInstances.errors.ci_password_required'));
                 return;
             }
         }
-        if (!selectedOwner) {
-            toast.error(t('admin.vmInstances.errors.owner_required') ?? 'You must select an owner for this VM.');
+        if (!isSystem && !selectedOwner) {
+            toast.error(t('admin.vmInstances.errors.owner_required'));
             return;
         }
         setSubmitting(true);
@@ -641,19 +699,23 @@ export default function VmInstancesCreatePage() {
                 payload.ci_user = ciUser.trim();
                 payload.ci_password = ciPassword;
             }
-            if (selectedOwner?.uuid) payload.user_uuid = selectedOwner.uuid;
+            if (isSystem) {
+                payload.is_system = true;
+            } else if (selectedOwner?.uuid) {
+                payload.user_uuid = selectedOwner.uuid;
+            }
 
             const res = await axios.put('/api/admin/vm-instances', payload);
             const creationId = res.data?.data?.creation_id;
 
             if (res.status === 202 && creationId) {
                 toast.loading(t('admin.vmInstances.creating_clone'), { id: toastId });
-                setCreatingMessage(t('admin.vmInstances.creating_clone') ?? 'Cloning template…');
+                setCreatingMessage(t('admin.vmInstances.creating_clone'));
                 await pollCreationStatus(creationId, toastId);
                 return;
             }
 
-            toast.success(t('admin.vmInstances.create_success') ?? 'VM instance created successfully', { id: toastId });
+            toast.success(t('admin.vmInstances.create_success'), { id: toastId });
             router.push('/admin/vm-instances');
         } catch (err) {
             toast.error(getApiErrorMessage(err, t, 'admin.vmInstances.errors.fetch_failed'), { id: toastId });
@@ -677,7 +739,7 @@ export default function VmInstancesCreatePage() {
                 }
 
                 if (status === 'active' || status === 'completed') {
-                    toast.success(t('admin.vmInstances.create_success') ?? 'VM instance created successfully', {
+                    toast.success(t('admin.vmInstances.create_success'), {
                         id: toastId,
                     });
                     router.push('/admin/vm-instances');
@@ -710,18 +772,18 @@ export default function VmInstancesCreatePage() {
             }
             await new Promise((r) => setTimeout(r, intervalMs));
         }
-        toast.error(t('admin.vmInstances.creating_timeout') ?? 'Creation timed out', { id: toastId });
+        toast.error(t('admin.vmInstances.creating_timeout'), { id: toastId });
         setSubmitting(false);
         setCreatingMessage(null);
     };
 
     return (
-        <div className='mx-auto max-w-5xl pb-20'>
+        <div className='max-w-5xl pb-20'>
             <WidgetRenderer widgets={getWidgets('admin-vm-instances-create', 'top-of-page')} />
 
             <PageHeader
-                title={t('admin.vmInstances.create') ?? 'Create VM instance'}
-                description={t('admin.vmInstances.create_desc') ?? 'Provision a new VPS from a plan and template'}
+                title={t('admin.vmInstances.create')}
+                description={t('admin.vmInstances.create_desc')}
                 icon={Server}
                 actions={
                     <Button variant='outline' onClick={() => router.push('/admin/vm-instances')}>
@@ -734,11 +796,11 @@ export default function VmInstancesCreatePage() {
             <WidgetRenderer widgets={getWidgets('admin-vm-instances-create', 'after-header')} />
 
             {infraGate.status === 'blocked' && (
-                <div className='border-border/50 bg-card/70 mt-6 rounded-2xl border shadow-sm backdrop-blur-md'>
+                <div className='fp-surface mt-6 rounded-lg border'>
                     <div className='flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6'>
                         <div className='flex min-w-0 flex-1 gap-3'>
-                            <div className='bg-primary/12 text-primary ring-primary/20 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ring-1'>
-                                <AlertTriangle className='h-5 w-5' aria-hidden />
+                            <div className='fp-icon-tile flex h-9 w-9 shrink-0 items-center justify-center rounded-md'>
+                                <AlertTriangle className='h-4 w-4' aria-hidden />
                             </div>
                             <div className='min-w-0 space-y-1'>
                                 <p className='text-sm leading-snug font-semibold'>
@@ -762,13 +824,13 @@ export default function VmInstancesCreatePage() {
                                 type='button'
                                 variant='ghost'
                                 size='icon'
-                                className='text-muted-foreground hover:text-foreground h-10 w-10 rounded-xl'
+                                className='text-muted-foreground hover:text-foreground h-9 w-9'
                                 title={t('admin.vmInstances.recheck_infrastructure')}
                                 onClick={() => void refreshInfrastructureCheck()}
                             >
                                 <RefreshCw className='h-4 w-4' />
                             </Button>
-                            <Button asChild className='h-10 min-w-[8.5rem] rounded-xl px-5'>
+                            <Button asChild className='min-w-[8.5rem] px-5'>
                                 <Link
                                     href={infraGate.vpsLocations === 0 ? '/admin/locations' : '/admin/vds-nodes/create'}
                                     className='inline-flex items-center justify-center gap-2'
@@ -776,12 +838,12 @@ export default function VmInstancesCreatePage() {
                                     {infraGate.vpsLocations === 0 ? (
                                         <>
                                             <MapPin className='h-4 w-4 shrink-0' />
-                                            Add VPS location
+                                            {t('ui.admin.vmInstances.create.addVPSLocation')}
                                         </>
                                     ) : (
                                         <>
                                             <Server className='h-4 w-4 shrink-0' />
-                                            Create node
+                                            {t('ui.admin.vmInstances.create.createNode')}
                                         </>
                                     )}
                                 </Link>
@@ -791,12 +853,12 @@ export default function VmInstancesCreatePage() {
                 </div>
             )}
 
-            <div className='bg-card/50 border-border/50 mt-8 mb-12 rounded-2xl border p-6 backdrop-blur-xl'>
-                <StepIndicator steps={wizardSteps} currentStep={currentStep} />
+            <div className='fp-surface mt-6 mb-6 rounded-lg border px-4 py-3.5'>
+                <StepIndicator steps={wizardSteps} currentStep={currentStep} onStepClick={setCurrentStep} />
                 {loadingPlans && (
                     <p className='text-muted-foreground mt-4 flex items-center gap-2 text-sm'>
                         <Loader2 className='h-4 w-4 animate-spin' />
-                        {t('common.loading') ?? 'Loading nodes…'}
+                        {t('common.loading')}
                     </p>
                 )}
             </div>
@@ -805,32 +867,29 @@ export default function VmInstancesCreatePage() {
                 {currentStep === 1 && (
                     <div className='space-y-8'>
                         <PageCard
-                            title={t('admin.vmInstances.wizard.step1_title') ?? 'Node & template'}
+                            title={t('admin.vmInstances.wizard.step1_title')}
                             icon={Settings}
                             className='animate-in fade-in-0 slide-in-from-right-4 duration-300'
                         >
                             <div className='space-y-6'>
                                 <div className='space-y-3'>
                                     <Label className='flex items-center gap-1.5'>
-                                        {t('admin.vmInstances.node') ?? 'VDS Node'}
-                                        <span className='font-bold text-red-500'>*</span>
+                                        {t('admin.vmInstances.node')}
+                                        <span className='font-semibold text-red-500'>*</span>
                                     </Label>
                                     <PickerTrigger
                                         value={selectedNode?.name}
-                                        detail={selectedNode?.fqdn}
+                                        detail={privacyMask.text(selectedNode?.fqdn)}
                                         placeholder={t('admin.vmInstances.select_node')}
                                         disabled={loadingPlans || nodes.length === 0}
                                         onClick={() => setChoicePicker('node')}
                                     />
-                                    <p className='text-muted-foreground text-xs'>
-                                        {t('admin.vmInstances.node_help') ??
-                                            'Proxmox node where the VM will be created.'}
-                                    </p>
+                                    <p className='text-muted-foreground text-xs'>{t('admin.vmInstances.node_help')}</p>
                                 </div>
 
                                 {loadingMeta && (
                                     <p className='text-muted-foreground flex items-center gap-2 text-sm'>
-                                        <Loader2 className='h-4 w-4 animate-spin' /> {t('common.loading') ?? 'Loading…'}
+                                        <Loader2 className='h-4 w-4 animate-spin' /> {t('common.loading')}
                                     </p>
                                 )}
 
@@ -838,8 +897,8 @@ export default function VmInstancesCreatePage() {
                                     <>
                                         <div className='space-y-3'>
                                             <Label className='flex items-center gap-1.5'>
-                                                {t('admin.vmInstances.proxmox_node') ?? 'Proxmox Node'}
-                                                <span className='font-bold text-red-500'>*</span>
+                                                {t('admin.vmInstances.proxmox_node')}
+                                                <span className='font-semibold text-red-500'>*</span>
                                             </Label>
                                             <PickerTrigger
                                                 value={pveNode}
@@ -849,14 +908,13 @@ export default function VmInstancesCreatePage() {
                                                 onClick={() => setChoicePicker('pveNode')}
                                             />
                                             <p className='text-muted-foreground text-xs'>
-                                                {t('admin.vmInstances.proxmox_node_help') ??
-                                                    'Exact Proxmox cluster node where this VM will be created.'}
+                                                {t('admin.vmInstances.proxmox_node_help')}
                                             </p>
                                         </div>
                                         <div className='space-y-3'>
                                             <Label className='flex items-center gap-1.5'>
-                                                {t('admin.vmInstances.template') ?? 'Template'}
-                                                <span className='font-bold text-red-500'>*</span>
+                                                {t('admin.vmInstances.template')}
+                                                <span className='font-semibold text-red-500'>*</span>
                                             </Label>
                                             <div className='flex gap-2'>
                                                 <div
@@ -869,7 +927,7 @@ export default function VmInstancesCreatePage() {
                                                             setTemplatePickerOpen(true);
                                                         }
                                                     }}
-                                                    className='bg-muted/30 border-border/50 focus-visible:ring-ring flex h-11 flex-1 cursor-pointer items-center rounded-xl border px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-offset-2'
+                                                    className='fp-surface-inset focus-visible:ring-ring flex h-9 flex-1 cursor-pointer items-center rounded-md border px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-offset-2'
                                                 >
                                                     {selectedTemplate ? (
                                                         <div className='min-w-0'>
@@ -877,7 +935,8 @@ export default function VmInstancesCreatePage() {
                                                                 {selectedTemplate.name}
                                                             </div>
                                                             <div className='text-muted-foreground truncate font-mono text-xs'>
-                                                                VMID {selectedTemplate.template_file ?? '-'} ·{' '}
+                                                                {t('ui.admin.vmInstances.create.vMID')}{' '}
+                                                                {selectedTemplate.template_file ?? '-'} ·{' '}
                                                                 {selectedTemplate.guest_type === 'lxc'
                                                                     ? 'LXC'
                                                                     : 'QEMU/KVM'}
@@ -885,13 +944,14 @@ export default function VmInstancesCreatePage() {
                                                         </div>
                                                     ) : (
                                                         <span className='text-muted-foreground'>
-                                                            {t('admin.vmInstances.select_template') ??
-                                                                'Select template'}
+                                                            {t('admin.vmInstances.select_template')}
                                                         </span>
                                                     )}
                                                 </div>
                                                 <Button
+                                                    aria-label={t('common.search')}
                                                     type='button'
+                                                    variant='outline'
                                                     size='icon'
                                                     onClick={() => setTemplatePickerOpen(true)}
                                                     className='h-11 w-11'
@@ -906,14 +966,12 @@ export default function VmInstancesCreatePage() {
                                             )}
                                         </div>
                                         {noFreeIpsAvailable && (
-                                            <div className='rounded-xl border border-amber-500/30 bg-amber-500/10 p-4'>
-                                                <p className='text-sm font-medium text-amber-700 dark:text-amber-300'>
-                                                    {t('admin.vmInstances.no_free_ips') ??
-                                                        'No free IPs found for this node.'}
+                                            <div className='fp-surface-inset rounded-lg border p-4'>
+                                                <p className='text-foreground text-sm font-medium'>
+                                                    {t('admin.vmInstances.no_free_ips')}
                                                 </p>
-                                                <p className='mt-1 text-xs text-amber-700/90 dark:text-amber-300/90'>
-                                                    {t('admin.vmInstances.ip_pool_required') ??
-                                                        'Configure at least one IP in the node IP pool, then try again.'}
+                                                <p className='text-muted-foreground mt-1 text-xs'>
+                                                    {t('admin.vmInstances.ip_pool_required')}
                                                 </p>
                                                 <Button
                                                     type='button'
@@ -937,18 +995,18 @@ export default function VmInstancesCreatePage() {
                 {currentStep === 2 && (
                     <div className='space-y-8'>
                         <PageCard
-                            title={t('admin.vmInstances.wizard.step2_title') ?? 'Resources'}
+                            title={t('admin.vmInstances.wizard.step2_title')}
                             icon={Database}
                             className='animate-in fade-in-0 slide-in-from-right-4 duration-300'
                         >
                             <p className='text-muted-foreground mb-6 text-sm'>
-                                {t('admin.vmInstances.wizard.step2_subtitle') ?? 'CPU, memory, disk, and network'}
+                                {t('admin.vmInstances.wizard.step2_subtitle')}
                             </p>
                             <div className='grid grid-cols-1 gap-6 sm:grid-cols-2'>
                                 <div className='space-y-3'>
                                     <Label className='flex items-center gap-1.5'>
                                         <Database className='h-4 w-4' />
-                                        {t('admin.vmInstances.memory') ?? 'Memory (MB)'}
+                                        {t('admin.vmInstances.memory')}
                                     </Label>
                                     <SizeInput
                                         value={memory}
@@ -964,30 +1022,30 @@ export default function VmInstancesCreatePage() {
                                 <div className='space-y-3'>
                                     <Label className='flex items-center gap-1.5'>
                                         <Cpu className='h-4 w-4' />
-                                        {t('admin.vmInstances.cpus') ?? 'CPUs'}
+                                        {t('admin.vmInstances.cpus')}
                                     </Label>
                                     <Input
                                         type='number'
                                         min={1}
                                         value={cpus}
                                         onChange={(e) => setCpus(parseInt(e.target.value, 10) || 1)}
-                                        className='bg-muted/30 h-11'
+                                        className='bg-muted/30'
                                     />
                                 </div>
                                 <div className='space-y-3'>
-                                    <Label>{t('admin.vmInstances.cores') ?? 'Cores per CPU'}</Label>
+                                    <Label>{t('admin.vmInstances.cores')}</Label>
                                     <Input
                                         type='number'
                                         min={1}
                                         value={cores}
                                         onChange={(e) => setCores(parseInt(e.target.value, 10) || 1)}
-                                        className='bg-muted/30 h-11'
+                                        className='bg-muted/30'
                                     />
                                 </div>
                                 <div className='space-y-3'>
                                     <Label className='flex items-center gap-1.5'>
                                         <HardDrive className='h-4 w-4' />
-                                        {t('admin.vmInstances.disk') ?? 'Disk (GB)'}
+                                        {t('admin.vmInstances.disk')}
                                     </Label>
                                     <SizeInput
                                         value={disk}
@@ -1001,11 +1059,10 @@ export default function VmInstancesCreatePage() {
                                     />
                                 </div>
                                 <div className='space-y-3'>
-                                    <Label>{t('admin.vmInstances.storage') ?? 'Storage'}</Label>
+                                    <Label>{t('admin.vmInstances.storage')}</Label>
                                     {loadingStorage ? (
                                         <p className='text-muted-foreground flex items-center gap-2 py-2 text-sm'>
-                                            <Loader2 className='h-4 w-4 animate-spin' />{' '}
-                                            {t('common.loading') ?? 'Loading…'}
+                                            <Loader2 className='h-4 w-4 animate-spin' /> {t('common.loading')}
                                         </p>
                                     ) : storageList.length > 0 ? (
                                         <PickerTrigger
@@ -1018,16 +1075,15 @@ export default function VmInstancesCreatePage() {
                                             value={storage}
                                             onChange={(e) => setStorage(e.target.value)}
                                             placeholder='local'
-                                            className='bg-muted/30 h-11'
+                                            className='bg-muted/30'
                                         />
                                     )}
                                 </div>
                                 <div className='space-y-3'>
-                                    <Label>{t('admin.vmInstances.bridge') ?? 'Bridge'}</Label>
+                                    <Label>{t('admin.vmInstances.bridge')}</Label>
                                     {loadingBridges ? (
                                         <p className='text-muted-foreground flex items-center gap-2 py-2 text-sm'>
-                                            <Loader2 className='h-4 w-4 animate-spin' />{' '}
-                                            {t('common.loading') ?? 'Loading…'}
+                                            <Loader2 className='h-4 w-4 animate-spin' /> {t('common.loading')}
                                         </p>
                                     ) : bridges.length > 0 ? (
                                         <PickerTrigger
@@ -1040,34 +1096,32 @@ export default function VmInstancesCreatePage() {
                                             value={bridge}
                                             onChange={(e) => setBridge(e.target.value)}
                                             placeholder='vmbr0'
-                                            className='bg-muted/30 h-11'
+                                            className='bg-muted/30'
                                         />
                                     )}
                                 </div>
                                 <div className='space-y-3 sm:col-span-2'>
                                     <Label className='flex items-center gap-1.5'>
                                         <Network className='h-4 w-4' />
-                                        {t('admin.vmInstances.network') ?? 'Network'}
+                                        {t('admin.vmInstances.network')}
                                     </Label>
                                     <p className='text-muted-foreground text-xs'>
                                         {isLxcTemplate
-                                            ? (t('admin.vmInstances.network_multi_hint') ??
-                                              'Add or remove IPs (Proxmox net0, net1, …). Select one pool IP for each interface.')
-                                            : (t('admin.vmInstances.network_multi_qemu_hint') ??
-                                              'Add or remove IPs for this VM. FeatherPanel will keep NICs and cloud-init network config aligned automatically.')}
+                                            ? t('admin.vmInstances.network_multi_hint')
+                                            : t('admin.vmInstances.network_multi_qemu_hint')}
                                     </p>
                                     <div className='space-y-3'>
                                         {networks.map((row, index) => (
                                             <div
                                                 key={row.key}
-                                                className='border-border/50 bg-muted/20 flex flex-col gap-3 rounded-xl border p-4 sm:flex-row sm:items-center'
+                                                className='fp-surface-inset flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center'
                                             >
                                                 <div className='min-w-24'>
                                                     <div className='font-mono text-sm font-semibold'>{row.key}</div>
                                                     <div className='text-muted-foreground text-xs'>
                                                         {index === 0
-                                                            ? (t('admin.vmInstances.primary_ip') ?? 'Primary')
-                                                            : (t('admin.vmInstances.secondary_ip') ?? 'Secondary')}
+                                                            ? t('admin.vmInstances.primary_ip')
+                                                            : t('admin.vmInstances.secondary_ip')}
                                                     </div>
                                                 </div>
                                                 <div
@@ -1080,13 +1134,43 @@ export default function VmInstancesCreatePage() {
                                                             openIpPickerForRow(row.key, 'browse');
                                                         }
                                                     }}
-                                                    className='bg-muted/30 border-border/50 focus-visible:ring-ring flex h-11 flex-1 cursor-pointer items-center rounded-xl border px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-offset-2'
+                                                    className='fp-surface-inset focus-visible:ring-ring flex h-9 flex-1 cursor-pointer items-center rounded-md border px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-offset-2'
                                                 >
                                                     {row.vm_ip_id != null ? (
                                                         <div className='min-w-0'>
-                                                            <div className='truncate font-mono font-medium'>
-                                                                {freeIps.find((ip) => ip.id === row.vm_ip_id)?.ip ||
-                                                                    (t('admin.vmInstances.select_ip') ?? 'Select IP')}
+                                                            <div className='flex flex-wrap items-center gap-2'>
+                                                                <span className='truncate font-mono font-medium'>
+                                                                    {freeIps.find((ip) => ip.id === row.vm_ip_id)?.ip ||
+                                                                        t('admin.vmInstances.select_ip')}
+                                                                </span>
+                                                                {(() => {
+                                                                    const selected = freeIps.find(
+                                                                        (ip) => ip.id === row.vm_ip_id,
+                                                                    );
+                                                                    if (!selected) return null;
+                                                                    return (
+                                                                        <>
+                                                                            <span className='text-muted-foreground text-xs'>
+                                                                                {(selected.address_scope ??
+                                                                                    'public') === 'private'
+                                                                                    ? t(
+                                                                                          'admin.vdsNodes.ips.scope_private',
+                                                                                      )
+                                                                                    : t(
+                                                                                          'admin.vdsNodes.ips.scope_public',
+                                                                                      )}
+                                                                            </span>
+                                                                            <span className='text-muted-foreground text-xs'>
+                                                                                {(selected.assignment_mode ??
+                                                                                    'static') === 'dhcp'
+                                                                                    ? t('admin.vdsNodes.ips.mode_dhcp')
+                                                                                    : t(
+                                                                                          'admin.vdsNodes.ips.mode_static',
+                                                                                      )}
+                                                                            </span>
+                                                                        </>
+                                                                    );
+                                                                })()}
                                                             </div>
                                                             <div className='text-muted-foreground font-mono text-xs'>
                                                                 {(() => {
@@ -1094,13 +1178,13 @@ export default function VmInstancesCreatePage() {
                                                                         (ip) => ip.id === row.vm_ip_id,
                                                                     );
                                                                     if (!selected) return '';
-                                                                    return `${selected.cidr !== null ? `/${selected.cidr}` : 'No CIDR'} · ${selected.gateway || 'No gateway'}`;
+                                                                    return `${selected.cidr !== null ? `/${selected.cidr}` : t('ui.admin.vmInstances.create.noCIDR')} · ${selected.gateway || t('ui.admin.vmInstances.create.noGateway')}`;
                                                                 })()}
                                                             </div>
                                                         </div>
                                                     ) : (
                                                         <span className='text-muted-foreground'>
-                                                            {t('admin.vmInstances.select_ip') ?? 'Select IP'}
+                                                            {t('admin.vmInstances.select_ip')}
                                                         </span>
                                                     )}
                                                 </div>
@@ -1119,7 +1203,7 @@ export default function VmInstancesCreatePage() {
                                                     variant='ghost'
                                                     size='icon'
                                                     onClick={() => openIpPickerForRow(row.key, 'browse')}
-                                                    title={t('admin.vmInstances.select_ip') ?? 'Select IP'}
+                                                    title={t('admin.vmInstances.select_ip')}
                                                     className='self-end sm:self-auto'
                                                 >
                                                     <SearchIcon className='h-4 w-4' />
@@ -1139,8 +1223,7 @@ export default function VmInstancesCreatePage() {
                                     </div>
                                     <div className='flex items-center justify-between gap-3'>
                                         <p className='text-muted-foreground text-xs'>
-                                            {t('admin.vmInstances.ip_help') ??
-                                                'Leave on Auto to assign the first free IP from the node pool.'}
+                                            {t('admin.vmInstances.ip_help')}
                                         </p>
                                         <div className='flex items-center gap-2'>
                                             <Button
@@ -1150,11 +1233,11 @@ export default function VmInstancesCreatePage() {
                                                 onClick={() => openIpPickerForRow(networks[0]?.key || 'net0', 'create')}
                                             >
                                                 <Plus className='mr-2 h-4 w-4' />
-                                                Create IP
+                                                {t('ui.admin.vmInstances.create.createIP')}
                                             </Button>
                                             <Button type='button' variant='outline' size='sm' onClick={addNetworkRow}>
                                                 <Plus className='mr-2 h-4 w-4' />
-                                                {t('admin.vmInstances.add_ip') ?? 'Add IP'}
+                                                {t('admin.vmInstances.add_ip')}
                                             </Button>
                                         </div>
                                     </div>
@@ -1170,7 +1253,7 @@ export default function VmInstancesCreatePage() {
                                 <div className='space-y-3'>
                                     <Label className='flex items-center gap-1.5'>
                                         <Database className='h-4 w-4' />
-                                        {t('admin.vmInstances.backups.limit_label_create') ?? 'Backup limit'}
+                                        {t('admin.vmInstances.backups.limit_label_create')}
                                     </Label>
                                     <Input
                                         type='number'
@@ -1182,17 +1265,14 @@ export default function VmInstancesCreatePage() {
                                                 Math.max(0, Math.min(100, parseInt(e.target.value, 10) || 0)),
                                             )
                                         }
-                                        className='bg-muted/30 h-11'
+                                        className='bg-muted/30'
                                     />
                                     <p className='text-muted-foreground text-xs'>
-                                        {t('admin.vmInstances.backups.limit_help') ??
-                                            'Maximum number of backups allowed for this instance (0 = no backups).'}
+                                        {t('admin.vmInstances.backups.limit_help')}
                                     </p>
                                 </div>
                                 <div className='space-y-3'>
-                                    <Label>
-                                        {t('admin.vmInstances.backups.retention_label_create') ?? 'Backup retention'}
-                                    </Label>
+                                    <Label>{t('admin.vmInstances.backups.retention_label_create')}</Label>
                                     <PickerTrigger
                                         value={t(
                                             backupRetentionMode === 'hard_limit'
@@ -1205,8 +1285,7 @@ export default function VmInstancesCreatePage() {
                                         onClick={() => setChoicePicker('retention')}
                                     />
                                     <p className='text-muted-foreground text-xs'>
-                                        {t('admin.vmInstances.backups.retention_help_create') ??
-                                            'Inherit uses the panel default. FIFO rolls the oldest backup when full.'}
+                                        {t('admin.vmInstances.backups.retention_help_create')}
                                     </p>
                                 </div>
                             </div>
@@ -1217,28 +1296,27 @@ export default function VmInstancesCreatePage() {
                 {currentStep === 3 && (
                     <div className='space-y-8'>
                         <PageCard
-                            title={t('admin.vmInstances.wizard.step3_title') ?? 'Details & owner'}
+                            title={t('admin.vmInstances.wizard.step3_title')}
                             icon={UserCircle}
                             className='animate-in fade-in-0 slide-in-from-right-4 duration-300'
                         >
                             <p className='text-muted-foreground mb-6 text-sm'>
-                                {t('admin.vmInstances.wizard.step3_subtitle') ?? 'Hostname and assign owner'}
+                                {t('admin.vmInstances.wizard.step3_subtitle')}
                             </p>
                             <div className='space-y-6'>
                                 <div className='space-y-3'>
                                     <Label className='flex items-center gap-1.5'>
-                                        {t('admin.vmInstances.hostname') ?? 'Hostname'}
-                                        <span className='font-bold text-red-500'>*</span>
+                                        {t('admin.vmInstances.hostname')}
+                                        <span className='font-semibold text-red-500'>*</span>
                                     </Label>
                                     <Input
                                         value={hostname}
                                         onChange={(e) => setHostname(e.target.value)}
                                         placeholder='e.g. my-vm or web-01'
-                                        className='bg-muted/30 h-11'
+                                        className='bg-muted/30'
                                     />
                                     <p className='text-muted-foreground text-xs'>
-                                        {t('admin.vmInstances.hostname_help') ??
-                                            'Valid DNS name: only letters, numbers, and hyphens (e.g. my-vm). Required.'}
+                                        {t('admin.vmInstances.hostname_help')}
                                     </p>
                                 </div>
 
@@ -1246,69 +1324,76 @@ export default function VmInstancesCreatePage() {
                                     <div className='grid grid-cols-1 gap-6 sm:grid-cols-2'>
                                         <div className='space-y-3'>
                                             <Label className='flex items-center gap-1.5'>
-                                                {t('admin.vmInstances.ci_user_label') ?? 'Cloud-init user'}
-                                                <span className='font-bold text-red-500'>*</span>
+                                                {t('admin.vmInstances.ci_user_label')}
+                                                <span className='font-semibold text-red-500'>*</span>
                                             </Label>
                                             <Input
                                                 value={ciUser}
                                                 onChange={(e) => setCiUser(e.target.value)}
                                                 placeholder='root'
-                                                className='bg-muted/30 h-11'
+                                                className='bg-muted/30'
                                             />
                                             <p className='text-muted-foreground text-xs'>
-                                                {t('admin.vmInstances.ci_user_help') ??
-                                                    'This user will be created inside the VM as the cloud-init ciuser. On Debian/Ubuntu images this user normally has passwordless sudo.'}
+                                                {t('admin.vmInstances.ci_user_help')}
                                             </p>
                                         </div>
                                         <div className='space-y-3'>
                                             <Label className='flex items-center gap-1.5'>
-                                                {t('admin.vmInstances.ci_password_label') ?? 'Cloud-init password'}
-                                                <span className='font-bold text-red-500'>*</span>
+                                                {t('admin.vmInstances.ci_password_label')}
+                                                <span className='font-semibold text-red-500'>*</span>
                                             </Label>
                                             <Input
                                                 type='password'
                                                 value={ciPassword}
                                                 onChange={(e) => setCiPassword(e.target.value)}
-                                                placeholder='Strong password for VM login'
-                                                className='bg-muted/30 h-11'
+                                                placeholder={t('ui.admin.vmInstances.create.strongPasswordForVMLogin')}
+                                                className='bg-muted/30'
                                             />
                                             <p className='text-muted-foreground text-xs'>
-                                                {t('admin.vmInstances.ci_password_help') ??
-                                                    'This is written to the cloud-init cipassword and lets you log in via console/SSH. Store it somewhere safe; the panel only shows it during creation.'}
+                                                {t('admin.vmInstances.ci_password_help')}
                                             </p>
                                         </div>
                                     </div>
                                 )}
 
-                                <div className='space-y-3'>
-                                    <Label className='flex items-center gap-1.5'>
-                                        {t('admin.vmInstances.owner') ?? 'Owner'}
-                                        <span className='font-bold text-red-500'>*</span>
-                                    </Label>
-                                    <div className='flex gap-2'>
-                                        <PickerTrigger
-                                            value={selectedOwner?.username}
-                                            detail={selectedOwner?.email}
-                                            placeholder={t('admin.vmInstances.select_owner')}
-                                            onClick={openOwnerPicker}
-                                        />
-                                        {selectedOwner && (
-                                            <Button
-                                                type='button'
-                                                size='icon'
-                                                variant='ghost'
-                                                onClick={() => setSelectedOwner(null)}
-                                                className='h-11 w-11'
-                                                title={t('admin.vmInstances.clear_owner') ?? 'Clear owner'}
-                                            >
-                                                ×
-                                            </Button>
-                                        )}
+                                <SettingToggleCard
+                                    title={t('admin.system_resources.vm_toggle')}
+                                    description={t('admin.system_resources.vm_toggle_help')}
+                                    checked={isSystem}
+                                    onCheckedChange={setIsSystem}
+                                />
+
+                                {!isSystem && (
+                                    <div className='space-y-3'>
+                                        <Label className='flex items-center gap-1.5'>
+                                            {t('admin.vmInstances.owner')}
+                                            <span className='font-semibold text-red-500'>*</span>
+                                        </Label>
+                                        <div className='flex gap-2'>
+                                            <PickerTrigger
+                                                value={selectedOwner?.username}
+                                                detail={privacyMask.text(selectedOwner?.email)}
+                                                placeholder={t('admin.vmInstances.select_owner')}
+                                                onClick={openOwnerPicker}
+                                            />
+                                            {selectedOwner && (
+                                                <Button
+                                                    type='button'
+                                                    size='icon'
+                                                    variant='ghost'
+                                                    onClick={() => setSelectedOwner(null)}
+                                                    className='h-11 w-11'
+                                                    title={t('admin.vmInstances.clear_owner')}
+                                                >
+                                                    ×
+                                                </Button>
+                                            )}
+                                        </div>
+                                        <p className='text-muted-foreground text-xs'>
+                                            {t('admin.vmInstances.owner_help')}
+                                        </p>
                                     </div>
-                                    <p className='text-muted-foreground text-xs'>
-                                        {t('admin.vmInstances.owner_help') ?? 'Assign this VM to a user. Required.'}
-                                    </p>
-                                </div>
+                                )}
                             </div>
                         </PageCard>
                     </div>
@@ -1326,7 +1411,7 @@ export default function VmInstancesCreatePage() {
                                 return (
                                     <section
                                         key={group.step}
-                                        className='border-border/50 bg-muted/15 rounded-2xl border p-5'
+                                        className='border-border/50 bg-muted/15 rounded-lg border p-5'
                                     >
                                         <div className='mb-4 flex items-center justify-between gap-3'>
                                             <h3 className='flex items-center gap-2 text-base font-semibold'>
@@ -1342,7 +1427,7 @@ export default function VmInstancesCreatePage() {
                                                 {t('common.edit')}
                                             </Button>
                                         </div>
-                                        <dl className='grid gap-4 sm:grid-cols-2'>
+                                        <dl className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
                                             {group.items.map((item) => (
                                                 <div key={item.label} className='min-w-0'>
                                                     <dt className='text-muted-foreground text-xs font-medium'>
@@ -1352,7 +1437,7 @@ export default function VmInstancesCreatePage() {
                                                         className='mt-1 truncate text-sm font-semibold'
                                                         title={item.value || undefined}
                                                     >
-                                                        {item.value || '—'}
+                                                        {item.value || '-'}
                                                     </dd>
                                                 </div>
                                             ))}
@@ -1370,7 +1455,7 @@ export default function VmInstancesCreatePage() {
                     </p>
                 )}
 
-                <div className='bg-card/50 border-border/50 mt-8 flex items-center justify-between rounded-2xl border p-6 backdrop-blur-xl'>
+                <div className='fp-surface mt-8 flex items-center justify-between rounded-lg border p-6'>
                     <Button
                         type='button'
                         variant='outline'
@@ -1409,11 +1494,11 @@ export default function VmInstancesCreatePage() {
                             data-fp-save-shortcut
                         >
                             {submitting ? (
-                                <>{t('admin.vmInstances.creating_clone') ?? 'Creating…'}</>
+                                <>{t('admin.vmInstances.creating_clone')}</>
                             ) : (
                                 <>
                                     <Plus className='h-4 w-4' />
-                                    {t('admin.vmInstances.create') ?? 'Create instance'}
+                                    {t('admin.vmInstances.create')}
                                 </>
                             )}
                         </Button>

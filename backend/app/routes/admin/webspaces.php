@@ -22,6 +22,7 @@ use Symfony\Component\HttpFoundation\Request;
 use App\Controllers\Admin\WebSpacesController;
 use Symfony\Component\Routing\RouteCollection;
 use App\Controllers\Admin\WebSpaceDnsController;
+use App\Controllers\Admin\WebspaceUptimeController;
 
 return function (RouteCollection $routes): void {
     App::getInstance(true)->registerAdminRoute(
@@ -30,6 +31,16 @@ return function (RouteCollection $routes): void {
         '/api/admin/webspaces',
         function (Request $request) {
             return (new WebSpacesController())->index($request);
+        },
+        Permissions::ADMIN_WEBSPACES_VIEW,
+    );
+
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-webspaces-uptime',
+        '/api/admin/webspaces/uptime',
+        function (Request $request) {
+            return (new WebspaceUptimeController())->index($request);
         },
         Permissions::ADMIN_WEBSPACES_VIEW,
     );
@@ -71,6 +82,21 @@ return function (RouteCollection $routes): void {
         '/api/admin/webspaces/infrastructure-readiness',
         function (Request $request) {
             return (new WebSpacesController())->infrastructureReadiness($request);
+        },
+        Permissions::ADMIN_WEBSPACES_VIEW,
+    );
+
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-webspaces-show-by-external-id',
+        '/api/admin/webspaces/external/{externalId}',
+        function (Request $request, array $args) {
+            $externalId = (string) ($args['externalId'] ?? '');
+            if (trim($externalId) === '') {
+                return ApiResponse::error('Missing external ID', 'INVALID_EXTERNAL_ID', 400);
+            }
+
+            return (new WebSpacesController())->showByExternalId($request, $externalId);
         },
         Permissions::ADMIN_WEBSPACES_VIEW,
     );

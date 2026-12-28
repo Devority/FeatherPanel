@@ -15,15 +15,17 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { BlockedState } from '@/components/featherui/BlockedState';
 import * as React from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import axios, { isAxiosError } from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { useVmInstance } from '@/contexts/VmInstanceContext';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { VdsPageHeader } from '@/components/vds/VdsPageHeader';
+import { VdsPageLoading } from '@/components/vds/VdsPageLoading';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { EmptyState } from '@/components/featherui/EmptyState';
-import { Users, Plus, RefreshCw, Trash2, User, Loader2, AlertTriangle, Lock, Shield, CheckCircle2 } from 'lucide-react';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { Users, Plus, RefreshCw, Trash2, User, Loader2, AlertTriangle, Shield, CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Dialog, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
@@ -33,7 +35,18 @@ import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
 
-const VM_PERMISSIONS = ['power', 'console', 'backup', 'reinstall', 'settings', 'activity.read'];
+const VM_PERMISSIONS = [
+    'power',
+    'console',
+    'backup',
+    'snapshot',
+    'reinstall',
+    'settings',
+    'iso.upload',
+    'firewall',
+    'schedules',
+    'activity.read',
+];
 
 interface VmSubuser {
     id: number;
@@ -68,6 +81,8 @@ export default function VdsSubusersPage() {
     const [editPerms, setEditPerms] = React.useState<string[]>([]);
     const [savingPerms, setSavingPerms] = React.useState(false);
 
+    const [loadError, setLoadError] = React.useState<string | null>(null);
+
     const fetchSubusers = React.useCallback(async () => {
         if (!id) return;
         setLoading(true);
@@ -75,6 +90,7 @@ export default function VdsSubusersPage() {
             const { data } = await axios.get<{ success: boolean; data: { subusers: VmSubuser[] } }>(
                 `/api/user/vm-instances/${id}/subusers`,
             );
+            setLoadError(null);
             if (data.success) {
                 setSubusers(data.data.subusers || []);
             }
@@ -84,7 +100,7 @@ export default function VdsSubusersPage() {
                 router.push(`/vds/${id}`);
                 return;
             }
-            toast.error(getApiErrorMessage(error, t, 'vds.subusers.fetch_failed'));
+            setLoadError(getApiErrorMessage(error, t, 'vds.subusers.fetch_failed'));
         } finally {
             setLoading(false);
         }
@@ -195,37 +211,26 @@ export default function VdsSubusersPage() {
     };
 
     if (instanceLoading || loading) {
-        return (
-            <div className='flex flex-col items-center justify-center py-24'>
-                <Loader2 className='text-primary h-12 w-12 animate-spin opacity-50' />
-                <p className='text-muted-foreground mt-4 animate-pulse font-medium'>Loading subusers…</p>
-            </div>
-        );
+        return <VdsPageLoading label={t('ui.vds.users.loadingSubusers')} />;
     }
 
     if (!instance) {
         return (
             <div className='flex flex-col items-center justify-center py-24 text-center'>
                 <AlertTriangle className='text-destructive mb-4 h-12 w-12' />
-                <h2 className='text-xl font-black'>{t('vds.console.not_found_title')}</h2>
+                <h2 className='text-xl font-semibold'>{t('vds.console.not_found_title')}</h2>
             </div>
         );
     }
 
     if (!instance.is_owner) {
         return (
-            <div className='flex flex-col items-center justify-center space-y-6 py-24 text-center'>
-                <div className='flex h-20 w-20 items-center justify-center rounded-3xl bg-red-500/10'>
-                    <Lock className='h-10 w-10 text-red-400' />
-                </div>
-                <div>
-                    <h2 className='text-2xl font-black'>{t('common.accessDenied')}</h2>
-                    <p className='text-muted-foreground mt-2'>{t('vds.subusers.owner_only')}</p>
-                </div>
-                <Button variant='outline' onClick={() => router.push(`/vds/${id}`)}>
-                    Go Back
-                </Button>
-            </div>
+            <BlockedState
+                title={t('common.accessDenied')}
+                description={t('vds.subusers.owner_only')}
+                actionLabel={t('common.goBack')}
+                onAction={() => router.push(`/vds/${id}`)}
+            />
         );
     }
 
@@ -233,23 +238,25 @@ export default function VdsSubusersPage() {
         <div className='space-y-8 pb-12'>
             <WidgetRenderer widgets={getWidgets('vds-users', 'top-of-page')} />
 
-            <PageHeader
+            <VdsPageHeader
                 title={t('navigation.items.users') || t('vds.subusers.title')}
                 description={
-                    <div className='flex items-center gap-3'>
+                    <div className='flex flex-wrap items-center gap-x-3 gap-y-2'>
                         <span>{t('vds.subusers.description')}</span>
-                        <span className='bg-primary/5 text-primary border-primary/20 rounded-full border px-3 py-1 text-[10px] font-black tracking-widest uppercase'>
-                            {subusers.length} {t('common.users')}
-                        </span>
+                        {subusers.length > 0 && (
+                            <span className='bg-primary/5 text-muted-foreground border-primary/20 inline-flex h-6 items-center rounded-md border px-2 text-xs font-medium whitespace-nowrap'>
+                                {t('vds.subusers.count', { count: String(subusers.length) })}
+                            </span>
+                        )}
                     </div>
                 }
                 actions={
-                    <div className='flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3'>
+                    <div className='flex w-full items-center gap-2 sm:w-auto sm:gap-3'>
                         {subusers.length > 0 && (
                             <Button
                                 size='default'
                                 onClick={() => setIsAddOpen(true)}
-                                className='shadow-primary/20 order-1 w-full rounded-2xl shadow-lg sm:order-2 sm:w-auto'
+                                className='order-1 flex-1 sm:order-2 sm:flex-none'
                             >
                                 <Plus className='mr-2 h-4 w-4' />
                                 {t('vds.subusers.add')}
@@ -260,7 +267,7 @@ export default function VdsSubusersPage() {
                             size='default'
                             onClick={fetchSubusers}
                             disabled={loading}
-                            className='order-2 rounded-2xl sm:order-1'
+                            className='order-2 sm:order-1'
                             aria-label={t('common.refresh')}
                         >
                             <RefreshCw className={cn('h-4 w-4 sm:mr-2', loading && 'animate-spin')} />
@@ -270,64 +277,72 @@ export default function VdsSubusersPage() {
                 }
             />
 
-            {subusers.length === 0 ? (
+            {loadError && subusers.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => fetchSubusers()} />
+            ) : subusers.length === 0 ? (
                 <EmptyState
                     title={t('vds.subusers.no_subusers')}
-                    description='Add a subuser to grant them access to this VDS instance.'
+                    description={t('ui.vds.users.addASubuserToGrantThem')}
                     icon={Users}
                     action={
-                        <Button size='default' onClick={() => setIsAddOpen(true)} className='h-14 px-10 text-lg'>
-                            <Plus className='mr-2 h-6 w-6' />
-                            Add Subuser
+                        <Button size='default' onClick={() => setIsAddOpen(true)}>
+                            <Plus className='mr-2 h-4 w-4' />
+                            {t('ui.vds.users.addSubuser')}
                         </Button>
                     }
                 />
             ) : (
-                <div className='grid grid-cols-1 gap-4'>
-                    {subusers.map((sub) => (
-                        <ResourceCard
-                            key={sub.id}
-                            icon={Users}
-                            iconWrapperClassName='bg-primary/10 border-primary/20 text-primary'
-                            title={sub.username || `User #${sub.user_id}`}
-                            description={
-                                <div className='mt-1 flex flex-wrap gap-2'>
-                                    {(sub.permissions || []).map((p) => (
+                <div className='fp-surface divide-border/60 divide-y overflow-hidden rounded-lg border'>
+                    {subusers.map((sub) => {
+                        const name = sub.username || `User #${sub.user_id}`;
+                        const perms = sub.permissions || [];
+                        return (
+                            <div
+                                key={sub.id}
+                                className='flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:flex-nowrap'
+                            >
+                                <span className='bg-muted text-foreground flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-semibold uppercase'>
+                                    {name.charAt(0)}
+                                </span>
+                                <div className='min-w-0 flex-1'>
+                                    <p className='truncate text-sm font-medium'>{name}</p>
+                                    {sub.email && <p className='text-muted-foreground truncate text-xs'>{sub.email}</p>}
+                                </div>
+                                <div className='hidden min-w-0 flex-1 flex-wrap items-center gap-1 md:flex'>
+                                    {perms.slice(0, 3).map((p) => (
                                         <span
                                             key={p}
-                                            className='bg-primary/5 text-primary border-primary/20 rounded-full border px-2 py-0.5 text-[10px] font-black tracking-widest uppercase'
+                                            className='bg-muted text-muted-foreground rounded-md px-1.5 py-0.5 font-mono text-[11px]'
                                         >
                                             {p}
                                         </span>
                                     ))}
+                                    {perms.length > 3 && (
+                                        <span className='text-muted-foreground text-xs'>+{perms.length - 3}</span>
+                                    )}
                                 </div>
-                            }
-                            actions={
-                                <div className='flex items-center gap-3'>
-                                    <Button
-                                        variant='ghost'
-                                        size='sm'
-                                        onClick={() => openPermissions(sub)}
-                                        className='h-8 rounded-lg px-3 text-xs hover:bg-white/10'
-                                    >
+                                <div className='ml-auto flex shrink-0 items-center gap-1'>
+                                    <Button variant='outline' size='sm' onClick={() => openPermissions(sub)}>
                                         <Shield className='mr-1.5 h-3.5 w-3.5' />
-                                        Permissions
+                                        {t('ui.vds.users.permissions')}
                                     </Button>
                                     <Button
-                                        variant='destructive'
-                                        size='sm'
+                                        aria-label={t('common.delete')}
+                                        title={t('common.delete')}
+                                        variant='ghost'
+                                        size='icon'
                                         onClick={() => {
                                             setSelectedSubuser(sub);
                                             setIsDeleteOpen(true);
                                         }}
-                                        className='h-8 w-8 p-0'
+                                        className='hover:bg-destructive/10 hover:text-destructive h-8 w-8'
                                     >
-                                        <Trash2 className='h-3.5 w-3.5' />
+                                        <Trash2 className='h-4 w-4' />
                                     </Button>
                                 </div>
-                            }
-                        />
-                    ))}
+                            </div>
+                        );
+                    })}
                 </div>
             )}
 
@@ -343,39 +358,37 @@ export default function VdsSubusersPage() {
             >
                 <DialogHeader>
                     <DialogTitle>{t('vds.subusers.add')}</DialogTitle>
-                    <DialogDescription>
-                        {'Enter the email address of the user you want to add and select their permissions.'}
-                    </DialogDescription>
+                    <DialogDescription>{t('ui.vds.users.enterTheEmailAddressOfThe')}</DialogDescription>
                 </DialogHeader>
                 <div className='space-y-6 py-4'>
                     <div className='space-y-2'>
-                        <label className='text-muted-foreground text-sm font-black tracking-wider uppercase'>
-                            Email Address
+                        <label className='text-muted-foreground text-sm font-semibold'>
+                            {t('ui.vds.users.emailAddress')}
                         </label>
                         <div className='relative'>
-                            <User className='text-muted-foreground absolute top-1/2 left-4 z-10 h-5 w-5 -translate-y-1/2' />
+                            <User className='text-muted-foreground absolute top-1/2 left-3 z-10 h-4 w-4 -translate-y-1/2' />
                             <Input
                                 value={addEmail}
                                 onChange={(e) => setAddEmail(e.target.value)}
                                 onKeyDown={(e) => e.key === 'Enter' && handleAdd()}
                                 type='email'
                                 placeholder={t('vds.subusers.email_placeholder')}
-                                className='h-14 rounded-2xl pl-12'
+                                className='pl-9'
                             />
                         </div>
                     </div>
                     <div className='space-y-3'>
-                        <label className='text-muted-foreground text-sm font-black tracking-wider uppercase'>
-                            Permissions
+                        <label className='text-muted-foreground text-sm font-semibold'>
+                            {t('ui.vds.users.permissions')}
                         </label>
                         <div className='space-y-2'>
                             {VM_PERMISSIONS.map((permKey) => (
                                 <label
                                     key={permKey}
                                     className={cn(
-                                        'flex cursor-pointer items-start gap-4 rounded-2xl border p-4 transition-all',
+                                        'flex cursor-pointer items-start gap-4 rounded-lg border p-4 transition-all',
                                         addPermissions.includes(permKey)
-                                            ? 'bg-primary/5 border-primary/20 shadow-[0_0_20px_-10px_rgba(var(--primary),0.2)]'
+                                            ? 'bg-primary/5 border-primary/20'
                                             : 'bg-card/30 border-border/10 hover:border-border/30',
                                     )}
                                 >
@@ -400,7 +413,7 @@ export default function VdsSubusersPage() {
                                         </div>
                                     </div>
                                     <div>
-                                        <div className='text-sm font-bold'>
+                                        <div className='text-sm font-semibold'>
                                             {t(`vds.subusers.permissions.${permKey}.label`) || permKey}
                                         </div>
                                         <div className='text-muted-foreground mt-0.5 text-xs'>
@@ -418,22 +431,17 @@ export default function VdsSubusersPage() {
                         size='default'
                         onClick={() => setIsAddOpen(false)}
                         disabled={addLoading}
-                        className='rounded-2xl'
+                        className='rounded-lg'
                     >
                         {t('common.cancel')}
                     </Button>
-                    <Button
-                        size='default'
-                        onClick={handleAdd}
-                        disabled={addLoading || !addEmail}
-                        className='rounded-2xl'
-                    >
+                    <Button size='default' onClick={handleAdd} disabled={addLoading || !addEmail}>
                         {addLoading ? (
                             <Loader2 className='mr-2 h-5 w-5 animate-spin' />
                         ) : (
-                            <Plus className='mr-2 h-5 w-5' />
+                            <Plus className='mr-2 h-4 w-4' />
                         )}
-                        Add
+                        {t('ui.vds.users.add')}
                     </Button>
                 </div>
             </Dialog>
@@ -458,21 +466,15 @@ export default function VdsSubusersPage() {
                         size='default'
                         onClick={() => setIsDeleteOpen(false)}
                         disabled={deleting}
-                        className='rounded-2xl'
+                        className='rounded-lg'
                     >
                         {t('common.cancel')}
                     </Button>
-                    <Button
-                        variant='destructive'
-                        size='default'
-                        onClick={handleDelete}
-                        disabled={deleting}
-                        className='rounded-2xl'
-                    >
+                    <Button variant='destructive' size='default' onClick={handleDelete} disabled={deleting}>
                         {deleting ? (
                             <Loader2 className='mr-2 h-5 w-5 animate-spin' />
                         ) : (
-                            <Trash2 className='mr-2 h-5 w-5' />
+                            <Trash2 className='mr-2 h-4 w-4' />
                         )}
                         {t('common.delete')}
                     </Button>
@@ -499,9 +501,9 @@ export default function VdsSubusersPage() {
                         <label
                             key={permKey}
                             className={cn(
-                                'flex cursor-pointer items-start gap-4 rounded-2xl border p-4 transition-all',
+                                'flex cursor-pointer items-start gap-4 rounded-lg border p-4 transition-all',
                                 editPerms.includes(permKey)
-                                    ? 'bg-primary/5 border-primary/20 shadow-[0_0_20px_-10px_rgba(var(--primary),0.2)]'
+                                    ? 'bg-primary/5 border-primary/20'
                                     : 'bg-card/30 border-border/10 hover:border-border/30',
                             )}
                         >
@@ -524,7 +526,7 @@ export default function VdsSubusersPage() {
                                 </div>
                             </div>
                             <div>
-                                <div className='text-sm font-bold'>
+                                <div className='text-sm font-semibold'>
                                     {t(`vds.subusers.permissions.${permKey}.label`) || permKey}
                                 </div>
                                 <div className='text-muted-foreground mt-0.5 text-xs'>
@@ -533,7 +535,7 @@ export default function VdsSubusersPage() {
                             </div>
                         </label>
                     ))}
-                    <div className='text-primary/80 bg-primary/5 border-primary/10 flex items-center gap-3 rounded-2xl border px-5 py-4 text-xs font-black tracking-widest uppercase'>
+                    <div className='text-primary/80 bg-primary/5 border-primary/10 flex items-center gap-3 rounded-lg border px-5 py-4 text-xs font-medium'>
                         <Shield className='h-4 w-4' />
                         {editPerms.length} permission{editPerms.length !== 1 ? 's' : ''} selected
                     </div>
@@ -544,15 +546,15 @@ export default function VdsSubusersPage() {
                         size='default'
                         onClick={() => setIsPermOpen(false)}
                         disabled={savingPerms}
-                        className='rounded-2xl'
+                        className='rounded-lg'
                     >
                         {t('common.cancel')}
                     </Button>
-                    <Button size='default' onClick={savePermissions} disabled={savingPerms} className='rounded-2xl'>
+                    <Button size='default' onClick={savePermissions} disabled={savingPerms}>
                         {savingPerms ? (
                             <Loader2 className='mr-2 h-5 w-5 animate-spin' />
                         ) : (
-                            <RefreshCw className='mr-2 h-5 w-5' />
+                            <RefreshCw className='mr-2 h-4 w-4' />
                         )}
                         {t('common.saveChanges')}
                     </Button>

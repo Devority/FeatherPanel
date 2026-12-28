@@ -27,8 +27,8 @@ class ApiClient
     /**
      * Explicit versioned marker stored ahead of ciphertext in private_key.
      * decryptValue() heuristically treats any base64 blob whose decoded length is
-     * at least a 24-byte nonce as ciphertext — including normal fp_ keys and
-     * other base64-shaped legacy plaintext — so unmarked rows must never be
+     * at least a 24-byte nonce as ciphertext - including normal fp_ keys and
+     * other base64-shaped legacy plaintext - so unmarked rows must never be
      * passed through decryptValue().
      */
     public const PRIVATE_KEY_ENC_PREFIX = 'enc:v1:';
@@ -85,10 +85,18 @@ class ApiClient
         // index - it does not let anyone recover or forge the private key.
         $data = array_merge($data, self::preparePrivateKeyForStorage($data['private_key']));
 
+        // New keys keep the public and the private key apart: only keys that existed
+        // before v1.6.0 may still sign in with their public key.
+        unset($data['public_key_auth'], $data['public_key_auth_last_used_at']);
+
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
         $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-        $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+        $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
         $stmt = $pdo->prepare($sql);
         if ($stmt->execute($data)) {
             return (int) $pdo->lastInsertId();
@@ -227,6 +235,12 @@ class ApiClient
             $sql .= ' WHERE ' . implode(' AND ', $where);
         }
 
+        // Security: only known columns may reach the ORDER BY clause.
+        if (!in_array($sortBy, ['id', 'name', 'created_at', 'updated_at'], true)) {
+            $sortBy = 'id';
+        }
+        $sortOrder = strtoupper($sortOrder) === 'DESC' ? 'DESC' : 'ASC';
+
         $sql .= " ORDER BY $sortBy $sortOrder";
         $offset = max(0, ($page - 1) * $limit);
         $sql .= ' LIMIT :limit OFFSET :offset';
@@ -284,7 +298,7 @@ class ApiClient
 
                 return false;
             }
-            $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+            $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
             $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
             $stmt = $pdo->prepare($sql);
             $data['id'] = $id;
@@ -295,6 +309,51 @@ class ApiClient
 
             return false;
         }
+    }
+
+    /**
+     * Record that a key signed in with its public key. Written at most once per
+     * hour per key, so busy integrations do not turn every request into a write.
+     */
+    public static function markPublicKeyAuthUsed(int $id, ?string $lastUsedAt): void
+    {
+        if ($id <= 0) {
+            return;
+        }
+        if ($lastUsedAt !== null && $lastUsedAt !== '') {
+            $last = strtotime($lastUsedAt . ' UTC');
+            if ($last !== false && time() - $last < 3600) {
+                return;
+            }
+        }
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET public_key_auth_last_used_at = UTC_TIMESTAMP() WHERE id = :id');
+        $stmt->execute(['id' => $id]);
+    }
+
+    /**
+     * Record when and from where a key was last used. Written at most once every five
+     * minutes per key (or when the address changes), so busy integrations do not turn
+     * every request into a write. updated_at is left alone.
+     */
+    public static function markUsed(int $id, string $ip, ?string $lastUsedAt, ?string $lastUsedIp): void
+    {
+        if ($id <= 0) {
+            return;
+        }
+        $ip = substr($ip, 0, 45);
+        if ($lastUsedAt !== null && $lastUsedAt !== '' && $lastUsedIp === $ip) {
+            $last = strtotime($lastUsedAt . ' UTC');
+            if ($last !== false && time() - $last < 300) {
+                return;
+            }
+        }
+        if (!in_array('last_used_at', Database::getTableColumns(self::$table), true)) {
+            return;
+        }
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare('UPDATE ' . self::$table . ' SET last_used_at = UTC_TIMESTAMP(), last_used_ip = :ip, updated_at = updated_at WHERE id = :id');
+        $stmt->execute(['ip' => $ip, 'id' => $id]);
     }
 
     /**
@@ -355,11 +414,7 @@ class ApiClient
      */
     public static function getColumns(): array
     {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('SHOW COLUMNS FROM ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        return Database::getTableColumnDefinitions(self::$table);
     }
 
     public static function deleteAllApiClientsByUserId(string $userUuid): bool

@@ -20,6 +20,7 @@ namespace App\Controllers\User\WebSpaces;
 use App\Chat\MailHost;
 use App\Helpers\ApiResponse;
 use App\Chat\WebSpaceMailbox;
+use App\Config\ConfigInterface;
 use App\Helpers\DnsProvisioner;
 use App\Helpers\WebSpaceGateway;
 use App\Chat\WebSpaceMailingList;
@@ -34,6 +35,7 @@ use App\Helpers\MailDeliverabilityChecker;
 use App\Plugins\Events\Events\WebSpaceEvent;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use App\Services\Dns\Providers\DnsProviderRegistry;
 
 class WebSpaceMailboxController
 {
@@ -188,8 +190,17 @@ class WebSpaceMailboxController
             ];
         }
 
+        // Same rules as provisionDnsWithProvider(): mail records need a mail host in node mode, web records the web node.
+        $canProvisionApiMail = array_filter($hosts, static fn (array $h): bool => strtolower(trim((string) ($h['provision_mode'] ?? ''))) === 'node') !== [];
+        $canProvisionApiWeb = (bool) \App\Chat\WebNode::getWebNodeById((int) ($space['web_node_id'] ?? 0));
+
         return ApiResponse::success([
             'domains' => $records,
+            'can_provision_api' => $canProvisionApiMail || $canProvisionApiWeb,
+            'can_provision_api_mail' => $canProvisionApiMail,
+            'can_provision_api_web' => $canProvisionApiWeb,
+            // Domains the API token flow accepts: every domain of the WebSpace, redirect routes included.
+            'provision_domains' => DnsProvisioner::collectMailDomains($space),
             'can_provision' => $dnsContext !== null
                 && $primary
                 && strtolower(trim((string) ($primary['provision_mode'] ?? ''))) === 'node',
@@ -214,7 +225,7 @@ class WebSpaceMailboxController
         }
 
         $space = $resolved['space'];
-        $domains = DnsProvisioner::collectProvisionDomains($space);
+        $domains = DnsProvisioner::collectMailDomains($space);
         $hosts = MailHost::listForWebNode((int) ($space['web_node_id'] ?? 0));
         $primary = $hosts[0] ?? null;
         $dnsContext = DnsProvisioner::resolveProvisionerContext($space);
@@ -268,6 +279,132 @@ class WebSpaceMailboxController
         ], 'OK', 200);
     }
 
+    /**
+     * DNS providers that can be used with a one-time API token.
+     */
+    public function dnsProviders(Request $request, string $uuidShort): Response
+    {
+        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::MAIL_READ);
+        if ($resolved instanceof Response) {
+            return $resolved;
+        }
+
+        return ApiResponse::success(['providers' => DnsProviderRegistry::describe()], 'OK', 200);
+    }
+
+    /**
+     * Writes the mail DNS records (MX, SPF, DKIM, DMARC) into the customer's own DNS zone with a one-time API token.
+     * The token is used for this request only. It is never stored, logged or returned.
+     *
+     * Body: provider, token, domain, mode ("preview" shows what would change, "apply" writes), overwrite (bool).
+     */
+    public function provisionDnsWithProvider(Request $request, string $uuidShort): Response
+    {
+        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::MAIL_CREATE);
+        if ($resolved instanceof Response) {
+            return $resolved;
+        }
+
+        $space = $resolved['space'];
+        $body = json_decode($request->getContent(), true);
+        $body = is_array($body) ? $body : [];
+        $providerId = strtolower(trim((string) ($body['provider'] ?? '')));
+        $token = trim((string) ($body['token'] ?? ''));
+        $domain = strtolower(trim((string) ($body['domain'] ?? ''), ". \t"));
+        $apply = strtolower(trim((string) ($body['mode'] ?? 'preview'))) === 'apply';
+        $overwrite = !empty($body['overwrite']);
+
+        if (!DnsProviderRegistry::has($providerId)) {
+            return ApiResponse::error('Unknown DNS provider', 'DNS_PROVIDER_UNKNOWN', 400);
+        }
+        if ($token === '' || strlen($token) > 512 || preg_match('/[\x00-\x1F\x7F\s]/', $token) === 1) {
+            return ApiResponse::error('A valid API token is required', 'DNS_TOKEN_INVALID', 400);
+        }
+        if ($domain === '' || !in_array($domain, DnsProvisioner::collectMailDomains($space), true)) {
+            return ApiResponse::error('The domain does not belong to this WebSpace', 'DOMAIN_NOT_IN_WEBSPACE', 400);
+        }
+
+        // Two independent record groups: the mail records (MX/SPF/DKIM/DMARC, the default) and the web records
+        // (A/AAAA to the web node). At least one must be chosen.
+        $withMail = !array_key_exists('mail_records', $body) || !empty($body['mail_records']);
+        $withWeb = !empty($body['web_records']);
+        if (!$withMail && !$withWeb) {
+            return ApiResponse::error('Select at least one record group (mail or web)', 'DNS_NOTHING_SELECTED', 400);
+        }
+
+        $mailHost = null;
+        if ($withMail) {
+            $hosts = MailHost::listForWebNode((int) ($space['web_node_id'] ?? 0));
+            foreach ($hosts as $host) {
+                if (strtolower(trim((string) ($host['provision_mode'] ?? ''))) === 'node') {
+                    $mailHost = $host;
+                    break;
+                }
+            }
+            if ($mailHost === null) {
+                return ApiResponse::error('No mail host with node mode available', 'MAIL_HOST_NOT_FOUND', 404);
+            }
+        }
+
+        $webNode = null;
+        if ($withWeb) {
+            $webNode = \App\Chat\WebNode::getWebNodeById((int) ($space['web_node_id'] ?? 0));
+            if (!$webNode) {
+                return ApiResponse::error('Web node not found', 'WEB_NODE_NOT_FOUND', 404);
+            }
+        }
+
+        try {
+            $provider = DnsProviderRegistry::create($providerId, $token);
+            $zone = $provider->findZoneForDomain($domain);
+            if ($zone === null) {
+                return ApiResponse::error('No zone for this domain was found with this token', 'DNS_ZONE_NOT_FOUND', 404);
+            }
+            $context = ['provider' => $provider, 'zone_id' => $zone['id'], 'source' => 'api_token'];
+            $result = ['ok' => true, 'results' => []];
+            if ($withMail) {
+                $result = DnsProvisioner::provisionMailRecords($space, $mailHost, $domain, $context, $overwrite, !$apply);
+            }
+            if ($withWeb) {
+                $web = DnsProvisioner::provisionWebRecords($webNode, $domain, $context, $overwrite, !$apply);
+                $result['web'] = $web;
+                $result['ok'] = !empty($result['ok']) && !empty($web['ok']);
+            }
+        } catch (\Throwable $e) {
+            // The provider classes strip the token from their own messages; this is the last line of defence.
+            $message = str_replace($token, '***', $e->getMessage());
+
+            return ApiResponse::error('DNS provider request failed: ' . mb_substr($message, 0, 300), 'DNS_PROVIDER_FAILED', 502);
+        }
+
+        $webLookedAt = $withWeb && ($result['web']['results'] ?? []) !== [];
+        if ($withMail && $result['results'] === [] && !empty($result['error']) && !$webLookedAt) {
+            // Nothing was looked at (for example the mail DNS hints could not be read from the node). When the web
+            // records were handled, the combined result is returned instead so their outcome is not lost.
+            return ApiResponse::error((string) $result['error'], 'MAIL_DNS_RECORDS_UNAVAILABLE', 502);
+        }
+        if ($withWeb && !$withMail && ($result['web']['results'] ?? []) === [] && !empty($result['web']['error'])) {
+            return ApiResponse::error((string) $result['web']['error'], 'WEB_DNS_RECORDS_UNAVAILABLE', 502);
+        }
+
+        if ($apply) {
+            WebSpaceActivityLogger::log($space, $resolved['user'], 'webspace.mail.dns_provisioned', [
+                'domain' => $domain,
+                'provider' => $providerId,
+                'zone' => $zone['name'],
+                'mail' => $withMail,
+                'web' => $withWeb,
+                'ok' => !empty($result['ok']),
+            ]);
+        }
+
+        $result['zone'] = $zone['name'];
+        $result['provider'] = $providerId;
+        $result['mode'] = $apply ? 'apply' : 'preview';
+
+        return ApiResponse::success($result, 'OK', 200);
+    }
+
     public function provisionDns(Request $request, string $uuidShort): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::MAIL_CREATE);
@@ -317,7 +454,7 @@ class WebSpaceMailboxController
         }
 
         return ApiResponse::success($result, empty($result['dkim_ready'])
-            ? 'MX/SPF provisioned; DKIM still pending — retry shortly'
+            ? 'MX/SPF provisioned; DKIM still pending - retry shortly'
             : 'Mail DNS records provisioned', 200);
     }
 
@@ -583,7 +720,9 @@ class WebSpaceMailboxController
 
     public function generateWebmailToken(Request $request, string $uuidShort, int $mailboxId): Response
     {
-        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::MAIL_READ);
+        // The token embeds the mailbox password, so it must require the same
+        // permission as viewing the password (mail.view_password).
+        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::MAIL_VIEW_PASSWORD);
         if ($resolved instanceof Response) {
             return $resolved;
         }
@@ -641,7 +780,7 @@ class WebSpaceMailboxController
         }
 
         $app = \App\App::getInstance(true);
-        $appUrl = $app->getConfig()->getSetting('APP_URL', 'https://featherpanel.mythical.systems');
+        $appUrl = $app->getConfig()->getSetting(ConfigInterface::APP_URL, 'https://featherpanel.mythical.systems');
         if (!preg_match('/^https?:\/\//', $appUrl)) {
             $appUrl = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https' : 'http')
                 . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost');

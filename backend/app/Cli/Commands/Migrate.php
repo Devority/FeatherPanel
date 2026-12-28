@@ -25,6 +25,7 @@ use App\Helpers\XChaCha20;
 use App\Cli\CommandBuilder;
 use App\Config\ConfigInterface;
 use App\Plugins\ObsoleteAddons;
+use App\Helpers\DatabaseGrantRepair;
 
 class Migrate extends App implements CommandBuilder
 {
@@ -59,11 +60,11 @@ class Migrate extends App implements CommandBuilder
 
         try {
             MainApp::getInstance(true)->loadEnv();
-            $cliApp->send($cliApp->color3 . '&l⏳ Connecting to database... &r&7' . $_ENV['DATABASE_HOST'] . ':' . $_ENV['DATABASE_PORT']);
+            $cliApp->send($cliApp->color3 . '&l⏳ Connecting to database... &r&7' . (string) MainApp::env('DATABASE_HOST', '127.0.0.1') . ':' . (int) MainApp::env('DATABASE_PORT', '3306'));
 
-            $db = new Database($_ENV['DATABASE_HOST'], $_ENV['DATABASE_DATABASE'], $_ENV['DATABASE_USER'], $_ENV['DATABASE_PASSWORD'], $_ENV['DATABASE_PORT']);
+            $db = new Database((string) MainApp::env('DATABASE_HOST', '127.0.0.1'), (string) MainApp::env('DATABASE_DATABASE', ''), (string) MainApp::env('DATABASE_USER', ''), (string) MainApp::env('DATABASE_PASSWORD', ''), (int) MainApp::env('DATABASE_PORT', '3306'));
 
-            // --- Fix duplicate settings before running migrations that add unique constraints ---
+            // Fix duplicate settings before running migrations that add unique constraints
             $pdo = $db->getPdo();
             $tableExists = $pdo->query("SHOW TABLES LIKE 'featherpanel_settings'")->rowCount() > 0;
             if ($tableExists) {
@@ -76,7 +77,7 @@ class Migrate extends App implements CommandBuilder
                     $cliApp->send('&a&l✅ No duplicate settings found');
                 }
             }
-            // --- End fix ---
+            // End fix
         } catch (\Exception $e) {
             $cliApp->send('&c&l❌ Database Connection Failed: &r' . $e->getMessage());
             exit(1);
@@ -175,7 +176,14 @@ class Migrate extends App implements CommandBuilder
                     MainApp::getInstance(true)->updateEnvValue('DATABASE_ENCRYPTION_KEY', $encryptionKey, true);
                     $cliApp->send('&a&l✅ Encryption key generated successfully!');
                 }
-                $db->getPdo()->exec($migrationContent);
+                // exec() only reports an error in the first statement of a multi statement
+                // script; walk every result set so a failure later in the file is not missed.
+                $stmt = $db->getPdo()->query($migrationContent);
+                if ($stmt !== false) {
+                    while ($stmt->nextRowset()) {
+                    }
+                    $stmt->closeCursor();
+                }
                 $migrationTime = round((microtime(true) - $migrationStartTime) * 1000, 2);
                 $cliApp->send('&a&l✅ Success: &r&f' . $displayName . ' &7(' . $migrationTime . 'ms)');
                 ++$executedMigrations;
@@ -201,6 +209,7 @@ class Migrate extends App implements CommandBuilder
             }
         }
 
+        self::repairDatabaseGrants($cliApp, $db->getPdo());
         self::clearCache();
         self::seedSystemWebPlates($cliApp);
 
@@ -253,6 +262,46 @@ class Migrate extends App implements CommandBuilder
     public static function getSubCommands(): array
     {
         return [];
+    }
+
+    /**
+     * One-time step: re-issue the grants of existing MySQL/MariaDB databases on their exact name.
+     * Never fails the migration; unreachable hosts keep the step pending for the next run.
+     */
+    private static function repairDatabaseGrants(App $cliApp, \PDO $pdo): void
+    {
+        try {
+            $stmt = $pdo->prepare("SELECT 1 FROM featherpanel_migrations WHERE migrated = 'true' AND script = ? LIMIT 1");
+            $stmt->execute([DatabaseGrantRepair::MARKER]);
+            if ($stmt->fetchColumn() !== false) {
+                return;
+            }
+
+            $cliApp->send('&7' . str_repeat('─', 50));
+            $cliApp->send($cliApp->color3 . '&l🔧 Updating database grants...');
+
+            $logger = MainApp::getInstance(true)->getLogger();
+            $result = DatabaseGrantRepair::runForPanel($pdo, static function (string $line) use ($cliApp, $logger): void {
+                $cliApp->send('&e&l⚠️  &r' . $line);
+                $logger->warning('Database grant update: ' . $line);
+            });
+
+            $cliApp->send(
+                '&a&l✅ Database grants: &r&f'
+                . $result['updated'] . '&r&a updated, &r&f'
+                . $result['unchanged'] . '&r&a unchanged, &r&f'
+                . ($result['skipped'] + $result['failed']) . '&r&a pending',
+            );
+
+            if ($result['complete']) {
+                $insert = $pdo->prepare('INSERT INTO featherpanel_migrations (script, migrated) VALUES (:script, :migrated)');
+                $insert->execute(['script' => DatabaseGrantRepair::MARKER, 'migrated' => 'true']);
+            } else {
+                $cliApp->send('&e&l⚠️  &rSome database hosts could not be updated; this step runs again on the next migrate.');
+            }
+        } catch (\Throwable $e) {
+            $cliApp->send('&c&l⚠️  Database grant update skipped: &r' . $e->getMessage());
+        }
     }
 
     /**

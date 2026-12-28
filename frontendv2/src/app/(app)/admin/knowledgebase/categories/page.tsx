@@ -15,6 +15,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
@@ -32,23 +33,24 @@ import {
     FileText,
     ChevronLeft,
     ChevronRight,
-    AlertCircle,
     Info,
     Layout,
     Shield,
     Image as ImageIcon,
 } from 'lucide-react';
 import { PageHeader } from '@/components/featherui/PageHeader';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
-import { EmptyState } from '@/components/featherui/EmptyState';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { PageCard } from '@/components/featherui/PageCard';
 import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetFooter } from '@/components/ui/sheet';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import { ListPagination } from '@/components/featherui/ListPagination';
+import { formatApiDate } from '@/lib/dateUtils';
 
 interface Category {
     id: number;
@@ -76,6 +78,7 @@ export default function KnowledgeBaseCategoriesPage() {
 
     const [categories, setCategories] = useState<Category[]>([]);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [searchQuery, setSearchQuery] = useState('');
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-knowledgebase-categories');
@@ -118,6 +121,7 @@ export default function KnowledgeBaseCategoriesPage() {
     const fetchCategories = useCallback(async () => {
         setLoading(true);
         try {
+            setLoadError(null);
             const { data } = await axios.get('/api/admin/knowledgebase/categories', {
                 params: {
                     page: pagination.page,
@@ -141,7 +145,7 @@ export default function KnowledgeBaseCategoriesPage() {
                 toast.error(t('admin.knowledgebase.categories.messages.fetch_failed'));
             }
         } catch (error) {
-            toast.error(getApiErrorMessage(error, t, 'admin.knowledgebase.categories.messages.fetch_failed'));
+            setLoadError(getApiErrorMessage(error, t, 'admin.knowledgebase.categories.messages.fetch_failed'));
         } finally {
             setLoading(false);
         }
@@ -301,55 +305,37 @@ export default function KnowledgeBaseCategoriesPage() {
 
             <WidgetRenderer widgets={getWidgets('admin-knowledgebase-categories', 'after-header')} />
 
-            <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                <div className='group relative w-full flex-1'>
-                    <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                    <Input
-                        placeholder={t('admin.knowledgebase.categories.search_placeholder')}
-                        className='h-11 pl-10'
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                    />
-                </div>
+            <div className='relative'>
+                <Search className='text-muted-foreground pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
+                <Input
+                    placeholder={t('admin.knowledgebase.categories.search_placeholder')}
+                    aria-label={t('admin.knowledgebase.categories.search_placeholder')}
+                    className='pl-9'
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                />
             </div>
 
             <WidgetRenderer widgets={getWidgets('admin-knowledgebase-categories', 'before-list')} />
 
             {pagination.totalPages > 1 && !loading && (
-                <div className='border-border bg-card/50 mb-4 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.hasPrev}
-                        onClick={() => setPagination((p) => ({ ...p, page: p.page - 1 }))}
-                        className='gap-1.5'
-                    >
-                        <ChevronLeft className='h-4 w-4' />
-                        {t('common.previous')}
-                    </Button>
-                    <span className='text-sm font-medium'>
-                        {pagination.page} / {pagination.totalPages}
-                    </span>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.hasNext}
-                        onClick={() => setPagination((p) => ({ ...p, page: p.page + 1 }))}
-                        className='gap-1.5'
-                    >
-                        {t('common.next')}
-                        <ChevronRight className='h-4 w-4' />
-                    </Button>
-                </div>
+                <ListPagination
+                    page={pagination.page}
+                    totalPages={pagination.totalPages}
+                    onPageChange={(nextPage) => setPagination((p) => ({ ...p, page: nextPage }))}
+                    className='mb-4'
+                />
             )}
 
             {loading ? (
                 <TableSkeleton count={5} />
+            ) : loadError && categories.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void fetchCategories()} />
             ) : categories.length === 0 ? (
-                <EmptyState
-                    title={t('admin.knowledgebase.categories.no_results')}
-                    description={t('admin.knowledgebase.categories.search_placeholder')}
-                    icon={AlertCircle}
+                <ListEmptyState
+                    icon={BookOpen}
+                    title={t('emptyStates.kbCategories.title')}
+                    description={t('emptyStates.kbCategories.description')}
                     action={
                         <Button
                             variant='outline'
@@ -361,14 +347,14 @@ export default function KnowledgeBaseCategoriesPage() {
                             {t('admin.knowledgebase.categories.create')}
                         </Button>
                     }
+                    filtered={Boolean(searchQuery.trim())}
+                    onClearFilters={() => setSearchQuery('')}
                 />
             ) : (
-                <div className='grid grid-cols-1 gap-6'>
+                <ResourceTable>
                     {categories.map((category) => {
                         const IconComponent = ({ className }: { className?: string }) => (
-                            <div
-                                className={`bg-primary/10 flex items-center justify-center overflow-hidden rounded-xl ${className}`}
-                            >
+                            <div className={`flex items-center justify-center overflow-hidden rounded-lg ${className}`}>
                                 {category.icon ? (
                                     <Image
                                         src={category.icon}
@@ -379,42 +365,44 @@ export default function KnowledgeBaseCategoriesPage() {
                                         unoptimized
                                     />
                                 ) : (
-                                    <BookOpen className='text-primary h-1/2 w-1/2' />
+                                    <BookOpen className='text-muted-foreground h-4 w-4' />
                                 )}
                             </div>
                         );
-
-                        const badges: ResourceBadge[] = [
-                            {
-                                label: `${t('admin.knowledgebase.categories.form.position')}: ${category.position}`,
-                                className: 'bg-primary/10 text-primary border-primary/20',
-                            },
-                        ];
 
                         return (
                             <ResourceCard
                                 key={category.id}
                                 icon={IconComponent}
                                 title={category.name}
-                                subtitle={category.slug}
-                                description={category.description}
-                                badges={badges}
+                                subtitle={`${category.slug} · #${category.position}`}
+                                description={
+                                    category.description ? (
+                                        <span className='text-muted-foreground line-clamp-2 text-sm'>
+                                            {category.description}
+                                        </span>
+                                    ) : undefined
+                                }
                                 actions={
-                                    <div className='flex items-center gap-2'>
+                                    <div className='flex items-center gap-1'>
                                         <Button
                                             variant='outline'
                                             size='sm'
-                                            title={t('admin.knowledgebase.categories.view_articles')}
+                                            className='mr-1'
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 router.push(`/admin/knowledgebase/categories/${category.id}/articles`);
                                             }}
                                         >
-                                            <FileText className='h-4 w-4' />
+                                            <FileText className='mr-1.5 h-3.5 w-3.5' />
+                                            {t('admin.knowledgebase.categories.view_articles')}
                                         </Button>
                                         <Button
-                                            variant='outline'
-                                            size='sm'
+                                            aria-label={t('common.edit')}
+                                            title={t('common.edit')}
+                                            variant='ghost'
+                                            size='icon'
+                                            className='h-8 w-8'
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 setSelectedCategory(category);
@@ -430,8 +418,11 @@ export default function KnowledgeBaseCategoriesPage() {
                                             <Pencil className='h-4 w-4' />
                                         </Button>
                                         <Button
-                                            variant='outline'
-                                            size='sm'
+                                            aria-label={t('common.view')}
+                                            title={t('common.view')}
+                                            variant='ghost'
+                                            size='icon'
+                                            className='h-8 w-8'
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 setSelectedCategory(category);
@@ -441,8 +432,11 @@ export default function KnowledgeBaseCategoriesPage() {
                                             <Eye className='h-4 w-4' />
                                         </Button>
                                         <Button
-                                            variant='destructive'
-                                            size='sm'
+                                            aria-label={t('common.delete')}
+                                            title={t('common.delete')}
+                                            variant='ghost'
+                                            size='icon'
+                                            className='text-muted-foreground hover:text-destructive hover:bg-destructive/10 h-8 w-8'
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 handleDelete(category);
@@ -456,12 +450,13 @@ export default function KnowledgeBaseCategoriesPage() {
                             />
                         );
                     })}
-                </div>
+                </ResourceTable>
             )}
 
             {pagination.totalPages > 1 && (
                 <div className='mt-8 flex items-center justify-center gap-2'>
                     <Button
+                        aria-label={t('common.previousPage')}
                         variant='outline'
                         size='icon'
                         disabled={!pagination.hasPrev}
@@ -475,6 +470,7 @@ export default function KnowledgeBaseCategoriesPage() {
                         </span>
                     </div>
                     <Button
+                        aria-label={t('common.nextPage')}
                         variant='outline'
                         size='icon'
                         disabled={!pagination.hasNext}
@@ -485,23 +481,23 @@ export default function KnowledgeBaseCategoriesPage() {
                 </div>
             )}
 
-            <div className='grid grid-cols-1 gap-6 pt-10 md:grid-cols-2 lg:grid-cols-3'>
-                <PageCard title={t('admin.knowledgebase.help.managing.title')} icon={Layout}>
+            <TipGrid>
+                <TipCard title={t('admin.knowledgebase.help.managing.title')} icon={Layout}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.knowledgebase.help.managing.description')}
                     </p>
-                </PageCard>
-                <PageCard title={t('admin.knowledgebase.help.content.title')} icon={Info}>
+                </TipCard>
+                <TipCard title={t('admin.knowledgebase.help.content.title')} icon={Info}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.knowledgebase.help.content.description')}
                     </p>
-                </PageCard>
-                <PageCard title={t('admin.knowledgebase.help.attachments.title')} icon={Shield} variant='danger'>
+                </TipCard>
+                <TipCard title={t('admin.knowledgebase.help.attachments.title')} icon={Shield} variant='danger'>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.knowledgebase.help.attachments.description')}
                     </p>
-                </PageCard>
-            </div>
+                </TipCard>
+            </TipGrid>
 
             <Sheet open={createOpen} onOpenChange={setCreateOpen}>
                 <div className='flex h-full flex-col p-6'>
@@ -526,11 +522,11 @@ export default function KnowledgeBaseCategoriesPage() {
                         <div className='space-y-2'>
                             <Label htmlFor='create-icon'>{t('admin.knowledgebase.categories.form.icon')}</Label>
                             <div className='flex items-center gap-4'>
-                                <div className='bg-primary/10 border-border/50 flex h-16 w-16 items-center justify-center overflow-hidden rounded-xl border'>
+                                <div className='bg-primary/10 border-border/50 flex h-16 w-16 items-center justify-center overflow-hidden rounded-lg border'>
                                     {iconPreview ? (
                                         <Image
                                             src={iconPreview}
-                                            alt='Preview'
+                                            alt={t('common.preview')}
                                             width={64}
                                             height={64}
                                             className='h-full w-full object-cover'
@@ -616,11 +612,11 @@ export default function KnowledgeBaseCategoriesPage() {
                         <div className='space-y-2'>
                             <Label htmlFor='edit-icon'>{t('admin.knowledgebase.categories.form.icon')}</Label>
                             <div className='flex items-center gap-4'>
-                                <div className='bg-primary/10 border-border/50 flex h-16 w-16 items-center justify-center overflow-hidden rounded-xl border'>
+                                <div className='bg-primary/10 border-border/50 flex h-16 w-16 items-center justify-center overflow-hidden rounded-lg border'>
                                     {iconPreview ? (
                                         <Image
                                             src={iconPreview}
-                                            alt='Preview'
+                                            alt={t('common.preview')}
                                             width={64}
                                             height={64}
                                             className='h-full w-full object-cover'
@@ -690,7 +686,7 @@ export default function KnowledgeBaseCategoriesPage() {
 
                     <div className='mt-8 flex-1 space-y-6'>
                         <div className='flex justify-center'>
-                            <div className='bg-primary/5 border-border/50 flex h-32 w-32 items-center justify-center overflow-hidden rounded-3xl border'>
+                            <div className='bg-primary/5 border-border/50 flex h-32 w-32 items-center justify-center overflow-hidden rounded-lg border'>
                                 {selectedCategory?.icon ? (
                                     <Image
                                         src={selectedCategory?.icon}
@@ -707,29 +703,27 @@ export default function KnowledgeBaseCategoriesPage() {
                         </div>
 
                         <div className='grid grid-cols-2 gap-4'>
-                            <div className='bg-muted/50 rounded-2xl p-4'>
-                                <p className='text-muted-foreground mb-1 text-xs font-semibold tracking-wider uppercase'>
+                            <div className='bg-muted/50 rounded-lg p-4'>
+                                <p className='text-muted-foreground mb-1 text-xs font-medium'>
                                     {t('admin.knowledgebase.categories.form.position')}
                                 </p>
-                                <p className='text-lg font-bold'>{selectedCategory?.position}</p>
+                                <p className='text-lg font-semibold'>{selectedCategory?.position}</p>
                             </div>
-                            <div className='bg-muted/50 rounded-2xl p-4'>
-                                <p className='text-muted-foreground mb-1 text-xs font-semibold tracking-wider uppercase'>
+                            <div className='bg-muted/50 rounded-lg p-4'>
+                                <p className='text-muted-foreground mb-1 text-xs font-medium'>
                                     {t('admin.roles.labels.created')}
                                 </p>
                                 <p className='text-sm font-medium'>
-                                    {selectedCategory?.created_at
-                                        ? new Date(selectedCategory.created_at).toLocaleDateString()
-                                        : '-'}
+                                    {selectedCategory?.created_at ? formatApiDate(selectedCategory.created_at) : '-'}
                                 </p>
                             </div>
                         </div>
 
                         <div className='space-y-2'>
-                            <p className='text-muted-foreground text-xs font-semibold tracking-wider uppercase'>
+                            <p className='text-muted-foreground text-xs font-medium'>
                                 {t('admin.knowledgebase.categories.form.description')}
                             </p>
-                            <p className='text-muted-foreground bg-muted/30 rounded-2xl p-4 text-sm leading-relaxed'>
+                            <p className='text-muted-foreground bg-muted/30 rounded-lg p-4 text-sm leading-relaxed'>
                                 {selectedCategory?.description || t('admin.knowledgebase.categories.no_results')}
                             </p>
                         </div>

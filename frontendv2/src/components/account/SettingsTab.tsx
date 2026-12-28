@@ -23,14 +23,27 @@ import { useSession } from '@/contexts/SessionContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { usePreferences, useDateFormatOptions } from '@/contexts/PreferencesContext';
 import { Button } from '@/components/featherui/Button';
-import { ShieldCheck, Check, Fingerprint, Pencil, FileText, Clock, Network, Trash2, Smartphone } from 'lucide-react';
+import {
+    ArrowUpRight,
+    ShieldCheck,
+    Check,
+    Fingerprint,
+    Pencil,
+    FileText,
+    Clock,
+    Network,
+    Trash2,
+    Smartphone,
+} from 'lucide-react';
 import axios from 'axios';
+import { GoogleIcon, GitHubIcon, type SsoProviderKey } from '@/components/auth/SsoProviderIcons';
 import { toast } from 'sonner';
 import { Captcha } from '@/components/Captcha';
-import { isEnabled } from '@/lib/utils';
+import { cn, isEnabled } from '@/lib/utils';
 import { isCaptchaConfigured, obtainCaptchaResponseToken } from '@/lib/captchaGate';
 import { startRegistration } from '@simplewebauthn/browser';
 import { passkeysApi } from '@/lib/api/passkeys';
+import { ActiveSessionsCard } from '@/components/account/ActiveSessionsCard';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
 import { format } from 'date-fns';
 import {
@@ -80,12 +93,30 @@ const discordLinkErrorKeys: Record<string, string> = {
     discord_user_not_found: 'account.discordUserNotFound',
 };
 
+const ssoLinkErrorKeys: Record<string, string> = {
+    sso_already_linked: 'account.sso.errors.alreadyLinked',
+    sso_link_failed: 'account.sso.errors.linkFailed',
+    sso_disabled: 'account.sso.errors.disabled',
+    sso_email_domain_not_allowed: 'account.sso.errors.emailDomainNotAllowed',
+    sso_invalid_state: 'account.sso.errors.invalidState',
+    sso_access_denied: 'account.sso.errors.accessDenied',
+};
+
+type SsoIdentityRow = {
+    id: number;
+    provider: string;
+    email?: string | null;
+    last_login_at?: string | null;
+    created_at?: string;
+};
+
 const oidcLinkErrorKeys: Record<string, string> = {
     oidc_access_denied: 'account.oidcAccessDenied',
     oidc_discovery_failed: 'account.oidcDiscoveryFailed',
     oidc_email_not_verified: 'account.oidcEmailNotVerified',
     oidc_invalid_audience: 'account.oidcInvalidAudience',
     oidc_invalid_id_token: 'account.oidcInvalidIdToken',
+    oidc_unverified_id_token: 'account.oidcUnverifiedIdToken',
     oidc_invalid_issuer: 'account.oidcInvalidIssuer',
     oidc_invalid_state: 'account.oidcInvalidState',
     oidc_missing_code: 'account.oidcMissingCode',
@@ -135,6 +166,8 @@ export default function SettingsTab() {
     const [ldapPassword, setLdapPassword] = useState('');
     const [oidcLinkErrorMessage, setOidcLinkErrorMessage] = useState<string | null>(null);
     const [discordLinkErrorMessage, setDiscordLinkErrorMessage] = useState<string | null>(null);
+    const [ssoIdentities, setSsoIdentities] = useState<SsoIdentityRow[]>([]);
+    const [ssoLinkErrorMessage, setSsoLinkErrorMessage] = useState<string | null>(null);
     const [turnstileToken, setTurnstileToken] = useState('');
     const [turnstileKey, setTurnstileKey] = useState(0);
     const [deletionStatus, setDeletionStatus] = useState<AccountDeletionStatus | null>(null);
@@ -215,11 +248,15 @@ export default function SettingsTab() {
                 ? 'linked:oidc'
                 : linkedParam === 'discord'
                   ? 'linked:discord'
-                  : identityErrorParam?.startsWith('oidc_')
-                    ? `error:${identityErrorParam}`
-                    : identityErrorParam?.startsWith('discord_')
+                  : linkedParam === 'google' || linkedParam === 'github'
+                    ? `linked:${linkedParam}`
+                    : identityErrorParam?.startsWith('sso_')
                       ? `error:${identityErrorParam}`
-                      : null;
+                      : identityErrorParam?.startsWith('oidc_')
+                        ? `error:${identityErrorParam}`
+                        : identityErrorParam?.startsWith('discord_')
+                          ? `error:${identityErrorParam}`
+                          : null;
 
         if (!callbackKey || identityCallbackHandledRef.current === callbackKey) {
             return;
@@ -236,6 +273,14 @@ export default function SettingsTab() {
             setDiscordLinkErrorMessage(null);
             toast.success(t('account.discordLinkedSuccessfully'));
             void fetchSession(true);
+        } else if (linkedParam === 'google' || linkedParam === 'github') {
+            setSsoLinkErrorMessage(null);
+            toast.success(t('account.sso.linkedSuccessfully'));
+            void loadSsoIdentities();
+        } else if (identityErrorParam?.startsWith('sso_')) {
+            const message = t(ssoLinkErrorKeys[identityErrorParam] ?? 'account.sso.errors.linkFailed');
+            setSsoLinkErrorMessage(message);
+            toast.error(message);
         } else if (identityErrorParam?.startsWith('oidc_')) {
             const message = t(oidcLinkErrorKeys[identityErrorParam] ?? 'account.oidcLinkFailed');
             setOidcLinkErrorMessage(message);
@@ -246,6 +291,61 @@ export default function SettingsTab() {
             toast.error(message);
         }
     }, [fetchSession, identityErrorParam, linkedParam, router, t]);
+
+    const loadSsoIdentities = async () => {
+        try {
+            const response = await axios.get('/api/user/auth/sso/identities');
+            if (response.data?.success) {
+                setSsoIdentities(response.data.data?.identities ?? []);
+            }
+        } catch {
+            // The list is informational; linking still works without it.
+        }
+    };
+
+    useEffect(() => {
+        if (!loading && user?.uuid) {
+            void loadSsoIdentities();
+        }
+    }, [loading, user?.uuid, user?.oidc_provider, user?.discord_oauth2_linked]);
+
+    const handleLinkSso = (provider: SsoProviderKey) => {
+        setSsoLinkErrorMessage(null);
+        // Hard navigation required: backend OAuth endpoint redirects off-site.
+        window.location.href = window.location.origin + '/api/user/auth/sso/' + provider + '/link';
+    };
+
+    const handleUnlinkSso = async (provider: SsoProviderKey) => {
+        try {
+            setIsSubmitting(true);
+            const response = await axios.delete('/api/user/auth/sso/' + provider + '/unlink');
+            if (response.data?.success) {
+                toast.success(t('account.sso.unlinkedSuccessfully'));
+                await loadSsoIdentities();
+            } else {
+                toast.error(getApiErrorMessageFromPayload(response.data, t, 'account.sso.unlinkFailed'));
+            }
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'account.sso.unlinkFailed'));
+        } finally {
+            setIsSubmitting(false);
+        }
+    };
+
+    const ssoProviderLabel = (provider: string) => {
+        if (provider === 'google') return 'Google';
+        if (provider === 'github') return 'GitHub';
+        if (provider.startsWith('oidc:')) {
+            const uuid = provider.slice(5);
+            return oidcProviders.find((p) => p.uuid === uuid)?.name || t('account.sso.oidcFallback');
+        }
+        return provider;
+    };
+
+    const builtinSsoProviders = [
+        isEnabled(settings?.sso_google_enabled) ? { key: 'google' as const, name: 'Google', Icon: GoogleIcon } : null,
+        isEnabled(settings?.sso_github_enabled) ? { key: 'github' as const, name: 'GitHub', Icon: GitHubIcon } : null,
+    ].filter((p) => p !== null);
 
     const resetTurnstile = () => {
         if (settings?.turnstile_enabled) {
@@ -729,16 +829,16 @@ export default function SettingsTab() {
 
     return (
         <div className='space-y-6'>
-            <div className='border-border/50 bg-muted/20 rounded-xl border p-4'>
-                <h3 className='text-foreground text-lg font-semibold'>{t('account.preferences.title')}</h3>
+            <div className='border-border border-b pb-4'>
+                <h3 className='text-foreground text-base font-semibold'>{t('account.preferences.title')}</h3>
                 <p className='text-muted-foreground mt-1 text-sm'>{t('account.preferences.description')}</p>
             </div>
 
-            <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+            <div className='fp-surface-inset rounded-lg border p-6'>
                 <div className='flex items-start gap-4'>
                     <div className='shrink-0'>
-                        <div className='bg-primary/10 flex h-12 w-12 items-center justify-center rounded-lg'>
-                            <Clock className='text-primary h-6 w-6' />
+                        <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                            <Clock className='h-4 w-4' />
                         </div>
                     </div>
                     <div className='min-w-0 flex-1'>
@@ -769,36 +869,102 @@ export default function SettingsTab() {
                                 <div>
                                     <span className='font-medium'>{t('account.timezone.current')}:</span> {timezone}
                                 </div>
-                                <div className='font-mono text-[11px] opacity-80'>{tzPreviewLabel}</div>
+                                <div className='font-mono text-xs opacity-80'>{tzPreviewLabel}</div>
                             </div>
                         </div>
                     </div>
                 </div>
             </div>
 
-            <div className='border-border/50 bg-muted/20 rounded-xl border p-4'>
-                <h3 className='text-foreground text-lg font-semibold'>{t('account.securitySettings')}</h3>
-                <p className='text-muted-foreground mt-1 text-sm'>{t('account.securitySettingsDescription')}</p>
+            <div className='border-border relative overflow-hidden rounded-lg border p-5 sm:p-6'>
+                <div className='relative flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between'>
+                    <div className='flex min-w-0 items-start gap-3'>
+                        <span className='fp-icon-tile flex h-9 w-9 shrink-0 items-center justify-center rounded-md'>
+                            <ShieldCheck className='h-4 w-4' />
+                        </span>
+                        <div className='min-w-0'>
+                            <div className='flex flex-wrap items-center gap-2'>
+                                <h3 className='text-foreground text-base font-semibold'>
+                                    {t('account.securitySettings')}
+                                </h3>
+                                <span
+                                    className={cn(
+                                        'rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                                        user?.two_fa_enabled === 'true'
+                                            ? 'border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                                            : 'border-amber-500/30 text-amber-700 dark:text-amber-300',
+                                    )}
+                                >
+                                    {user?.two_fa_enabled === 'true'
+                                        ? t('account.securityOverview.protected')
+                                        : t('account.securityOverview.recommended')}
+                                </span>
+                            </div>
+                            <p className='text-muted-foreground mt-1 max-w-2xl text-sm'>
+                                {t('account.securitySettingsDescription')}
+                            </p>
+                        </div>
+                    </div>
+                    <div className='grid shrink-0 grid-cols-3 gap-2 sm:min-w-64'>
+                        <div className='border-border rounded-md border px-3 py-2'>
+                            <p className='text-muted-foreground text-xs font-medium'>2FA</p>
+                            <p className='text-foreground mt-1 text-xs font-semibold'>
+                                {user?.two_fa_enabled === 'true'
+                                    ? t('account.securityOverview.enabled')
+                                    : t('account.securityOverview.notEnabled')}
+                            </p>
+                        </div>
+                        <div className='border-border rounded-md border px-3 py-2'>
+                            <p className='text-muted-foreground text-xs font-medium'>
+                                {t('account.securityOverview.devices')}
+                            </p>
+                            <p className='text-foreground mt-1 text-xs font-semibold'>
+                                {t('account.securityOverview.managed')}
+                            </p>
+                        </div>
+                        <div className='border-border rounded-md border px-3 py-2'>
+                            <p className='text-muted-foreground text-xs font-medium'>{t('auth.passkey.title')}</p>
+                            <p className='text-foreground mt-1 text-xs font-semibold'>
+                                {passkeys.length
+                                    ? t('account.securityOverview.available')
+                                    : t('account.securityOverview.addOne')}
+                            </p>
+                        </div>
+                    </div>
+                </div>
             </div>
 
             <Link
                 href='/dashboard/account/login-device'
-                className='border-border/50 bg-card/50 hover:border-primary/30 flex items-start gap-4 rounded-lg border p-5 transition-colors'
+                aria-label={t('account.loginDevice.menuLabel')}
+                className='fp-surface-inset hover:border-foreground/20 focus-visible:ring-primary/60 group hover:bg-foreground/[0.02] flex items-center gap-4 rounded-lg border p-4 transition-colors focus-visible:ring-2 focus-visible:outline-none sm:p-5'
             >
-                <div className='bg-primary/10 flex h-12 w-12 shrink-0 items-center justify-center rounded-lg'>
-                    <Smartphone className='text-primary h-6 w-6' />
+                <div className='fp-icon-tile flex h-9 w-9 shrink-0 items-center justify-center rounded-md'>
+                    <Smartphone className='h-4 w-4' />
                 </div>
                 <div className='min-w-0 flex-1'>
                     <h4 className='text-foreground text-sm font-medium'>{t('account.loginDevice.title')}</h4>
                     <p className='text-muted-foreground mt-1 text-sm'>{t('account.loginDevice.subtitle')}</p>
                 </div>
+                <span className='border-primary/25 bg-primary/10 text-primary group-hover:bg-primary/15 hidden shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold sm:inline-flex'>
+                    {t('account.loginDevice.open')}
+                    <ArrowUpRight className='h-3.5 w-3.5' />
+                </span>
+                <ArrowUpRight className='text-muted-foreground group-hover:text-primary h-4 w-4 shrink-0 sm:hidden' />
             </Link>
 
-            <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+            <div className='space-y-2'>
+                <p className='text-muted-foreground px-1 text-xs font-semibold'>
+                    {t('account.securityOverview.devices')}
+                </p>
+                <ActiveSessionsCard />
+            </div>
+
+            <div className='fp-surface-inset rounded-lg border p-6'>
                 <div className='flex items-start gap-4'>
                     <div className='shrink-0'>
-                        <div className='bg-primary/10 flex h-12 w-12 items-center justify-center rounded-lg'>
-                            <ShieldCheck className='text-primary h-6 w-6' />
+                        <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                            <ShieldCheck className='h-4 w-4' />
                         </div>
                     </div>
                     <div className='min-w-0 flex-1'>
@@ -808,11 +974,11 @@ export default function SettingsTab() {
                                 <p className='text-muted-foreground mt-1 text-sm'>
                                     {t('account.twoFactor.description')}
                                 </p>
-                                {user?.two_fa_enabled === '1' && (
-                                    <div className='mt-3 rounded-lg border border-green-200 bg-green-50 p-3 dark:border-green-800 dark:bg-green-950'>
+                                {user?.two_fa_enabled === 'true' && (
+                                    <div className='mt-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3 dark:border-emerald-800 dark:bg-emerald-950'>
                                         <div className='flex items-center gap-2'>
-                                            <Check className='h-4 w-4 text-green-600 dark:text-green-400' />
-                                            <span className='text-sm text-green-800 dark:text-green-200'>
+                                            <Check className='h-4 w-4 text-emerald-600 dark:text-emerald-400' />
+                                            <span className='text-sm text-emerald-800 dark:text-emerald-200'>
                                                 {t('account.twoFactor.enabled')}
                                             </span>
                                         </div>
@@ -820,7 +986,7 @@ export default function SettingsTab() {
                                 )}
                             </div>
                             <div className='flex shrink-0 gap-2'>
-                                {user?.two_fa_enabled !== '1' ? (
+                                {user?.two_fa_enabled !== 'true' ? (
                                     <Button
                                         variant='default'
                                         size='sm'
@@ -853,11 +1019,11 @@ export default function SettingsTab() {
                 </div>
             </div>
 
-            <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+            <div className='fp-surface-inset rounded-lg border p-6'>
                 <div className='flex items-start gap-4'>
                     <div className='shrink-0'>
-                        <div className='bg-primary/10 flex h-12 w-12 items-center justify-center rounded-lg'>
-                            <Fingerprint className='text-primary h-6 w-6' />
+                        <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                            <Fingerprint className='h-4 w-4' />
                         </div>
                     </div>
                     <div className='min-w-0 flex-1 space-y-4'>
@@ -882,7 +1048,7 @@ export default function SettingsTab() {
                         {passkeysLoading ? (
                             <p className='text-muted-foreground text-sm'>{t('account.loadingSettings')}</p>
                         ) : passkeys.length === 0 ? (
-                            <div className='border-border/60 bg-muted/30 rounded-lg border border-dashed px-4 py-6 text-center'>
+                            <div className='fp-surface-inset rounded-lg border border-dashed px-4 py-6 text-center'>
                                 <p className='text-muted-foreground text-sm'>{t('auth.passkey.emptyList')}</p>
                             </div>
                         ) : (
@@ -905,7 +1071,7 @@ export default function SettingsTab() {
                                     return (
                                         <li
                                             key={p.id}
-                                            className='border-border/60 bg-muted/10 flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between'
+                                            className='fp-surface-inset flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between'
                                         >
                                             <div className='min-w-0 flex-1'>
                                                 <p className='text-foreground truncate font-medium'>{title}</p>
@@ -947,7 +1113,7 @@ export default function SettingsTab() {
             </div>
 
             {isEnabled(settings?.discord_oauth_enabled) && (
-                <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+                <div className='fp-surface-inset rounded-lg border p-6'>
                     <div className='flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between'>
                         <div className='flex-1'>
                             <h4 className='text-foreground text-sm font-medium'>{t('account.discordAccount')}</h4>
@@ -984,12 +1150,81 @@ export default function SettingsTab() {
                 </div>
             )}
 
+            {(builtinSsoProviders.length > 0 || ssoIdentities.length > 0) && (
+                <div className='fp-surface-inset rounded-lg border p-6'>
+                    <h4 className='text-foreground text-sm font-medium'>{t('account.sso.title')}</h4>
+                    <p className='text-muted-foreground mt-1 text-sm'>{t('account.sso.description')}</p>
+                    {ssoLinkErrorMessage && <p className='text-destructive mt-2 text-sm'>{ssoLinkErrorMessage}</p>}
+                    <div className='mt-4 space-y-2'>
+                        {builtinSsoProviders.map(({ key, name, Icon }) => {
+                            const identity = ssoIdentities.find((row) => row.provider === key);
+                            return (
+                                <div
+                                    key={key}
+                                    className='border-border/60 flex flex-col gap-3 rounded-lg border px-4 py-3 sm:flex-row sm:items-center sm:justify-between'
+                                >
+                                    <div className='flex min-w-0 items-center gap-3'>
+                                        <Icon className='h-4 w-4 shrink-0' />
+                                        <div className='min-w-0'>
+                                            <p className='text-foreground text-sm font-medium'>{name}</p>
+                                            <p className='text-muted-foreground truncate text-xs'>
+                                                {identity
+                                                    ? identity.email || t('account.sso.linked')
+                                                    : t('account.sso.notLinked')}
+                                            </p>
+                                        </div>
+                                    </div>
+                                    {identity ? (
+                                        <Button
+                                            type='button'
+                                            variant='destructive'
+                                            size='sm'
+                                            disabled={isSubmitting}
+                                            onClick={() => void handleUnlinkSso(key)}
+                                        >
+                                            {t('account.sso.unlink')}
+                                        </Button>
+                                    ) : (
+                                        <Button
+                                            type='button'
+                                            variant='outline'
+                                            size='sm'
+                                            disabled={isSubmitting}
+                                            onClick={() => handleLinkSso(key)}
+                                        >
+                                            {t('account.sso.link')}
+                                        </Button>
+                                    )}
+                                </div>
+                            );
+                        })}
+                        {ssoIdentities
+                            .filter((row) => row.provider !== 'google' && row.provider !== 'github')
+                            .map((row) => (
+                                <div
+                                    key={row.id}
+                                    className='border-border/60 flex items-center justify-between gap-3 rounded-lg border px-4 py-3'
+                                >
+                                    <div className='min-w-0'>
+                                        <p className='text-foreground text-sm font-medium'>
+                                            {ssoProviderLabel(row.provider)}
+                                        </p>
+                                        <p className='text-muted-foreground truncate text-xs'>
+                                            {row.email || t('account.sso.linked')}
+                                        </p>
+                                    </div>
+                                </div>
+                            ))}
+                    </div>
+                </div>
+            )}
+
             {oidcProviders.length > 0 && (
-                <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+                <div className='fp-surface-inset rounded-lg border p-6'>
                     <div className='flex items-start gap-4'>
                         <div className='shrink-0'>
-                            <div className='bg-primary/10 flex h-12 w-12 items-center justify-center rounded-lg'>
-                                <ShieldCheck className='text-primary h-6 w-6' />
+                            <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                                <ShieldCheck className='h-4 w-4' />
                             </div>
                         </div>
                         <div className='min-w-0 flex-1'>
@@ -1055,11 +1290,11 @@ export default function SettingsTab() {
             )}
 
             {ldapProviders.length > 0 && (
-                <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+                <div className='fp-surface-inset rounded-lg border p-6'>
                     <div className='flex items-start gap-4'>
                         <div className='shrink-0'>
-                            <div className='bg-primary/10 flex h-12 w-12 items-center justify-center rounded-lg'>
-                                <Network className='text-primary h-6 w-6' />
+                            <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                                <Network className='h-4 w-4' />
                             </div>
                         </div>
                         <div className='min-w-0 flex-1'>
@@ -1133,11 +1368,11 @@ export default function SettingsTab() {
                 </div>
             )}
 
-            <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+            <div className='fp-surface-inset rounded-lg border p-6'>
                 <div className='flex items-start gap-4'>
                     <div className='shrink-0'>
-                        <div className='bg-primary/10 flex h-12 w-12 items-center justify-center rounded-lg'>
-                            <FileText className='text-primary h-6 w-6' />
+                        <div className='fp-icon-tile flex h-9 w-9 items-center justify-center rounded-lg'>
+                            <FileText className='h-4 w-4' />
                         </div>
                     </div>
                     <div className='min-w-0 flex-1'>
@@ -1180,7 +1415,7 @@ export default function SettingsTab() {
             </div>
 
             {isEnabled(settings?.user_allow_account_deletion) && (
-                <div className='border-destructive/30 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+                <div className='border-destructive/30 bg-destructive/5 rounded-lg border p-6'>
                     <div className='flex items-start gap-4'>
                         <div className='shrink-0'>
                             <div className='bg-destructive/10 flex h-12 w-12 items-center justify-center rounded-lg'>
@@ -1240,7 +1475,7 @@ export default function SettingsTab() {
                 </div>
             )}
 
-            <div className='border-border/50 bg-card/50 rounded-lg border p-6 backdrop-blur-xl'>
+            <div className='fp-surface-inset rounded-lg border p-6'>
                 <div className='flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between'>
                     <div className='flex-1'>
                         <h4 className='text-foreground text-sm font-medium'>{t('account.sessionManagement')}</h4>
@@ -1275,7 +1510,7 @@ export default function SettingsTab() {
                             disabled={isSubmitting}
                         />
                     </div>
-                    <DialogFooter className='gap-2 sm:gap-0'>
+                    <DialogFooter className='gap-2'>
                         <Button
                             type='button'
                             variant='outline'
@@ -1315,7 +1550,7 @@ export default function SettingsTab() {
                             disabled={isSubmitting}
                         />
                     </div>
-                    <DialogFooter className='gap-2 sm:gap-0'>
+                    <DialogFooter className='gap-2'>
                         <Button
                             type='button'
                             variant='outline'
@@ -1411,7 +1646,7 @@ export default function SettingsTab() {
                             />
                         )}
                     </div>
-                    <DialogFooter className='gap-2 sm:gap-0'>
+                    <DialogFooter className='gap-2'>
                         <Button
                             type='button'
                             variant='outline'

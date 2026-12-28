@@ -41,9 +41,7 @@ export function PidLimitDialog({ isOpen, onClose, server, onRestarted }: PidLimi
     const handleRestart = async () => {
         try {
             setRestarting(true);
-            await axios.post(`/api/user/servers/${server.uuidShort}/power`, {
-                action: 'restart',
-            });
+            await axios.post(`/api/user/servers/${server.uuidShort}/power/restart`);
 
             toast.success(t('features.pidLimit.serverRestarted'));
             if (onRestarted) onRestarted();
@@ -64,8 +62,8 @@ export function PidLimitDialog({ isOpen, onClose, server, onRestarted }: PidLimi
             </DialogHeader>
 
             <div className='space-y-4 py-4'>
-                <div className='rounded-lg border border-orange-200 bg-orange-50 p-4 dark:border-orange-800 dark:bg-orange-900/20'>
-                    <p className='text-sm text-orange-800 dark:text-orange-200'>{t('features.pidLimit.explanation')}</p>
+                <div className='rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-900/20'>
+                    <p className='text-sm text-amber-800 dark:text-amber-200'>{t('features.pidLimit.explanation')}</p>
                 </div>
 
                 <div className='space-y-3'>

@@ -32,6 +32,8 @@ interface ConfigInterface
      */
     public const WINGS_REMOTE_URL = 'wings_remote_url';
     public const APP_DEVELOPER_MODE = 'app_developer_mode';
+    /** Role id given to new accounts on sign-up (managed from Admin > Roles). */
+    public const APP_DEFAULT_ROLE_ID = 'app_default_role_id';
     public const APP_TIMEZONE = 'app_timezone';
     public const APP_LOGO_WHITE = 'app_logo_white';
     public const APP_LOGO_DARK = 'app_logo_dark';
@@ -50,6 +52,8 @@ interface ConfigInterface
      */
     public const APP_BACKGROUND_IMAGE_URL = 'app_background_image_url';
     public const APP_BACKGROUND_LOCK = 'app_background_lock';
+    /** Where users can get the source of the code this panel runs (AGPL-3.0 section 13). Empty means upstream. */
+    public const APP_SOURCE_CODE_URL = 'app_source_code_url';
     /** Default UI locale code for users who have not chosen a language (e.g. en, de, fr). */
     public const APP_LOCALE_DEFAULT = 'app_locale_default';
     /** When true, force the configured locale for all users (disables per-user language selection). */
@@ -99,7 +103,7 @@ interface ConfigInterface
     /**
      * Captcha Settings.
      */
-    public const CAPTCHA_PROVIDER = 'captcha_provider'; // turnstile, hcaptcha, recaptcha, friendlycaptcha, reforge
+    public const CAPTCHA_PROVIDER = 'captcha_provider'; // turnstile, hcaptcha, recaptcha, friendlycaptcha
     public const TURNSTILE_ENABLED = 'turnstile_enabled';
     public const TURNSTILE_KEY_PUB = 'turnstile_key_pub';
     public const TURNSTILE_KEY_PRIV = 'turnstile_key_priv';
@@ -109,28 +113,14 @@ interface ConfigInterface
     public const RECAPTCHA_SECRET_KEY = 'recaptcha_secret_key';
     /** reCAPTCHA widget type: v2 (checkbox) or v3 (score). */
     public const RECAPTCHA_VERSION = 'recaptcha_version';
-    /** Minimum v3 score (0.0–1.0); ignored for v2. */
+    /** Minimum v3 score (0.0-1.0); ignored for v2. */
     public const RECAPTCHA_V3_MIN_SCORE = 'recaptcha_v3_min_score';
     /** v3 action name sent to Google (must match frontend execute action). */
     public const RECAPTCHA_V3_ACTION = 'recaptcha_v3_action';
     public const FRIENDLY_CAPTCHA_SITE_KEY = 'friendly_captcha_site_key';
     public const FRIENDLY_CAPTCHA_SECRET_KEY = 'friendly_captcha_secret_key';
-    /** reForge Captcha (https://reforgecaptcha.cloud/) public site key. */
-    public const REFORGE_CAPTCHA_SITE_KEY = 'reforge_captcha_site_key';
-    /** reForge Captcha secret key (server-side verify only). */
-    public const REFORGE_CAPTCHA_SECRET_KEY = 'reforge_captcha_secret_key';
-    /** Widget type: checkbox, invisible, managed, image. */
-    public const REFORGE_CAPTCHA_WIDGET_TYPE = 'reforge_captcha_widget_type';
-    /** Theme: auto, dark, light. */
-    public const REFORGE_CAPTCHA_THEME = 'reforge_captcha_theme';
-    /** Size: normal, compact. */
-    public const REFORGE_CAPTCHA_SIZE = 'reforge_captcha_size';
-    /** Optional UI language (e.g. en, nl, de). Empty = widget default. */
-    public const REFORGE_CAPTCHA_LANG = 'reforge_captcha_lang';
-    /** Minimum verify score (0.0–1.0) when the API returns a score; extra check after success. */
-    public const REFORGE_CAPTCHA_MIN_SCORE = 'reforge_captcha_min_score';
     /**
-     * SMTP.
+     * SMTP / panel outbound mail.
      */
     public const SMTP_ENABLED = 'smtp_enabled';
     public const SMTP_HOST = 'smtp_host';
@@ -139,6 +129,15 @@ interface ConfigInterface
     public const SMTP_PASS = 'smtp_pass';
     public const SMTP_FROM = 'smtp_from';
     public const SMTP_ENCRYPTION = 'smtp_encryption';
+    /** smtp | resend | sendgrid | mailgun | postmark | brevo | mailersend | sparkpost | ses | mailkube */
+    public const MAIL_TRANSPORT = 'mail_transport';
+    public const MAIL_API_KEY = 'mail_api_key';
+    /** Mailgun sending domain; unused by most other API transports. */
+    public const MAIL_API_DOMAIN = 'mail_api_domain';
+    /** Region/endpoint hint: us|eu, SES region (us-east-1), SparkPost host, etc. */
+    public const MAIL_API_REGION = 'mail_api_region';
+    /** UI-only preset id restored in admin settings (not read by async-runner). */
+    public const MAIL_PROVIDER_PRESET = 'mail_provider_preset';
     /**
      * Legal Values.
      */
@@ -199,6 +198,8 @@ interface ConfigInterface
     public const AUTH_SHOW_QR_LOGIN = 'auth_show_qr_login';
     public const AUTH_SHOW_MARKETING_PANEL = 'auth_show_marketing_panel';
     public const AUTH_ASIDE_IMAGE_URL = 'auth_aside_image_url';
+    public const AUTH_TEMPLATE = 'auth_template';
+    public const AUTH_VISUAL_PRESET = 'auth_visual_preset';
     public const AUTH_FORM_DENSITY = 'auth_form_density';
     public const AUTH_SECONDARY_LAYOUT = 'auth_secondary_layout';
     public const AUTH_SHOW_THEME_CUSTOMIZER = 'auth_show_theme_customizer';
@@ -227,11 +228,28 @@ interface ConfigInterface
     public const APP_PWA_BG_COLOR = 'app_pwa_bg_color';
 
     /**
+     * Web Push (requires PWA enabled). VAPID private key is never public.
+     */
+    public const APP_PWA_PUSH_ENABLED = 'app_pwa_push_enabled';
+    public const APP_PWA_VAPID_PUBLIC = 'app_pwa_vapid_public';
+    public const APP_PWA_VAPID_PRIVATE = 'app_pwa_vapid_private';
+    public const APP_PWA_VAPID_SUBJECT = 'app_pwa_vapid_subject';
+
+    /**
      * Discord OAuth.
      */
     public const DISCORD_OAUTH_ENABLED = 'discord_oauth_enabled';
     public const DISCORD_OAUTH_CLIENT_ID = 'discord_oauth_client_id';
     public const DISCORD_OAUTH_CLIENT_SECRET = 'discord_oauth_client_secret';
+    public const SSO_GOOGLE_ENABLED = 'sso_google_enabled';
+    public const SSO_GOOGLE_CLIENT_ID = 'sso_google_client_id';
+    public const SSO_GOOGLE_CLIENT_SECRET = 'sso_google_client_secret';
+    public const SSO_GITHUB_ENABLED = 'sso_github_enabled';
+    public const SSO_GITHUB_CLIENT_ID = 'sso_github_client_id';
+    public const SSO_GITHUB_CLIENT_SECRET = 'sso_github_client_secret';
+    public const SSO_ALLOWED_EMAIL_DOMAINS = 'sso_allowed_email_domains';
+    public const SSO_ALLOW_REGISTRATION = 'sso_allow_registration';
+    public const SSO_AUTO_LINK_VERIFIED_EMAIL = 'sso_auto_link_verified_email';
 
     /**
      * OpenID Connect (OIDC) - generic SSO provider.
@@ -252,6 +270,23 @@ interface ConfigInterface
     public const OIDC_ALLOWED_GROUP_CLAIM = 'oidc_allowed_group_claim';
     public const OIDC_ALLOWED_GROUP_VALUE = 'oidc_allowed_group_value';
     public const OIDC_DISABLE_LOCAL_LOGIN = 'oidc_disable_local_login';
+    public const OIDC_ALLOW_UNVERIFIED_ID_TOKEN = 'oidc_allow_unverified_id_token';
+
+    /**
+     * API clients: public-key Bearer auth switch.
+     *
+     * "legacy" (default): only API clients created before v1.6.0 may still
+     * authenticate with their public key as a Bearer token (deprecated, each key can
+     * be switched off or regenerated by its owner). "false": only the private key
+     * works for every key. The old value "true" is read as "legacy".
+     *
+     * Before v1.6.0 an API client could authenticate with either its
+     * `private_key` or its `public_key` as a Bearer token. Set to false to
+     * require the private key only, since the public key is not a secret (it appears
+     * in redirect URLs for Calagopus-compatible integrations). The public_key
+     * redirect URL itself is not affected by this switch.
+     */
+    public const API_CLIENTS_ALLOW_PUBLIC_KEY_AUTH = 'api_clients_allow_public_key_auth';
 
     /**
      * Servers Related Configs.
@@ -271,13 +306,27 @@ interface ConfigInterface
     /** When true, server owners may change backup_limit and backup_retention_mode via the user API. */
     public const SERVER_ALLOW_USER_BACKUP_POLICY_EDIT = 'server_allow_user_backup_policy_edit';
     public const SERVER_ALLOW_ALLOCATION_SELECT = 'server_allow_allocation_select';
+    /** Allow "auto" as the node when creating a server: the least loaded node that fits is chosen. */
+    public const SERVER_AUTO_NODE_ENABLED = 'server_auto_node_enabled';
+    /** Preselect "auto" in the create form, and use it for API callers that send no node. */
+    public const SERVER_AUTO_NODE_DEFAULT = 'server_auto_node_default';
+    /** Seconds after which a node health reading is too old to rank by; the node is probed live instead. */
+    public const SERVER_AUTO_NODE_METRICS_MAX_AGE = 'server_auto_node_metrics_max_age';
     public const SERVER_ALLOW_USER_MADE_FIREWALL = 'server_allow_user_made_firewall';
     public const SERVER_ALLOW_USER_MADE_PROXY = 'server_allow_user_made_proxy';
     public const SERVER_PROXY_MAX_PER_SERVER = 'server_proxy_max_per_server';
+    /** Part size in MB for chunked file uploads (FeatherWings). Keep it under the proxy's request limit (Cloudflare: 100 MB). */
+    public const SERVER_UPLOAD_CHUNK_SIZE_MB = 'server_upload_chunk_size_mb';
     public const SERVER_ALLOW_CROSS_REALM_SPELL_CHANGE = 'server_allow_cross_realm_spell_change';
     public const SERVER_ALLOW_USER_MADE_IMPORT = 'server_allow_user_made_import';
     public const SERVER_ALLOW_USER_MADE_FASTDL = 'server_allow_user_made_fastdl';
     public const SERVER_ALLOW_USER_MADE_SUBDOMAINS = 'server_allow_user_made_subdomains';
+    /**
+     * When true, users must assign a panel subdomain before starting/restarting a server.
+     * Allocation IPs are redacted until compliant. Bypass via user.servers.bypass_subdomain_requirement.
+     * Requires server_allow_user_made_subdomains so users can create subdomains.
+     */
+    public const SERVER_REQUIRE_SUBDOMAIN = 'server_require_subdomain';
     /** When true, panel queues auto-start for servers with auto_start enabled after a node reconnect. */
     public const SERVER_AUTO_START_ON_NODE_RECONNECT = 'server_auto_start_on_node_reconnect';
     /** Seconds between each queued auto-start on the same node (stagger). */
@@ -301,6 +350,35 @@ interface ConfigInterface
      * lifecycle hook docker-exec step). Default off: security-sensitive capability.
      */
     public const SERVER_RUN_SCRIPT_ENABLED = 'server_run_script_enabled';
+
+    /**
+     * Feature flags for viewer and inspection tools and newer user features (all on by default, an admin can switch each one off).
+     * Read them through App\Helpers\FeatureFlags.
+     */
+    /** Node viewer: utilization, Docker disk usage and system information tabs of a game node. */
+    public const NODE_VIEWER_ENABLED = 'node_viewer_enabled';
+    /** Node daemon health panel and live metrics of game and web nodes. */
+    public const NODE_DAEMON_HEALTH_ENABLED = 'node_daemon_health_enabled';
+    /** Node diagnostics report of game and web nodes. */
+    public const NODE_DIAGNOSTICS_ENABLED = 'node_diagnostics_enabled';
+    /** Node system log viewer of game and web nodes. */
+    public const NODE_SYSTEM_LOGS_ENABLED = 'node_system_logs_enabled';
+    /** Table and row browser for server databases. */
+    public const SERVER_DATABASE_BROWSER_ENABLED = 'server_database_browser_enabled';
+    /** File history (saved revisions, diff and restore) in the server file editor. */
+    public const SERVER_FILE_HISTORY_ENABLED = 'server_file_history_enabled';
+    /** Live collaborative editing in the server file editor. */
+    public const SERVER_FILE_COLLABORATION_ENABLED = 'server_file_collaboration_enabled';
+    /** User node viewer: the node status page (node health, load, map) shown to signed-in and public visitors. */
+    public const USER_NODE_VIEWER_ENABLED = 'user_node_viewer_enabled';
+    /** Console command snippets (saved commands in the server console). */
+    public const SERVER_COMMAND_SNIPPETS_ENABLED = 'server_command_snippets_enabled';
+    /** Crash history viewer of a server (list of recorded crashes and their details). */
+    public const SERVER_CRASH_HISTORY_ENABLED = 'server_crash_history_enabled';
+    /** Teams (shared server access for groups of users). */
+    public const TEAMS_ENABLED = 'teams_enabled';
+    /** Dashboard server groups (per account groups with a filter bar). */
+    public const SERVER_GROUPS_ENABLED = 'server_groups_enabled';
 
     /**
      * File trash bin (soft-delete via FeatherWings).
@@ -401,6 +479,10 @@ interface ConfigInterface
     public const FEATHERPANEL_PREMIUM_EXPIRES_AT = 'featherpanel_premium_expires_at';
     /** ISO timestamp of the last failed Mythic entitlement refresh (grace cache in use) */
     public const FEATHERPANEL_PREMIUM_LAST_FAILURE_AT = 'featherpanel_premium_last_failure_at';
+    /** Free community Premium (star the repo or spread the word): ISO timestamps and claim method. Expires after 30 days, renewable. */
+    public const FEATHERPANEL_PREMIUM_FREE_CLAIMED_AT = 'featherpanel_premium_free_claimed_at';
+    public const FEATHERPANEL_PREMIUM_FREE_EXPIRES_AT = 'featherpanel_premium_free_expires_at';
+    public const FEATHERPANEL_PREMIUM_FREE_METHOD = 'featherpanel_premium_free_method';
 
     /**
      * Temp uploads (public file sharing from server file manager via Wings).
@@ -413,6 +495,8 @@ interface ConfigInterface
      * Chatbot AI Settings.
      */
     public const CHATBOT_ENABLED = 'chatbot_enabled';
+    /** Optional: AI helper in the server file editor / crash console (suggests diffs, never auto-writes). */
+    public const CHATBOT_EDITOR_HELPER_ENABLED = 'chatbot_editor_helper_enabled';
     public const CHATBOT_AI_PROVIDER = 'chatbot_ai_provider';
     public const CHATBOT_TEMPERATURE = 'chatbot_temperature';
     public const CHATBOT_MAX_TOKENS = 'chatbot_max_tokens';
@@ -448,6 +532,8 @@ interface ConfigInterface
      * Status Page Settings.
      */
     public const STATUS_PAGE_ENABLED = 'status_page_enabled';
+    public const MAINTENANCE_MODE_ENABLED = 'maintenance_mode_enabled';
+    public const MAINTENANCE_MODE_MESSAGE = 'maintenance_mode_message';
     public const STATUS_PAGE_PUBLIC_ENABLED = 'status_page_public_enabled';
     public const STATUS_PAGE_SHOW_NODE_STATUS = 'status_page_show_node_status';
     public const STATUS_PAGE_SHOW_LOAD_USAGE = 'status_page_show_load_usage';
@@ -457,11 +543,110 @@ interface ConfigInterface
     public const STATUS_PAGE_SHOW_RAW_VALUES = 'status_page_show_raw_values';
     public const STATUS_PAGE_SHOW_PLAYER_COUNT = 'status_page_show_player_count';
     public const STATUS_PAGE_SERVERS_VISIBLE_BY_DEFAULT = 'status_page_servers_visible_by_default';
+    public const STATUS_PAGE_SHOW_WEB_NODES = 'status_page_show_web_nodes';
+    public const STATUS_PAGE_SHOW_VDS_NODES = 'status_page_show_vds_nodes';
+    public const STATUS_PAGE_SHOW_INCIDENTS = 'status_page_show_incidents';
+    public const STATUS_PAGE_SHOW_MAP = 'status_page_show_map';
 
     /**
      * Knowledgebase Settings.
      */
     public const KNOWLEDGEBASE_ENABLED = 'knowledgebase_enabled';
+
+    /**
+     * Panel modules. Each one can be switched off by an admin; missing values mean enabled.
+     */
+    public const MODULE_GAME_ENABLED = 'module_game_enabled';
+    public const MODULE_WEB_ENABLED = 'module_web_enabled';
+    public const MODULE_VDS_ENABLED = 'module_vds_enabled';
+
+    /**
+     * VDS console, graphs, snapshots and monitoring (admin settings, category "vds").
+     */
+    public const VDS_GRAPHS_ENABLED = 'vds_graphs_enabled';
+    public const VDS_GRAPHS_MAX_TIMEFRAME = 'vds_graphs_max_timeframe';
+    public const VDS_CONSOLE_PASTE_ENABLED = 'vds_console_paste_enabled';
+    public const VDS_CONSOLE_PASTE_MAX_CHARS = 'vds_console_paste_max_chars';
+    public const VDS_CONSOLE_SCREENSHOT_ENABLED = 'vds_console_screenshot_enabled';
+    public const VDS_CTRL_ALT_DEL_ENABLED = 'vds_ctrl_alt_del_enabled';
+    public const VDS_ISO_MODE = 'vds_iso_mode';
+    public const VDS_ISO_LIBRARY_ONLY = 'vds_iso_library_only';
+    public const VDS_ISO_USER_STORAGE = 'vds_iso_user_storage';
+    public const VDS_ISO_USER_UPLOAD_ENABLED = 'vds_iso_user_upload_enabled';
+    public const VDS_ISO_USER_URL_ENABLED = 'vds_iso_user_url_enabled';
+    public const VDS_ISO_USER_MAX_SIZE_MB = 'vds_iso_user_max_size_mb';
+    public const VDS_ISO_USER_MAX_PER_USER = 'vds_iso_user_max_per_user';
+    public const VDS_ISO_USER_URL_DOMAINS = 'vds_iso_user_url_domains';
+    public const VDS_ISO_USER_REQUIRE_APPROVAL = 'vds_iso_user_require_approval';
+    public const VDS_ISO_ALLOWED_STORAGES = 'vds_iso_allowed_storages';
+    public const VDS_ISO_ALLOWED_ISOS = 'vds_iso_allowed_isos';
+    public const VDS_RESCUE_ENABLED = 'vds_rescue_enabled';
+    public const VDS_RESCUE_ISO = 'vds_rescue_iso';
+    public const VDS_SNAPSHOTS_ENABLED = 'vds_snapshots_enabled';
+    public const VDS_SNAPSHOTS_DEFAULT_LIMIT = 'vds_snapshots_default_limit';
+    public const VDS_SNAPSHOTS_INCLUDE_RAM = 'vds_snapshots_include_ram';
+    public const VDS_MONITOR_ENABLED = 'vds_monitor_enabled';
+    public const VDS_MONITOR_INTERVAL_MINUTES = 'vds_monitor_interval_minutes';
+    public const VDS_NOTIFY_DOWN_ENABLED = 'vds_notify_down_enabled';
+    public const VDS_NOTIFY_HIGH_CPU_ENABLED = 'vds_notify_high_cpu_enabled';
+    public const VDS_HIGH_CPU_THRESHOLD = 'vds_high_cpu_threshold';
+    public const VDS_HIGH_CPU_DURATION_MINUTES = 'vds_high_cpu_duration_minutes';
+    public const VDS_NOTIFY_BACKUP_FAILED_ENABLED = 'vds_notify_backup_failed_enabled';
+    public const VDS_NOTIFY_COOLDOWN_HOURS = 'vds_notify_cooldown_hours';
+    public const VDS_SUSPEND_SHOW_REASON = 'vds_suspend_show_reason';
+    public const VDS_SUSPEND_MESSAGE = 'vds_suspend_message';
+    public const VDS_EXPIRY_WARN_DAYS = 'vds_expiry_warn_days';
+    public const VDS_EXPIRY_STOP_VM = 'vds_expiry_stop_vm';
+    public const VDS_PLACEMENT_STRATEGY = 'vds_placement_strategy';
+    public const VDS_PLACEMENT_OVERCOMMIT_PERCENT = 'vds_placement_overcommit_percent';
+    public const VDS_MIGRATION_ENABLED = 'vds_migration_enabled';
+    public const VDS_CONSOLE_BRAND_NAME = 'vds_console_brand_name';
+    public const VDS_CONSOLE_BRAND_LOGO = 'vds_console_brand_logo';
+    public const VDS_REAUTH_MODE = 'vds_reauth_mode';
+    public const VDS_REAUTH_ACTIONS = 'vds_reauth_actions';
+    public const VDS_BANDWIDTH_ENABLED = 'vds_bandwidth_enabled';
+    public const VDS_BANDWIDTH_LIMIT_GB = 'vds_bandwidth_limit_gb';
+    public const VDS_BANDWIDTH_COUNT = 'vds_bandwidth_count';
+    public const VDS_BANDWIDTH_ACTION = 'vds_bandwidth_action';
+    public const VDS_BANDWIDTH_THROTTLE_MBIT = 'vds_bandwidth_throttle_mbit';
+    public const VDS_BANDWIDTH_WARN_PERCENT = 'vds_bandwidth_warn_percent';
+    /** Collect daily game server traffic from FeatherWings and show it to admins and owners. */
+    public const SERVER_BANDWIDTH_ENABLED = 'server_bandwidth_enabled';
+    /** Default transfer quota per server and period in GB (0 = unlimited). Overridable per server. */
+    public const SERVER_BANDWIDTH_QUOTA_GB = 'server_bandwidth_quota_gb';
+    /** Quota period: month (calendar month, UTC) or day (UTC day). */
+    public const SERVER_BANDWIDTH_PERIOD = 'server_bandwidth_period';
+    /** Traffic that counts towards the quota: both, out or in. */
+    public const SERVER_BANDWIDTH_COUNT = 'server_bandwidth_count';
+    /** What happens when the quota is used up: notify, throttle or stop. */
+    public const SERVER_BANDWIDTH_ACTION = 'server_bandwidth_action';
+    /** Speed (Mbit/s) applied by the throttle action. */
+    public const SERVER_BANDWIDTH_THROTTLE_MBIT = 'server_bandwidth_throttle_mbit';
+    /** Default permanent speed limit per server in Mbit/s (0 = none). Overridable per server. */
+    public const SERVER_BANDWIDTH_RATE_LIMIT_MBIT = 'server_bandwidth_rate_limit_mbit';
+    /** Notify the owner when this percentage of the quota is used (0 = no early warning). */
+    public const SERVER_BANDWIDTH_WARN_PERCENT = 'server_bandwidth_warn_percent';
+    public const VDS_FIREWALL_ENABLED = 'vds_firewall_enabled';
+    public const VDS_FIREWALL_MAX_RULES = 'vds_firewall_max_rules';
+    public const VDS_FIREWALL_ALLOW_POLICY = 'vds_firewall_allow_policy';
+    public const VDS_FIREWALL_PRESETS = 'vds_firewall_presets';
+    public const VDS_SCHEDULES_ENABLED = 'vds_schedules_enabled';
+    public const VDS_SCHEDULES_MAX_PER_VDS = 'vds_schedules_max_per_vds';
+    public const VDS_SCHEDULES_ACTIONS = 'vds_schedules_actions';
+    public const VDS_SCHEDULES_ALLOW_HOURLY = 'vds_schedules_allow_hourly';
+    public const VDS_SCHEDULES_MAX_KEEP = 'vds_schedules_max_keep';
+
+    /**
+     * First-install setup wizard. 'true' once an admin finished or the install was upgraded.
+     * Missing means a fresh install that still needs the wizard.
+     */
+    public const SETUP_COMPLETED = 'setup_completed';
+
+    /**
+     * Pterodactyl importer visibility: auto (listed while the panel still meets the import
+     * requirements), always, or hidden (dismissed by an admin).
+     */
+    public const PTERODACTYL_IMPORTER_VISIBILITY = 'pterodactyl_importer_visibility';
     public const KNOWLEDGEBASE_PUBLIC_ENABLED = 'knowledgebase_public_enabled';
     public const KNOWLEDGEBASE_SHOW_CATEGORIES = 'knowledgebase_show_categories';
     public const KNOWLEDGEBASE_SHOW_ARTICLES = 'knowledgebase_show_articles';
@@ -487,4 +672,7 @@ interface ConfigInterface
     public const CACHE_DRIVER = 'cache_driver'; // file, redis
 
     public const APP_DEMO_YES = 'app_demo_yes';
+
+    /** Admin webhooks: allow targets on private, loopback or reserved addresses ('true'/'false'). */
+    public const WEBHOOKS_ALLOW_PRIVATE_TARGETS = 'webhooks_allow_private_targets';
 }

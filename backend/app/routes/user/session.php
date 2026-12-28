@@ -20,6 +20,9 @@ use RateLimit\Rate;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\RouteCollection;
 use App\Controllers\User\User\SessionController;
+use App\Controllers\User\User\UiPreferencesController;
+use App\Controllers\User\User\PushSubscriptionController;
+use App\Controllers\User\User\NotificationSettingsController;
 
 return function (RouteCollection $routes): void {
     App::getInstance(true)->registerAuthRoute(
@@ -74,6 +77,116 @@ return function (RouteCollection $routes): void {
         ['PATCH'],
         Rate::perMinute(30), // Default: Admin can override in ratelimit.json
         'user-session'
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'notification-settings-get',
+        '/api/user/notification-settings',
+        function (Request $request) {
+            return (new NotificationSettingsController())->get($request);
+        },
+        ['GET']
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'notification-settings-update',
+        '/api/user/notification-settings',
+        function (Request $request) {
+            return (new NotificationSettingsController())->update($request);
+        },
+        ['PUT'],
+        Rate::perMinute(30), // Default: Admin can override in ratelimit.json
+        'user-session'
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'notification-settings-test-discord',
+        '/api/user/notification-settings/test-discord',
+        function (Request $request) {
+            return (new NotificationSettingsController())->testDiscord($request);
+        },
+        ['POST'],
+        Rate::perMinute(5), // Default: Admin can override in ratelimit.json
+        'user-session'
+    );
+
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'push-vapid',
+        '/api/user/push/vapid',
+        function (Request $request) {
+            return (new PushSubscriptionController())->vapid($request);
+        },
+        ['GET'],
+        Rate::perMinute(60),
+        'user-session'
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'push-subscriptions-list',
+        '/api/user/push/subscriptions',
+        function (Request $request) {
+            return (new PushSubscriptionController())->index($request);
+        },
+        ['GET'],
+        Rate::perMinute(60),
+        'user-session'
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'push-subscriptions-store',
+        '/api/user/push/subscriptions',
+        function (Request $request) {
+            return (new PushSubscriptionController())->store($request);
+        },
+        ['POST'],
+        Rate::perMinute(20),
+        'user-session'
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'push-subscriptions-destroy',
+        '/api/user/push/subscriptions',
+        function (Request $request) {
+            return (new PushSubscriptionController())->destroy($request);
+        },
+        ['DELETE'],
+        Rate::perMinute(20),
+        'user-session'
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'push-test',
+        '/api/user/push/test',
+        function (Request $request) {
+            return (new PushSubscriptionController())->test($request);
+        },
+        ['POST'],
+        Rate::perMinute(5),
+        'user-session'
+    );
+
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'preferences-ui',
+        '/api/user/preferences/ui',
+        function (Request $request) {
+            return (new UiPreferencesController())->get($request);
+        },
+        ['GET'],
+        Rate::perMinute(60), // Default: Admin can override in ratelimit.json
+        'user-ui-preferences'
+    );
+    App::getInstance(true)->registerAuthRoute(
+        $routes,
+        'preferences-ui-update',
+        '/api/user/preferences/ui',
+        function (Request $request) {
+            return (new UiPreferencesController())->update($request);
+        },
+        ['PATCH'],
+        Rate::perMinute(60), // Default: Admin can override in ratelimit.json
+        'user-ui-preferences'
     );
     App::getInstance(true)->registerAuthRoute(
         $routes,

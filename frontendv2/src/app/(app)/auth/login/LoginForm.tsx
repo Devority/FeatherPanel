@@ -28,6 +28,7 @@ import { Mail, Lock, ArrowRight, KeyRound, ArrowLeft, Fingerprint, Network, Buil
 import { Captcha } from '@/components/Captcha';
 import { isCaptchaConfigured, isRecaptchaV3Configured, obtainCaptchaResponseToken } from '@/lib/captchaGate';
 import { startAuthentication } from '@simplewebauthn/browser';
+import { GoogleIcon, GitHubIcon, ssoLoginUrl, type SsoProviderKey } from '@/components/auth/SsoProviderIcons';
 import { authApi } from '@/lib/api/auth';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
@@ -55,13 +56,41 @@ function resolvePostLoginPath(redirect: string | null): string {
     return isSafeInternalRedirectPath(redirect) ? redirect : '/dashboard';
 }
 
+const ssoLoginErrorKeys: Record<string, string> = {
+    sso_invalid_state: 'auth.ssoErrors.invalidState',
+    sso_disabled: 'auth.ssoErrors.disabled',
+    sso_access_denied: 'auth.ssoErrors.accessDenied',
+    sso_missing_code: 'auth.ssoErrors.missingCode',
+    sso_token_failed: 'auth.ssoErrors.tokenFailed',
+    sso_discovery_failed: 'auth.ssoErrors.discoveryFailed',
+    sso_invalid_id_token: 'auth.ssoErrors.invalidIdToken',
+    sso_missing_subject: 'auth.ssoErrors.missingSubject',
+    sso_user_failed: 'auth.ssoErrors.userFailed',
+    sso_email_domain_not_allowed: 'auth.ssoErrors.emailDomainNotAllowed',
+    sso_account_not_linked: 'auth.ssoErrors.accountNotLinked',
+    sso_email_not_verified: 'auth.ssoErrors.emailNotVerified',
+    sso_email_in_use: 'auth.ssoErrors.emailInUse',
+    sso_registration_failed: 'auth.ssoErrors.registrationFailed',
+    sso_account_unavailable: 'auth.ssoErrors.accountUnavailable',
+    sso_user_banned: 'auth.ssoErrors.userBanned',
+    oidc_user_not_found: 'auth.ssoErrors.accountNotLinked',
+    oidc_provision_failed: 'auth.ssoErrors.registrationFailed',
+    oidc_email_not_verified: 'auth.ssoErrors.emailNotVerified',
+    oidc_invalid_state: 'auth.ssoErrors.invalidState',
+    oidc_token_failed: 'auth.ssoErrors.tokenFailed',
+    oidc_invalid_id_token: 'auth.ssoErrors.invalidIdToken',
+    oidc_unverified_id_token: 'auth.ssoErrors.unverifiedIdToken',
+    oidc_access_denied: 'auth.ssoErrors.accessDenied',
+    oidc_discovery_failed: 'auth.ssoErrors.discoveryFailed',
+};
+
 export default function LoginForm() {
     const router = useRouter();
     const searchParams = useSearchParams();
     const { t } = useTranslation();
     const { settings } = useSettings();
     const showCaptcha = isCaptchaConfigured(settings);
-    const { fetchSession } = useSession();
+    const { user, isSessionChecked, fetchSession } = useSession();
     const { getWidgets, fetchWidgets } = usePluginWidgets('auth-login');
     const loginFormsRootRef = useRef<HTMLDivElement | null>(null);
     /** QR is desktop-only - mounting it on phones starts useless challenges and wrecks the layout. */
@@ -75,6 +104,14 @@ export default function LoginForm() {
     const formGap = authFormGapClass(formDensity);
 
     useEffect(() => {
+        if (!isSessionChecked) return;
+        if (user) {
+            const target = resolvePostLoginPath(searchParams.get('redirect'));
+            window.location.assign(target);
+        }
+    }, [user, isSessionChecked, searchParams]);
+
+    useEffect(() => {
         const mq = window.matchMedia('(min-width: 768px)');
         const apply = () => setIsDesktopLayout(mq.matches);
         apply();
@@ -82,10 +119,9 @@ export default function LoginForm() {
         return () => mq.removeEventListener('change', apply);
     }, []);
 
-    /** Load session after Set-Cookie; soft-nav if ready, otherwise full reload. */
+    /** Load session after Set-Cookie; navigate directly to target. */
     const completeLoginNavigation = async (options?: { delayMs?: number; hardNavigate?: boolean }) => {
         const delayMs = options?.delayMs ?? 0;
-        const hardNavigate = options?.hardNavigate === true;
         const target = resolvePostLoginPath(searchParams.get('redirect'));
 
         let ok = await fetchSession(true);
@@ -95,11 +131,7 @@ export default function LoginForm() {
         }
 
         const navigate = () => {
-            if (hardNavigate || !ok) {
-                window.location.assign(target);
-            } else {
-                router.push(target);
-            }
+            window.location.assign(target);
         };
 
         if (delayMs > 0) {
@@ -126,16 +158,6 @@ export default function LoginForm() {
         root.addEventListener('submit', blockNativeFormNavigation, true);
         return () => root.removeEventListener('submit', blockNativeFormNavigation, true);
     }, []);
-
-    /** Remove captcha token from the address bar (GET submit / widget) so we do not leak it via referrers or confuse the SPA. */
-    useEffect(() => {
-        const fromUrl = searchParams.get('reforge-captcha-token');
-        if (!fromUrl) return;
-        const params = new URLSearchParams(searchParams.toString());
-        params.delete('reforge-captcha-token');
-        const qs = params.toString();
-        router.replace(qs ? `/auth/login?${qs}` : '/auth/login');
-    }, [router, searchParams]);
 
     useEffect(() => {
         const token = searchParams.get('token');
@@ -336,6 +358,55 @@ export default function LoginForm() {
             handleSsoLogin(ssoToken);
         }
 
+        const ssoLoginToken = searchParams.get('sso_login_token');
+        if (ssoLoginToken) {
+            authProcessed.current = true;
+            setIsSsoLogin(true);
+            setSsoStatus(t('auth.ssoLoggingIn'));
+            setLoading(true);
+            authApi
+                .login({ sso_login_token: ssoLoginToken })
+                .then(async (response) => {
+                    if (response.success) {
+                        setSuccess(response.message || t('auth.loginSuccess'));
+                        await completeLoginNavigation({ hardNavigate: true });
+                    } else {
+                        setIsSsoLogin(false);
+                        setError(getApiErrorMessageFromPayload(response, t, 'common.error'));
+                        authProcessed.current = false;
+                    }
+                })
+                .catch(
+                    (err: {
+                        response?: {
+                            data?: { error_code?: string; data?: { email?: string; challenge?: string } };
+                        };
+                    }) => {
+                        const payload = err.response?.data;
+                        if (payload?.error_code === 'TWO_FACTOR_REQUIRED' && payload.data?.email) {
+                            if (payload.data.challenge) {
+                                try {
+                                    sessionStorage.setItem('fp_2fa_challenge', payload.data.challenge);
+                                } catch {
+                                    /* ignore */
+                                }
+                            }
+                            router.push(`/auth/verify-2fa?username_or_email=${encodeURIComponent(payload.data.email)}`);
+                            return;
+                        }
+                        setIsSsoLogin(false);
+                        setError(getApiErrorMessage(err, t, 'common.error'));
+                        authProcessed.current = false;
+                    },
+                )
+                .finally(() => setLoading(false));
+        }
+
+        const ssoErrorParam = searchParams.get('error');
+        if (ssoErrorParam && /^(sso|oidc)_[a-z_]+$/.test(ssoErrorParam)) {
+            setError(t(ssoLoginErrorKeys[ssoErrorParam] ?? 'auth.ssoErrors.generic'));
+        }
+
         const discordToken = searchParams.get('discord_token');
         if (discordToken) {
             authProcessed.current = true;
@@ -353,11 +424,33 @@ export default function LoginForm() {
                         authProcessed.current = false;
                     }
                 })
-                .catch((err: { response?: { data?: { message?: string } } }) => {
-                    setIsDiscordLogin(false);
-                    setError(getApiErrorMessage(err, t, 'common.error'));
-                    authProcessed.current = false;
-                })
+                .catch(
+                    (err: {
+                        response?: {
+                            data?: {
+                                message?: string;
+                                error_code?: string;
+                                data?: { email?: string; challenge?: string };
+                            };
+                        };
+                    }) => {
+                        const payload = err.response?.data;
+                        if (payload?.error_code === 'TWO_FACTOR_REQUIRED' && payload.data?.email) {
+                            if (payload.data.challenge) {
+                                try {
+                                    sessionStorage.setItem('fp_2fa_challenge', payload.data.challenge);
+                                } catch {
+                                    /* ignore */
+                                }
+                            }
+                            router.push(`/auth/verify-2fa?username_or_email=${encodeURIComponent(payload.data.email)}`);
+                            return;
+                        }
+                        setIsDiscordLogin(false);
+                        setError(getApiErrorMessage(err, t, 'common.error'));
+                        authProcessed.current = false;
+                    },
+                )
                 .finally(() => setLoading(false));
         }
 
@@ -450,6 +543,11 @@ export default function LoginForm() {
             window.location.origin + '/api/user/auth/oidc/login?provider=' + encodeURIComponent(providerUuid);
     };
 
+    const handleSsoProviderLogin = (provider: SsoProviderKey) => {
+        // Hard navigation required: backend OAuth endpoint redirects off-site.
+        window.location.href = ssoLoginUrl(provider);
+    };
+
     const handleLdapLogin = async (e: React.FormEvent) => {
         e.preventDefault();
         setError('');
@@ -495,6 +593,15 @@ export default function LoginForm() {
             if (json.success) {
                 setSuccess(t('common.success'));
                 await completeLoginNavigation({ delayMs: 1000 });
+            } else if (json.error_code === 'TWO_FACTOR_REQUIRED' && json.data?.email) {
+                if (json.data.challenge) {
+                    try {
+                        sessionStorage.setItem('fp_2fa_challenge', json.data.challenge);
+                    } catch {
+                        /* ignore */
+                    }
+                }
+                router.push(`/auth/verify-2fa?username_or_email=${encodeURIComponent(json.data.email)}`);
             } else {
                 setError(getApiErrorMessageFromPayload(json, t, 'common.error'));
 
@@ -820,7 +927,18 @@ export default function LoginForm() {
 
     const discordEnabled = settings?.discord_oauth_enabled === 'true';
     const emailLoginEnabled = settings?.email_login_enabled === 'true';
-    const oidcEnabled = oidcProviders.length > 0;
+    const googleEnabled = settings?.sso_google_enabled === 'true';
+    const githubEnabled = settings?.sso_github_enabled === 'true';
+    const builtinSsoProviders = useMemo(
+        () =>
+            [
+                googleEnabled ? { key: 'google' as const, name: 'Google', Icon: GoogleIcon } : null,
+                githubEnabled ? { key: 'github' as const, name: 'GitHub', Icon: GitHubIcon } : null,
+            ].filter((p) => p !== null),
+        [googleEnabled, githubEnabled],
+    );
+    // Google and GitHub share the SSO slot of the login layout with generic OIDC providers.
+    const oidcEnabled = oidcProviders.length > 0 || builtinSsoProviders.length > 0;
     const ldapEnabled = ldapProviders.length > 0;
 
     const loginPageLayout = useMemo(() => {
@@ -868,7 +986,7 @@ export default function LoginForm() {
             return null;
         }
         return (
-            <div className='border-border/50 bg-muted/10 w-full rounded-lg border px-3 py-2'>
+            <div className='fp-surface-inset w-full rounded-lg border px-3 py-2'>
                 <Captcha
                     layout='auth'
                     refreshKey={turnstileKey}
@@ -886,7 +1004,7 @@ export default function LoginForm() {
 
     /** Compact Discord-style alt method chips; override Button `sm` uppercase. */
     const methodBtnClass =
-        'h-9 w-full justify-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-2.5 text-xs font-semibold normal-case tracking-normal text-foreground shadow-none hover:bg-muted/70';
+        'h-9 w-full justify-center gap-2 rounded-md border border-border bg-transparent px-3 text-sm font-medium normal-case tracking-normal text-foreground shadow-none hover:bg-foreground/[0.04]';
 
     const renderLdapLoginButton = (className = '') => (
         <Button
@@ -976,7 +1094,7 @@ export default function LoginForm() {
                             void runPasskeyAuthentication(u || undefined);
                         }}
                     >
-                        <Fingerprint className='h-3.5 w-3.5 shrink-0 opacity-80' />
+                        <Fingerprint className='text-muted-foreground h-4 w-4 shrink-0' />
                         {t('auth.passkey.signIn')}
                     </Button>
                 );
@@ -1019,6 +1137,20 @@ export default function LoginForm() {
                 }
                 return (
                     <div key='oidc' className='contents'>
+                        {builtinSsoProviders.map(({ key, name, Icon }) => (
+                            <Button
+                                key={key}
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                className={methodBtnClass}
+                                disabled={loading}
+                                onClick={() => handleSsoProviderLogin(key)}
+                            >
+                                <Icon className='h-3.5 w-3.5 shrink-0' />
+                                {name}
+                            </Button>
+                        ))}
                         {oidcProviders.map((provider) => (
                             <Button
                                 key={provider.uuid}
@@ -1064,11 +1196,9 @@ export default function LoginForm() {
         return (
             <div className='w-full space-y-3'>
                 <div className='flex items-center gap-3'>
-                    <div className='bg-border/70 h-px flex-1' />
-                    <span className='text-muted-foreground text-[11px] font-semibold tracking-wide uppercase'>
-                        {t('auth.login.or')}
-                    </span>
-                    <div className='bg-border/70 h-px flex-1' />
+                    <div className='bg-border h-px flex-1' />
+                    <span className='text-muted-foreground text-xs'>{t('auth.login.or')}</span>
+                    <div className='bg-border h-px flex-1' />
                 </div>
                 <div className='grid grid-cols-1 gap-2 min-[380px]:grid-cols-2 [&>*:last-child:nth-child(odd)]:min-[380px]:col-span-2'>
                     {nodes}
@@ -1086,22 +1216,42 @@ export default function LoginForm() {
                 <AuthHeroCard icon={<Building2 className='h-6 w-6' />} title={ssoHeadline} subtitle={ssoSubtitle} />
 
                 <div className='space-y-2'>
-                    <p className='text-muted-foreground text-center text-[10px] font-medium tracking-[0.14em] uppercase'>
+                    <p className='text-muted-foreground text-center text-xs font-medium'>
                         {t('auth.sso.chooseProvider')}
                     </p>
+                    {builtinSsoProviders.map(({ key, name, Icon }) => (
+                        <Button
+                            key={key}
+                            type='button'
+                            variant='outline'
+                            className='group w-full justify-between px-3 text-left'
+                            disabled={loading}
+                            onClick={() => handleSsoProviderLogin(key)}
+                        >
+                            <span className='flex min-w-0 items-center gap-3'>
+                                <span className='flex h-6 w-6 shrink-0 items-center justify-center'>
+                                    <Icon className='h-4 w-4' />
+                                </span>
+                                <span className='truncate font-medium'>
+                                    {t('auth.sso.continueWith', { provider: name })}
+                                </span>
+                            </span>
+                            <ArrowRight className='h-4 w-4 shrink-0 transition-transform group-hover:translate-x-0.5' />
+                        </Button>
+                    ))}
                     {oidcProviders.map((provider) => (
                         <Button
                             key={provider.uuid}
                             type='button'
-                            className='group h-12 w-full justify-between px-4 text-left'
+                            className='group w-full justify-between px-3 text-left'
                             disabled={loading}
                             onClick={() => handleOidcLogin(provider.uuid)}
                         >
                             <span className='flex min-w-0 items-center gap-3'>
-                                <span className='bg-background/20 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-sm font-bold'>
+                                <span className='bg-background/20 flex h-6 w-6 shrink-0 items-center justify-center rounded text-xs font-semibold'>
                                     {provider.name.slice(0, 1).toUpperCase()}
                                 </span>
-                                <span className='truncate font-semibold'>
+                                <span className='truncate font-medium'>
                                     {t('auth.sso.continueWith', { provider: provider.name })}
                                 </span>
                             </span>
@@ -1109,12 +1259,11 @@ export default function LoginForm() {
                         </Button>
                     ))}
                 </div>
-
-                {renderLoginSecondarySection()}
             </div>
         );
     };
 
+    // The OIDC and Discord panels leave the secondary methods row to the shared footer below the form.
     const renderDiscordPrimaryPanel = () => {
         const ssoHeadline = settings?.auth_sso_headline?.trim() || t('auth.sso.discordHeadline');
         const ssoSubtitle = settings?.auth_sso_subheadline?.trim() || t('auth.sso.discordSubtitle');
@@ -1134,7 +1283,7 @@ export default function LoginForm() {
 
                 <Button
                     type='button'
-                    className='group h-12 w-full justify-between bg-[#5865F2] px-4 text-white hover:bg-[#4752C4]'
+                    className='group w-full justify-between bg-[#5865F2] px-3 text-white hover:bg-[#4752C4]'
                     disabled={loading}
                     onClick={handleDiscordLogin}
                 >
@@ -1142,12 +1291,10 @@ export default function LoginForm() {
                         <svg className='h-5 w-5' viewBox='0 0 24 24' fill='currentColor' aria-hidden>
                             <path d='M20.317 4.369a19.791 19.791 0 00-4.885-1.515.07.07 0 00-.075.035 13.812 13.812 0 00-.605 1.246 18.016 18.016 0 00-5.427 0 12.217 12.217 0 00-.617-1.246.064.064 0 00-.075-.035c-1.724.285-3.362.83-4.885 1.515a.06.06 0 00-.024.022C.533 8.059-.32 11.591.099 15.08a.078.078 0 00.028.055 20.53 20.53 0 006.104 3.108.073.073 0 00.078-.023c.472-.651.889-1.341 1.246-2.065a.07.07 0 00-.038-.094 13.235 13.235 0 01-1.885-.884.07.07 0 01-.007-.117c.126-.094.252-.192.374-.291a.06.06 0 01.061-.011c3.927 1.792 8.18 1.792 12.061 0a.062.062 0 01.063.008c.122.099.248.197.374.291a.07.07 0 01-.006.117 12.298 12.298 0 01-1.885.883.07.07 0 00-.038.095c.36.723.777 1.413 1.246 2.064a.073.073 0 00.078.023 20.477 20.477 0 006.105-3.107.075.075 0 00.028-.055c.5-4.101-.838-7.597-3.548-10.692a.061.061 0 00-.024-.023zM8.02 15.331c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.949-2.418 2.157-2.418 1.222 0 2.172 1.101 2.157 2.418 0 1.334-.949 2.419-2.157 2.419zm7.974 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.948-2.418 2.157-2.418 1.221 0 2.171 1.101 2.157 2.418 0 1.334-.936 2.419-2.157 2.419z' />
                         </svg>
-                        <span className='font-semibold'>{t('auth.login.discord')}</span>
+                        <span className='font-medium'>{t('auth.login.discord')}</span>
                     </span>
                     <ArrowRight className='h-4 w-4 shrink-0 transition-transform group-hover:translate-x-0.5' />
                 </Button>
-
-                {renderLoginSecondarySection()}
             </div>
         );
     };
@@ -1171,17 +1318,20 @@ export default function LoginForm() {
             ? t('auth.emailLogin.codeSentTo', { email: emailForLoginCodeSubtitle })
             : t('auth.login.subtitle');
 
+    if (isSessionChecked && user) {
+        return (
+            <div className='flex min-h-[400px] w-full items-center justify-center'>
+                <div className='border-primary h-8 w-8 animate-spin rounded-full border-2 border-t-transparent' />
+            </div>
+        );
+    }
+
     return (
-        <div ref={loginFormsRootRef} className='w-full'>
+        <div ref={loginFormsRootRef} className={cn('mx-auto w-full', !showQrLogin && 'max-w-sm')}>
             <WidgetRenderer widgets={getWidgets('auth-login', 'auth-login-top')} />
 
-            <div
-                className={cn(
-                    'bg-card/95 flex w-full flex-col overflow-hidden rounded-xl shadow-2xl',
-                    showQrLogin && 'md:flex-row',
-                )}
-            >
-                <div className='flex min-w-0 flex-1 flex-col justify-center p-5 sm:p-7 md:p-8'>
+            <div className={cn('fp-auth-card flex flex-col', showQrLogin && 'md:flex-row md:gap-10')}>
+                <div className='flex min-w-0 flex-1 flex-col justify-center'>
                     {!isSsoLogin && !isDiscordLogin && (
                         <AuthPageHeader
                             align='left'
@@ -1271,7 +1421,7 @@ export default function LoginForm() {
                                 {/* Multi-step login flow when email login is enabled */}
                                 {isMultiStepEmailLoginFlow ? (
                                     loginStep === 'identifier' ? (
-                                        // Step 1: Enter email/username
+                                        // Enter email/username
                                         <form onSubmit={handleIdentifierSubmit} className='space-y-4'>
                                             <Input
                                                 label={t('auth.login.username')}
@@ -1354,7 +1504,7 @@ export default function LoginForm() {
                                                     maxLength={6}
                                                     icon={<KeyRound className='h-5 w-5' />}
                                                     placeholder='000000'
-                                                    className='text-center text-2xl tracking-[0.5em]'
+                                                    className='text-center text-2xl tracking-wide'
                                                     autoFocus
                                                 />
 
@@ -1397,7 +1547,7 @@ export default function LoginForm() {
                                             </form>
                                         )
                                     ) : (
-                                        // Step 2: Password (+ captcha) then sign-in, passkey, or email code
+                                        // Password (+ captcha) then sign-in, passkey, or email code
                                         <form onSubmit={handlePasswordLoginFromMethod} className='space-y-4'>
                                             <Input
                                                 label={t('auth.login.password')}
@@ -1458,10 +1608,10 @@ export default function LoginForm() {
                                     renderDiscordPrimaryPanel()
                                 ) : showLdapLogin && ldapEnabled ? (
                                     <form onSubmit={handleLdapLogin} className='space-y-4'>
-                                        <div className='border-primary/20 bg-primary/5 rounded-2xl border p-4'>
+                                        <div className='border-border rounded-lg border p-4'>
                                             <div className='flex items-start gap-3'>
-                                                <div className='bg-primary/15 text-primary flex h-10 w-10 shrink-0 items-center justify-center rounded-xl'>
-                                                    <Network className='h-5 w-5' />
+                                                <div className='fp-icon-tile flex h-9 w-9 shrink-0 items-center justify-center rounded-md'>
+                                                    <Network className='h-4 w-4' />
                                                 </div>
                                                 <div className='min-w-0 flex-1'>
                                                     <h3 className='text-foreground text-sm font-semibold'>
@@ -1604,7 +1754,7 @@ export default function LoginForm() {
                                                 maxLength={6}
                                                 icon={<KeyRound className='h-5 w-5' />}
                                                 placeholder='000000'
-                                                className='text-center text-2xl tracking-[0.5em]'
+                                                className='text-center text-2xl tracking-wide'
                                             />
 
                                             <Button type='submit' className='group w-full' loading={loading}>
@@ -1706,7 +1856,7 @@ export default function LoginForm() {
                                         <div className='flex flex-col items-center gap-2.5 pt-1 text-center'>
                                             <AuthLegalNotice
                                                 variant='login'
-                                                className='max-w-[20rem] text-[11px] sm:text-xs'
+                                                className='max-w-[20rem] text-xs sm:text-xs'
                                             />
                                             {!isLoginMethodStep ? (
                                                 <AuthFooterPrompt
@@ -1725,7 +1875,7 @@ export default function LoginForm() {
                 </div>
 
                 {showQrLogin ? (
-                    <div className='border-border/30 bg-muted/20 flex w-[17.5rem] shrink-0 items-center justify-center border-l px-5 py-8 lg:w-[19rem]'>
+                    <div className='border-border flex w-[17.5rem] shrink-0 items-center justify-center border-l pl-10 lg:w-[19rem]'>
                         <LoginQrPanel />
                     </div>
                 ) : null}

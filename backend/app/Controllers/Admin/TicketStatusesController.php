@@ -23,6 +23,7 @@ use App\Helpers\ApiResponse;
 use OpenApi\Attributes as OA;
 use App\CloudFlare\CloudFlareRealIP;
 use App\Plugins\Events\Events\TicketEvent;
+use App\Helpers\Validation\RequestValidator;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -233,14 +234,14 @@ class TicketStatusesController
     )]
     public function create(Request $request): Response
     {
-        $data = json_decode($request->getContent(), true);
-
-        if (!$data) {
-            return ApiResponse::error('Invalid JSON data', 'INVALID_JSON', 400);
-        }
-
-        if (!isset($data['name']) || trim($data['name']) === '') {
-            return ApiResponse::error('Missing required field: name', 'MISSING_REQUIRED_FIELDS', 400);
+        $data = RequestValidator::json($request, [
+            'name' => 'required|string|max:255|single_line',
+            'color' => 'nullable|string|max:255|single_line',
+            'sort_order' => 'nullable|integer|min:-2147483648|max:2147483647',
+            'is_default' => 'nullable|boolean',
+        ]);
+        if ($data instanceof Response) {
+            return $data;
         }
 
         $statusId = TicketStatus::create($data);
@@ -318,9 +319,14 @@ class TicketStatusesController
             return ApiResponse::error('Status not found', 'STATUS_NOT_FOUND', 404);
         }
 
-        $data = json_decode($request->getContent(), true);
-        if (!$data) {
-            return ApiResponse::error('Invalid JSON data', 'INVALID_JSON', 400);
+        $data = RequestValidator::json($request, [
+            'name' => 'sometimes|required|string|max:255|single_line',
+            'color' => 'sometimes|string|max:255|single_line',
+            'sort_order' => 'sometimes|nullable|integer|min:-2147483648|max:2147483647',
+            'is_default' => 'sometimes|boolean',
+        ], allowEmpty: true);
+        if ($data instanceof Response) {
+            return $data;
         }
 
         if (empty($data)) {

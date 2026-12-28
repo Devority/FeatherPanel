@@ -45,7 +45,7 @@ class Saas extends App implements CommandBuilder
         self::$app->loadEnv();
 
         try {
-            $db = new Database($_ENV['DATABASE_HOST'], $_ENV['DATABASE_DATABASE'], $_ENV['DATABASE_USER'], $_ENV['DATABASE_PASSWORD'], $_ENV['DATABASE_PORT']);
+            $db = new Database((string) \App\App::env('DATABASE_HOST', '127.0.0.1'), (string) \App\App::env('DATABASE_DATABASE', ''), (string) \App\App::env('DATABASE_USER', ''), (string) \App\App::env('DATABASE_PASSWORD', ''), (int) \App\App::env('DATABASE_PORT', '3306'));
             self::$config = new ConfigFactory($db->getPdo());
         } catch (\Exception $e) {
             self::$cliApp->send('&cAn error occurred while connecting to the database: ' . $e->getMessage());
@@ -154,7 +154,7 @@ class Saas extends App implements CommandBuilder
         $firstName = $args[4];
         $lastName = $args[5];
         $password = $args[6];
-        $roleId = (int) ($args[7] ?? 1);
+        $roleId = (int) ($args[7] ?? (\App\Helpers\RoleSafeguards::defaultRegistrationRoleId() ?? 1));
 
         // Validate email
         if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -201,7 +201,7 @@ class Saas extends App implements CommandBuilder
             'email' => $email,
             'first_name' => $firstName,
             'last_name' => $lastName,
-            'password' => password_hash($password, PASSWORD_BCRYPT),
+            'password' => \App\Helpers\PasswordHasher::hash($password),
             'uuid' => $uuid,
             'remember_token' => User::generateAccountToken(),
             'role_id' => $roleId,
@@ -352,7 +352,7 @@ class Saas extends App implements CommandBuilder
             return;
         }
 
-        if ($user['banned'] == 1 || $user['banned'] === true) {
+        if ($user['banned'] == 1) {
             self::$cliApp->send('&cError: User is already banned');
 
             return;
@@ -384,7 +384,7 @@ class Saas extends App implements CommandBuilder
             return;
         }
 
-        if (!($user['banned'] == 1 || $user['banned'] === true)) {
+        if (!($user['banned'] == 1)) {
             self::$cliApp->send('&cError: User is not banned');
 
             return;
@@ -424,7 +424,7 @@ class Saas extends App implements CommandBuilder
         }
 
         $updateData = [
-            'password' => password_hash($newPassword, PASSWORD_BCRYPT),
+            'password' => \App\Helpers\PasswordHasher::hash($newPassword),
             'remember_token' => User::generateAccountToken(),
         ];
 
@@ -472,8 +472,8 @@ class Saas extends App implements CommandBuilder
         self::$cliApp->send(self::$cliApp->color3 . 'First Name: &f' . $user['first_name']);
         self::$cliApp->send(self::$cliApp->color3 . 'Last Name: &f' . $user['last_name']);
         self::$cliApp->send(self::$cliApp->color3 . 'Role: &f' . $roleName . ' (ID: ' . $user['role_id'] . ')');
-        self::$cliApp->send(self::$cliApp->color3 . 'Banned: &f' . (($user['banned'] == 1 || $user['banned'] === true) ? '&cYes' : '&aNo'));
-        self::$cliApp->send(self::$cliApp->color3 . '2FA Enabled: &f' . (($user['two_fa_enabled'] == 1 || $user['two_fa_enabled'] === true) ? '&aYes' : '&cNo'));
+        self::$cliApp->send(self::$cliApp->color3 . 'Banned: &f' . (($user['banned'] == 1) ? '&cYes' : '&aNo'));
+        self::$cliApp->send(self::$cliApp->color3 . '2FA Enabled: &f' . (($user['two_fa_enabled'] == 1) ? '&aYes' : '&cNo'));
         self::$cliApp->send(self::$cliApp->color3 . 'Created At: &f' . $user['first_seen']);
         if ($user['last_seen']) {
             self::$cliApp->send(self::$cliApp->color3 . 'Last Seen: &f' . $user['last_seen']);
@@ -508,7 +508,7 @@ class Saas extends App implements CommandBuilder
         self::$cliApp->send('&7' . str_repeat('-', 100));
 
         foreach ($users as $user) {
-            $banned = ($user['banned'] == 1 || $user['banned'] === true) ? '&cYes' : '&aNo';
+            $banned = ($user['banned'] == 1) ? '&cYes' : '&aNo';
             self::$cliApp->send(sprintf(
                 '%-5s %-20s %-30s %-8s %s',
                 $user['id'],

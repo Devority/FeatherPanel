@@ -19,10 +19,13 @@ namespace App\Services\Chatbot\Tools;
 
 use App\App;
 use App\Chat\Server;
+use App\SubuserPermissions;
 use App\Chat\ServerDatabase;
 use App\Chat\DatabaseInstance;
-use App\Helpers\ServerGateway;
+use App\Helpers\RemoteDatabaseProvisioner;
 use App\Plugins\Events\Events\ServerEvent;
+use App\Services\FeatherNest\FeatherNestHost;
+use App\Services\FeatherNest\FeatherNestInstances;
 
 /**
  * Tool to create a database for a server.
@@ -84,7 +87,7 @@ class CreateDatabaseTool implements ToolInterface
         }
 
         // Verify user has access
-        if (!ServerGateway::canUserAccessServer($user['uuid'], $server['uuid'])) {
+        if (!ToolServerAccess::allowed($user, $server, SubuserPermissions::DATABASE_CREATE)) {
             return [
                 'error' => 'Access denied to server',
                 'success' => false,
@@ -144,6 +147,39 @@ class CreateDatabaseTool implements ToolInterface
         }
         $databaseName = $this->normalizeDatabaseName((string) $databaseName, (int) $server['id']);
 
+        if (FeatherNestHost::isFeatherNest($databaseHost)) {
+            $engines = FeatherNestHost::settings($databaseHost)['engines'];
+            $engine = (string) ($params['engine'] ?? ($engines[0] ?? 'mariadb'));
+            try {
+                $row = FeatherNestInstances::provision($server, $databaseHost, $engine, $databaseName);
+            } catch (\Throwable $e) {
+                return [
+                    'error' => 'Failed to create database instance: ' . $e->getMessage(),
+                    'success' => false,
+                ];
+            }
+
+            global $eventManager;
+            if (isset($eventManager)) {
+                $eventManager->emit(
+                    ServerEvent::onServerDatabaseCreated(),
+                    [
+                        'user_uuid' => $user['uuid'],
+                        'server_uuid' => $server['uuid'],
+                        'database_id' => (int) $row['id'],
+                    ]
+                );
+            }
+
+            return [
+                'success' => true,
+                'database_id' => (int) $row['id'],
+                'database_name' => $row['database'],
+                'engine' => $engine,
+                'action_type' => 'create_database',
+            ];
+        }
+
         // Generate full database name: s{server_id}_{database_name}
         $fullDatabaseName = 's' . $server['id'] . '_' . $databaseName;
 
@@ -183,7 +219,7 @@ class CreateDatabaseTool implements ToolInterface
 
             // Emit event
             global $eventManager;
-            if (isset($eventManager) && $eventManager !== null) {
+            if (isset($eventManager)) {
                 $eventManager->emit(
                     ServerEvent::onServerDatabaseCreated(),
                     [
@@ -261,37 +297,7 @@ class CreateDatabaseTool implements ToolInterface
      */
     private function createDatabaseOnHost(array $databaseHost, string $databaseName, string $username, string $password): void
     {
-        $options = [
-            \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
-            \PDO::ATTR_TIMEOUT => 10,
-        ];
-
-        switch ($databaseHost['database_type']) {
-            case 'mysql':
-            case 'mariadb':
-                $safeDbName = '`' . str_replace('`', '``', $databaseName) . '`';
-                $safeUser = '`' . str_replace('`', '``', $username) . '`';
-                $dsn = "mysql:host={$databaseHost['database_host']};port={$databaseHost['database_port']}";
-                $pdo = new \PDO($dsn, $databaseHost['database_username'], $databaseHost['database_password'], $options);
-
-                $pdo->exec("CREATE DATABASE IF NOT EXISTS {$safeDbName} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
-                $pdo->exec("CREATE USER IF NOT EXISTS {$safeUser}@'%' IDENTIFIED BY '{$password}'");
-                $pdo->exec("GRANT ALL PRIVILEGES ON {$safeDbName}.* TO {$safeUser}@'%'");
-                $pdo->exec('FLUSH PRIVILEGES');
-                break;
-
-            case 'postgresql':
-                $dsn = "pgsql:host={$databaseHost['database_host']};port={$databaseHost['database_port']}";
-                $pdo = new \PDO($dsn, $databaseHost['database_username'], $databaseHost['database_password'], $options);
-
-                $pdo->exec("CREATE DATABASE {$databaseName}");
-                $pdo->exec("CREATE USER {$username} WITH PASSWORD '{$password}'");
-                $pdo->exec("GRANT ALL PRIVILEGES ON DATABASE {$databaseName} TO {$username}");
-                break;
-
-            default:
-                throw new \Exception('Unsupported database type: ' . $databaseHost['database_type']);
-        }
+        RemoteDatabaseProvisioner::create($databaseHost, $databaseName, $username, $password, '%', 0);
     }
 
     /**
@@ -300,31 +306,7 @@ class CreateDatabaseTool implements ToolInterface
     private function deleteDatabaseFromHost(array $databaseHost, string $databaseName, string $username): void
     {
         try {
-            $options = [
-                \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
-                \PDO::ATTR_TIMEOUT => 10,
-            ];
-
-            switch ($databaseHost['database_type']) {
-                case 'mysql':
-                case 'mariadb':
-                    $safeDbName = '`' . str_replace('`', '``', $databaseName) . '`';
-                    $safeUser = '`' . str_replace('`', '``', $username) . '`';
-                    $dsn = "mysql:host={$databaseHost['database_host']};port={$databaseHost['database_port']}";
-                    $pdo = new \PDO($dsn, $databaseHost['database_username'], $databaseHost['database_password'], $options);
-
-                    $pdo->exec("DROP DATABASE IF EXISTS {$safeDbName}");
-                    $pdo->exec("DROP USER IF EXISTS {$safeUser}@'%'");
-                    break;
-
-                case 'postgresql':
-                    $dsn = "pgsql:host={$databaseHost['database_host']};port={$databaseHost['database_port']}";
-                    $pdo = new \PDO($dsn, $databaseHost['database_username'], $databaseHost['database_password'], $options);
-
-                    $pdo->exec("DROP DATABASE IF EXISTS {$databaseName}");
-                    $pdo->exec("DROP USER IF EXISTS {$username}");
-                    break;
-            }
+            RemoteDatabaseProvisioner::delete($databaseHost, $databaseName, $username, '%');
         } catch (\Exception $e) {
             // Log but don't throw - rollback failure is not critical
             $this->app->getLogger()->warning('Failed to rollback database creation: ' . $e->getMessage());

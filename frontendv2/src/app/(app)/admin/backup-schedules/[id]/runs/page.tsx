@@ -23,7 +23,7 @@ import { getApiErrorMessage } from '@/lib/api-errors';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { PageLoading } from '@/components/featherui/PageLoading';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
 import { EmptyState } from '@/components/featherui/EmptyState';
 import { toast } from 'sonner';
 import { Archive, ArrowLeft, ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
@@ -124,7 +124,7 @@ export default function BackupScheduleRunsPage() {
                     description={t('adminBackupSchedules.noRunsDescription')}
                 />
             ) : (
-                <div className='grid gap-3'>
+                <ResourceTable>
                     {runs.map((run) => (
                         <div key={run.id} className='space-y-2'>
                             <ResourceCard
@@ -136,7 +136,7 @@ export default function BackupScheduleRunsPage() {
                                     failed: String(run.servers_failed),
                                     skipped: String(run.servers_skipped),
                                     total: String(run.servers_total),
-                                    started: run.started_at ?? '—',
+                                    started: run.started_at ?? '-',
                                 })}
                                 actions={
                                     <Button size='sm' variant='ghost' onClick={() => toggleRun(run.id)}>
@@ -150,7 +150,7 @@ export default function BackupScheduleRunsPage() {
                                 }
                             />
                             {expanded === run.id && (
-                                <div className='bg-muted/30 ml-2 space-y-2 rounded-md border p-3 text-sm'>
+                                <div className='fp-surface-inset ml-2 space-y-2 rounded-md border p-3 text-sm'>
                                     {loadingItems === run.id ? (
                                         <p className='text-muted-foreground'>{t('common.loading')}</p>
                                     ) : (items[run.id] ?? []).length === 0 ? (
@@ -189,7 +189,7 @@ export default function BackupScheduleRunsPage() {
                             )}
                         </div>
                     ))}
-                </div>
+                </ResourceTable>
             )}
         </div>
     );

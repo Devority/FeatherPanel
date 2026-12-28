@@ -19,6 +19,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { useCallback, useEffect, useState } from 'react';
 import axios from 'axios';
 import { Loader2, Package, Plus, Trash2 } from 'lucide-react';
@@ -30,6 +31,8 @@ import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Label } from '@/components/ui/label';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 
 interface HostingPackage {
     id: number;
@@ -59,6 +62,7 @@ const emptyForm = {
 export default function HostingPackagesPage() {
     const { t } = useTranslation();
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
     const [packages, setPackages] = useState<HostingPackage[]>([]);
     const [form, setForm] = useState(emptyForm);
@@ -66,10 +70,11 @@ export default function HostingPackagesPage() {
     const load = useCallback(async () => {
         setLoading(true);
         try {
+            setLoadError(null);
             const { data } = await axios.get('/api/admin/hosting-packages');
             setPackages((data?.data?.packages as HostingPackage[]) || []);
         } catch (error) {
-            toast.error(getApiErrorMessage(error, t, 'admin.hostingPackages.loadFailed'));
+            setLoadError(getApiErrorMessage(error, t, 'admin.hostingPackages.loadFailed'));
         } finally {
             setLoading(false);
         }
@@ -118,7 +123,7 @@ export default function HostingPackagesPage() {
     };
 
     return (
-        <div className='mx-auto max-w-4xl space-y-8 pb-16'>
+        <div className='space-y-6 pb-16'>
             <PageHeader title={t('admin.hostingPackages.title')} description={t('admin.hostingPackages.description')} />
             <PageCard title={t('admin.hostingPackages.createTitle')} icon={Plus}>
                 <div className='grid gap-4 sm:grid-cols-2'>
@@ -198,8 +203,15 @@ export default function HostingPackagesPage() {
             <PageCard title={t('admin.hostingPackages.listTitle')} icon={Package}>
                 {loading ? (
                     <Loader2 className='text-muted-foreground h-6 w-6 animate-spin' />
+                ) : loadError && packages.length === 0 ? (
+                    <ErrorState message={loadError} onRetry={() => void load()} />
                 ) : packages.length === 0 ? (
-                    <p className='text-muted-foreground text-sm'>{t('admin.hostingPackages.empty')}</p>
+                    <ListEmptyState
+                        icon={Package}
+                        title={t('emptyStates.hostingPackages.title')}
+                        description={t('emptyStates.hostingPackages.description')}
+                        className='border-0 bg-transparent py-8'
+                    />
                 ) : (
                     <ul className='divide-border divide-y'>
                         {packages.map((pkg) => (
@@ -211,7 +223,12 @@ export default function HostingPackagesPage() {
                                         · DB {pkg.database_limit} · Mail {pkg.mailbox_limit}
                                     </p>
                                 </div>
-                                <Button variant='ghost' size='sm' onClick={() => void remove(pkg.id)}>
+                                <Button
+                                    aria-label={t('common.delete')}
+                                    variant='ghost'
+                                    size='sm'
+                                    onClick={() => void remove(pkg.id)}
+                                >
                                     <Trash2 className='h-4 w-4' />
                                 </Button>
                             </li>
@@ -219,6 +236,7 @@ export default function HostingPackagesPage() {
                     </ul>
                 )}
             </PageCard>
+            <AdminPageTips page='hosting-packages' />
         </div>
     );
 }

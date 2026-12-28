@@ -15,6 +15,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { activateOnKey } from '@/lib/a11y';
 import React, { useState, useEffect, useCallback } from 'react';
 import Image from 'next/image';
 import { useRouter } from 'next/navigation';
@@ -49,6 +50,7 @@ import {
 } from 'lucide-react';
 import { StarDisplay, StarRatingInput, mythicCloudErrorMessage } from '@/app/(app)/admin/feathercloud/products/_shared';
 import { getApiErrorMessage } from '@/lib/api-errors';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface OnlineSpell {
     id?: string | number | null;
@@ -418,7 +420,7 @@ export default function SpellsPage() {
                             disabled={onlineLoading}
                         >
                             <RefreshCw className={cn('mr-2 h-4 w-4', onlineLoading && 'animate-spin')} />
-                            Refresh
+                            {t('common.refresh')}
                         </Button>
                     </div>
                 }
@@ -428,16 +430,18 @@ export default function SpellsPage() {
             <WidgetRenderer widgets={getWidgets('admin-feathercloud-spells', 'before-content')} />
 
             <div className='grid gap-3 sm:grid-cols-3'>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
-                    <p className='text-muted-foreground text-xs'>Shown</p>
+                <div className='fp-surface rounded-lg border px-4 py-3'>
+                    <p className='text-muted-foreground text-xs'>{t('ui.admin.feathercloud.spells.shown')}</p>
                     <p className='mt-1 text-sm font-medium'>{onlineSpells.length}</p>
                 </div>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
-                    <p className='text-muted-foreground text-xs'>Catalog</p>
+                <div className='fp-surface rounded-lg border px-4 py-3'>
+                    <p className='text-muted-foreground text-xs'>{t('ui.admin.feathercloud.spells.catalog')}</p>
                     <p className='mt-1 text-sm font-medium'>{onlinePagination?.total_records ?? '-'}</p>
                 </div>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
-                    <p className='text-muted-foreground text-xs'>Installed matches</p>
+                <div className='fp-surface rounded-lg border px-4 py-3'>
+                    <p className='text-muted-foreground text-xs'>
+                        {t('ui.admin.feathercloud.spells.installedMatches')}
+                    </p>
                     <p className='mt-1 text-sm font-medium'>
                         {onlineSpells.filter((spell) => installedSpellIds.includes(spell.name)).length}
                     </p>
@@ -450,6 +454,7 @@ export default function SpellsPage() {
                     <Input
                         id='feathercloud-spells-search'
                         placeholder={t('admin.marketplace.spells.search_placeholder')}
+                        variant='surface'
                         className='pl-9'
                         value={onlineSearch}
                         onChange={(e) => setOnlineSearch(e.target.value)}
@@ -464,28 +469,28 @@ export default function SpellsPage() {
                 </div>
                 <div className='flex flex-wrap gap-2'>
                     <select
-                        className='border-border bg-background h-9 rounded-md border px-3 text-sm'
+                        className='fp-field'
                         value={channel}
                         onChange={(e) => setChannel(e.target.value)}
                         aria-label={t('admin.marketplace.spells.aria.channel')}
                     >
-                        <option value=''>All channels</option>
+                        <option value=''>{t('ui.admin.feathercloud.spells.allChannels')}</option>
                         <option value='mythicalsystems'>Mythic</option>
                         <option value='pterodactyl'>Pterodactyl</option>
                     </select>
                     <select
-                        className='border-border bg-background h-9 rounded-md border px-3 text-sm'
+                        className='fp-field'
                         value={sort}
                         onChange={(e) => setSort(e.target.value)}
                         aria-label={t('admin.marketplace.spells.aria.sort')}
                     >
-                        <option value='downloads'>Downloads</option>
-                        <option value='rating'>Rating</option>
-                        <option value='reviews'>Reviews</option>
-                        <option value='newest'>Newest</option>
-                        <option value='name'>Name</option>
+                        <option value='downloads'>{t('ui.admin.feathercloud.spells.downloads')}</option>
+                        <option value='rating'>{t('ui.admin.feathercloud.spells.rating')}</option>
+                        <option value='reviews'>{t('ui.admin.feathercloud.spells.reviews')}</option>
+                        <option value='newest'>{t('ui.admin.feathercloud.spells.newest')}</option>
+                        <option value='name'>{t('ui.admin.feathercloud.spells.name')}</option>
                     </select>
-                    <Button size='sm' onClick={() => runSpellsSearch()} disabled={onlineLoading}>
+                    <Button size='sm' onClick={() => runSpellsSearch()} disabled={onlineLoading} className='h-11'>
                         <Search className='mr-2 h-4 w-4' />
                         {t('admin.marketplace.spells.search_button')}
                     </Button>
@@ -538,13 +543,13 @@ export default function SpellsPage() {
                                 <article
                                     key={spell.identifier}
                                     className={cn(
-                                        'bg-card/80 ring-border/40 flex flex-col overflow-hidden rounded-2xl shadow-sm ring-1 transition',
-                                        'hover:bg-card hover:shadow-md',
+                                        'fp-surface hover:border-primary/30 flex flex-col overflow-hidden rounded-lg border transition-colors',
+                                        'hover:border-primary/30',
                                     )}
                                 >
                                     <div className='flex flex-1 flex-col space-y-3 p-4'>
                                         <div className='flex items-start gap-3'>
-                                            <div className='bg-muted relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl'>
+                                            <div className='bg-muted relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg'>
                                                 {spell.icon ? (
                                                     <Image
                                                         src={spell.icon}
@@ -559,19 +564,20 @@ export default function SpellsPage() {
                                             </div>
                                             <div className='min-w-0 flex-1'>
                                                 <h3 className='truncate text-sm font-semibold'>{spell.name}</h3>
-                                                <p className='text-muted-foreground truncate font-mono text-[11px]'>
+                                                <p className='text-muted-foreground truncate font-mono text-xs'>
                                                     {spell.identifier}
                                                 </p>
                                             </div>
                                             <div className='flex shrink-0 flex-col items-end gap-1'>
                                                 {installed ? (
-                                                    <span className='rounded-md bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400'>
+                                                    <span className='border-border text-foreground/80 inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs font-medium'>
                                                         {t('admin.marketplace.plugins.installed')}
                                                     </span>
                                                 ) : null}
                                                 {spell.verified ? (
-                                                    <span className='rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400'>
-                                                        Verified
+                                                    <span className='border-border text-foreground/80 inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs font-medium'>
+                                                        <span className='h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500' />
+                                                        {t('ui.admin.feathercloud.spells.verified')}
                                                     </span>
                                                 ) : null}
                                             </div>
@@ -581,7 +587,7 @@ export default function SpellsPage() {
                                             {spell.description || t('admin.marketplace.spells.grid.no_description')}
                                         </p>
 
-                                        <div className='text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-[11px]'>
+                                        <div className='text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs'>
                                             {spell.author ? (
                                                 <span>
                                                     {t('admin.marketplace.common.by_author', {
@@ -599,7 +605,9 @@ export default function SpellsPage() {
                                             <span className='inline-flex items-center gap-1.5'>
                                                 <StarDisplay rating={avg} />
                                                 <span>
-                                                    {avg > 0 ? avg.toFixed(1) : 'No ratings'}
+                                                    {avg > 0
+                                                        ? avg.toFixed(1)
+                                                        : t('ui.admin.feathercloud.spells.noRatings')}
                                                     {reviewCount > 0 ? ` · ${reviewCount}` : ''}
                                                 </span>
                                             </span>
@@ -607,7 +615,7 @@ export default function SpellsPage() {
                                         </div>
 
                                         {!spell.verified ? (
-                                            <p className='text-[11px] text-amber-700 dark:text-amber-400'>
+                                            <p className='text-xs text-amber-700 dark:text-amber-400'>
                                                 {t('admin.marketplace.spells.grid.external_source')}
                                             </p>
                                         ) : null}
@@ -699,13 +707,13 @@ export default function SpellsPage() {
 
                     <div className='-mr-2 flex-1 space-y-6 overflow-y-auto pr-2'>
                         {selectedSpell && !selectedSpell.verified && (
-                            <div className='flex items-start gap-4 rounded-2xl border border-blue-500/30 bg-blue-500/5 p-5'>
-                                <Info className='mt-0.5 h-5 w-5 shrink-0 text-blue-600' />
+                            <div className='fp-surface flex items-start gap-4 rounded-lg border p-5'>
+                                <Info className='mt-0.5 h-5 w-5 shrink-0 text-sky-600' />
                                 <div className='space-y-1'>
-                                    <p className='text-sm font-bold text-blue-700'>
+                                    <p className='text-sm font-semibold text-sky-700'>
                                         {t('admin.marketplace.spells.dialog.community_egg_title')}
                                     </p>
-                                    <p className='text-xs leading-relaxed font-medium text-blue-700/80'>
+                                    <p className='text-xs leading-relaxed font-medium text-sky-700/80'>
                                         {t('admin.marketplace.spells.dialog.community_egg_desc')}
                                     </p>
                                 </div>
@@ -713,13 +721,13 @@ export default function SpellsPage() {
                         )}
 
                         {installedSpellIds.includes(selectedSpell?.name || '') && (
-                            <div className='flex items-start gap-4 rounded-2xl border border-blue-500/30 bg-blue-500/5 p-5'>
-                                <Info className='mt-0.5 h-5 w-5 shrink-0 text-blue-600' />
+                            <div className='fp-surface flex items-start gap-4 rounded-lg border p-5'>
+                                <Info className='mt-0.5 h-5 w-5 shrink-0 text-sky-600' />
                                 <div className='space-y-1'>
-                                    <p className='text-sm font-bold text-blue-700'>
+                                    <p className='text-sm font-semibold text-sky-700'>
                                         {t('admin.marketplace.spells.dialog.already_installed_title')}
                                     </p>
-                                    <p className='text-xs leading-relaxed font-medium text-blue-700/80'>
+                                    <p className='text-xs leading-relaxed font-medium text-sky-700/80'>
                                         {t('admin.marketplace.spells.dialog.already_installed_desc')}
                                     </p>
                                 </div>
@@ -742,8 +750,8 @@ export default function SpellsPage() {
                             <div className='flex flex-col gap-2 sm:flex-row'>
                                 <Button
                                     type='button'
-                                    variant={realmInstallMode === 'existing' ? 'default' : 'outline'}
-                                    className='h-11 flex-1 rounded-xl font-semibold'
+                                    variant={realmInstallMode === 'existing' ? 'selected' : 'outline'}
+                                    className='h-9 flex-1 rounded-md font-medium'
                                     onClick={() => {
                                         setRealmInstallMode('existing');
                                     }}
@@ -752,8 +760,8 @@ export default function SpellsPage() {
                                 </Button>
                                 <Button
                                     type='button'
-                                    variant={realmInstallMode === 'new' ? 'default' : 'outline'}
-                                    className='h-11 flex-1 rounded-xl font-semibold'
+                                    variant={realmInstallMode === 'new' ? 'selected' : 'outline'}
+                                    className='h-9 flex-1 rounded-md font-medium'
                                     onClick={() => {
                                         setRealmInstallMode('new');
                                         setSelectedRealmId('');
@@ -767,7 +775,7 @@ export default function SpellsPage() {
                             {realmInstallMode === 'new' ? (
                                 <div className='space-y-4'>
                                     <div className='space-y-2'>
-                                        <label className='text-muted-foreground text-xs font-bold tracking-wide uppercase'>
+                                        <label className='text-sm font-medium'>
                                             {t('admin.marketplace.spells.dialog.new_realm_name')}
                                         </label>
                                         <Input
@@ -776,18 +784,18 @@ export default function SpellsPage() {
                                             placeholder={t(
                                                 'admin.marketplace.spells.dialog.new_realm_name_placeholder',
                                             )}
-                                            className='h-11 rounded-xl'
+                                            className='h-9'
                                             maxLength={255}
                                         />
                                     </div>
                                     <div className='space-y-2'>
-                                        <label className='text-muted-foreground text-xs font-bold tracking-wide uppercase'>
+                                        <label className='text-sm font-medium'>
                                             {t('admin.marketplace.spells.dialog.new_realm_description')}
                                         </label>
                                         <Textarea
                                             value={newRealmDescription}
                                             onChange={(e) => setNewRealmDescription(e.target.value)}
-                                            className='min-h-[88px] resize-y rounded-xl'
+                                            className='min-h-[88px] resize-y rounded-lg'
                                             maxLength={65535}
                                         />
                                     </div>
@@ -803,36 +811,16 @@ export default function SpellsPage() {
                                                 setRealmsSearch(e.target.value);
                                                 setRealmsPage(1);
                                             }}
-                                            className='h-11 pl-10'
+                                            className='pl-9'
                                         />
                                     </div>
 
                                     {realmsPagination && realmsPagination.total_pages > 1 && (
-                                        <div className='border-border bg-muted/30 flex items-center justify-between gap-2 rounded-lg border px-3 py-2'>
-                                            <Button
-                                                variant='outline'
-                                                size='sm'
-                                                disabled={realmsPage === 1}
-                                                onClick={() => setRealmsPage((p) => p - 1)}
-                                                className='h-8 gap-1'
-                                            >
-                                                <ChevronLeft className='h-3 w-3' />
-                                                {t('common.previous')}
-                                            </Button>
-                                            <span className='text-xs font-medium'>
-                                                {realmsPage} / {realmsPagination.total_pages}
-                                            </span>
-                                            <Button
-                                                variant='outline'
-                                                size='sm'
-                                                disabled={realmsPage === realmsPagination.total_pages}
-                                                onClick={() => setRealmsPage((p) => p + 1)}
-                                                className='h-8 gap-1'
-                                            >
-                                                {t('common.next')}
-                                                <ChevronRight className='h-3 w-3' />
-                                            </Button>
-                                        </div>
+                                        <ListPagination
+                                            page={realmsPage}
+                                            totalPages={realmsPagination.total_pages}
+                                            onPageChange={(nextPage) => setRealmsPage(nextPage)}
+                                        />
                                     )}
 
                                     <div className='custom-scrollbar max-h-[300px] space-y-2 overflow-y-auto pr-2'>
@@ -847,7 +835,7 @@ export default function SpellsPage() {
                                                     type='button'
                                                     variant='outline'
                                                     size='sm'
-                                                    className='rounded-lg'
+
                                                     onClick={() => {
                                                         setRealmInstallMode('new');
                                                         setSelectedRealmId('');
@@ -860,10 +848,13 @@ export default function SpellsPage() {
                                         ) : (
                                             realms.map((realm) => (
                                                 <div
+                                                    role='button'
+                                                    tabIndex={0}
+                                                    onKeyDown={activateOnKey}
                                                     key={realm.id}
                                                     onClick={() => setSelectedRealmId(String(realm.id))}
                                                     className={cn(
-                                                        'group/realm flex cursor-pointer items-center justify-between rounded-xl border p-4 transition-all',
+                                                        'group/realm flex cursor-pointer items-center justify-between rounded-lg border p-4 transition-all',
                                                         selectedRealmId === String(realm.id)
                                                             ? 'border-primary bg-primary/5 ring-primary ring-1'
                                                             : 'border-border/50 hover:border-primary/50 bg-muted/30',
@@ -888,6 +879,7 @@ export default function SpellsPage() {
                                             </span>
                                             <div className='flex items-center gap-2'>
                                                 <Button
+                                                    aria-label={t('common.previousPage')}
                                                     variant='outline'
                                                     size='icon'
                                                     className='h-8 w-8'
@@ -897,6 +889,7 @@ export default function SpellsPage() {
                                                     <ChevronLeft className='h-4 w-4' />
                                                 </Button>
                                                 <Button
+                                                    aria-label={t('common.nextPage')}
                                                     variant='outline'
                                                     size='icon'
                                                     className='h-8 w-8'
@@ -916,13 +909,13 @@ export default function SpellsPage() {
                     <SheetFooter className='mt-8'>
                         <Button
                             variant='ghost'
-                            className='h-14 flex-1 rounded-xl font-bold'
+                            className='h-9 flex-1 rounded-md font-medium'
                             onClick={() => setConfirmInstallOpen(false)}
                         >
                             {t('common.cancel')}
                         </Button>
                         <Button
-                            className='h-14 flex-2 rounded-xl font-bold'
+                            className='h-9 flex-2 rounded-md font-medium'
                             disabled={
                                 installingId !== null ||
                                 (realmInstallMode === 'existing' && !selectedRealmId) ||
@@ -932,7 +925,7 @@ export default function SpellsPage() {
                         >
                             {installingId ? (
                                 <>
-                                    <RefreshCw className='mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white' />
+                                    <RefreshCw className='mr-2 h-4 w-4 animate-spin rounded-full border-2 border-[var(--fp-surface-border)] border-t-white' />
                                     {t('admin.marketplace.spells.dialog.installing')}
                                 </>
                             ) : (
@@ -951,7 +944,7 @@ export default function SpellsPage() {
                     <SheetHeader>
                         <SheetTitle className='flex items-center gap-2'>
                             <Star className='h-4 w-4 fill-amber-400 text-amber-400' />
-                            Reviews
+                            {t('ui.admin.feathercloud.spells.reviews')}
                         </SheetTitle>
                         <SheetDescription>
                             {reviewSpell?.name}
@@ -965,7 +958,7 @@ export default function SpellsPage() {
 
                     <div className='-mr-2 flex-1 space-y-6 overflow-y-auto pr-2'>
                         {(reviewsMeta?.averageRating != null || (reviewsMeta?.reviewCount ?? 0) > 0) && (
-                            <div className='bg-muted/25 flex flex-wrap items-center gap-3 rounded-2xl px-4 py-3'>
+                            <div className='bg-muted/25 flex flex-wrap items-center gap-3 rounded-lg px-4 py-3'>
                                 <StarDisplay rating={Number(reviewsMeta?.averageRating || 0)} size='md' />
                                 <div className='min-w-0'>
                                     <p className='text-sm font-medium'>
@@ -977,15 +970,17 @@ export default function SpellsPage() {
                                             {(reviewsMeta?.reviewCount ?? 0) === 1 ? '' : 's'}
                                         </span>
                                     </p>
-                                    <p className='text-muted-foreground text-xs'>Community rating on Mythic</p>
+                                    <p className='text-muted-foreground text-xs'>
+                                        {t('ui.admin.feathercloud.spells.communityRatingOnMythic')}
+                                    </p>
                                 </div>
                             </div>
                         )}
 
-                        <div className='bg-muted/25 space-y-4 rounded-2xl p-4 sm:p-5'>
+                        <div className='bg-muted/25 space-y-4 rounded-lg p-4 sm:p-5'>
                             <div>
-                                <p className='text-muted-foreground mb-2 text-xs font-semibold tracking-wide uppercase'>
-                                    Your rating
+                                <p className='text-foreground mb-2 text-sm font-semibold'>
+                                    {t('ui.admin.feathercloud.spells.yourRating')}
                                 </p>
                                 <StarRatingInput
                                     value={reviewRating}
@@ -994,21 +989,21 @@ export default function SpellsPage() {
                                 />
                             </div>
                             <div>
-                                <p className='text-muted-foreground mb-2 text-xs font-semibold tracking-wide uppercase'>
-                                    Comment
+                                <p className='text-foreground mb-2 text-sm font-semibold'>
+                                    {t('ui.admin.feathercloud.spells.comment')}
                                 </p>
                                 <Textarea
                                     rows={3}
                                     value={reviewComment}
                                     onChange={(e) => setReviewComment(e.target.value)}
-                                    placeholder='Share your experience (5–1000 characters)'
+                                    placeholder={t('ui.admin.feathercloud.spells.shareYourExperience51000Characters')}
                                     disabled={savingReview}
                                 />
                             </div>
                             <div className='flex flex-wrap gap-2'>
                                 <Button onClick={() => void submitEggReview()} disabled={savingReview}>
                                     {savingReview ? <Loader2 className='mr-2 h-4 w-4 animate-spin' /> : null}
-                                    Save review
+                                    {t('ui.admin.feathercloud.spells.saveReview')}
                                 </Button>
                                 <Button
                                     variant='outline'
@@ -1016,27 +1011,32 @@ export default function SpellsPage() {
                                     disabled={savingReview}
                                 >
                                     <Trash2 className='mr-2 h-4 w-4' />
-                                    Delete mine
+                                    {t('ui.admin.feathercloud.spells.deleteMine')}
                                 </Button>
                             </div>
                         </div>
 
                         {reviewsLoading ? (
                             <div className='text-muted-foreground flex items-center gap-2 py-6 text-sm'>
-                                <Loader2 className='h-4 w-4 animate-spin' /> Loading reviews…
+                                <Loader2 className='h-4 w-4 animate-spin' />{' '}
+                                {t('ui.admin.feathercloud.spells.loadingReviews')}
                             </div>
                         ) : eggReviews.length === 0 ? (
-                            <p className='text-muted-foreground text-sm'>No reviews yet. Be the first.</p>
+                            <p className='text-muted-foreground text-sm'>
+                                {t('ui.admin.feathercloud.spells.noReviewsYetBeTheFirst')}
+                            </p>
                         ) : (
                             <ul className='space-y-3'>
                                 {eggReviews.map((r) => {
                                     const when = r.created_at || r.createdAt;
                                     return (
-                                        <li key={String(r.id)} className='bg-muted/20 rounded-xl px-4 py-3 text-sm'>
+                                        <li key={String(r.id)} className='bg-muted/20 rounded-lg px-4 py-3 text-sm'>
                                             <div className='flex flex-wrap items-center gap-2'>
                                                 <StarDisplay rating={Number(r.rating || 0)} />
                                                 <span className='font-medium'>
-                                                    {r.user?.username || r.user?.name || 'User'}
+                                                    {r.user?.username ||
+                                                        r.user?.name ||
+                                                        t('ui.admin.feathercloud.spells.user')}
                                                 </span>
                                                 {when ? (
                                                     <span className='text-muted-foreground text-xs'>{when}</span>
@@ -1054,7 +1054,7 @@ export default function SpellsPage() {
 
                     <SheetFooter className='mt-6'>
                         <Button variant='ghost' onClick={() => setReviewsOpen(false)}>
-                            Close
+                            {t('common.close')}
                         </Button>
                     </SheetFooter>
                 </div>

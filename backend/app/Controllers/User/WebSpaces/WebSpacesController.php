@@ -20,12 +20,15 @@ namespace App\Controllers\User\WebSpaces;
 use App\Chat\WebNode;
 use App\Chat\WebPlate;
 use App\Chat\WebSpace;
+use App\Helpers\TeamAccess;
 use App\Helpers\ApiResponse;
 use App\Chat\WebSpaceSubuser;
 use OpenApi\Attributes as OA;
 use App\Helpers\WebSpaceLimits;
 use App\Helpers\WebSpaceGateway;
+use App\Helpers\WebSpaceWafRules;
 use App\Helpers\WebSpacePresenter;
+use App\Helpers\WebSpaceDaemonSync;
 use App\WebSpaceSubuserPermissions;
 use App\Helpers\FeatherQuilldClient;
 use App\Helpers\WebSpacePluginEvents;
@@ -54,11 +57,17 @@ class WebSpacesController
             $byId[(int) $space['id']] = $space;
         }
 
+        // Shared as a subuser or with a team the user belongs to.
+        $teamGrants = TeamAccess::webspaceGrantsForUser((int) $user['id']);
         $sharedIds = array_values(array_filter(
-            WebSpaceSubuser::listWebSpaceIdsByUserId((int) $user['id']),
+            array_values(array_unique(array_merge(
+                WebSpaceSubuser::listWebSpaceIdsByUserId((int) $user['id']),
+                array_keys($teamGrants),
+            ))),
             static fn (int $id): bool => !isset($byId[$id]),
         ));
         foreach (WebSpace::listByIds($sharedIds) as $space) {
+            $space['team_access'] = $teamGrants[(int) $space['id']]['teams'] ?? [];
             $byId[(int) $space['id']] = $space;
         }
 
@@ -84,9 +93,14 @@ class WebSpacesController
     #[OA\Get(path: '/api/user/webspaces/{uuidShort}/infrastructure-readiness', summary: 'Infrastructure readiness for this WebSpace', tags: ['User - WebSpaces'])]
     public function infrastructureReadiness(Request $request, string $uuidShort): Response
     {
-        $resolved = $this->resolveAccessible($request, $uuidShort, WebSpaceSubuserPermissions::SETTINGS_READ);
+        $resolved = $this->resolveAccessible($request, $uuidShort);
         if ($resolved instanceof Response) {
             return $resolved;
+        }
+
+        $denied = CheckWebSpacePermission::require($request, $resolved['space'], WebSpaceSubuserPermissions::SETTINGS_READ);
+        if ($denied instanceof Response) {
+            return $denied;
         }
 
         $space = $resolved['space'];
@@ -166,6 +180,37 @@ class WebSpacesController
 
         return ApiResponse::success([
             'utilization' => $body,
+        ], 'OK', 200);
+    }
+
+    /** GET usage samples (one per minute, up to 24h) for the resource graphs. */
+    public function utilizationHistory(Request $request, string $uuidShort): Response
+    {
+        $resolved = $this->resolveAccessible($request, $uuidShort);
+        if ($resolved instanceof Response) {
+            return $resolved;
+        }
+
+        $space = $resolved['space'];
+        $webNode = WebNode::getWebNodeById((int) $space['web_node_id']);
+        if (!$webNode) {
+            return ApiResponse::error('Web node not found', 'WEB_NODE_NOT_FOUND', 404);
+        }
+
+        $minutes = (int) $request->query->get('minutes', 60);
+        $daemon = FeatherQuilldClient::getWebSpaceUtilizationHistory($webNode, (string) $space['uuid'], $minutes);
+        if (!$daemon['ok']) {
+            return ApiResponse::error(
+                $daemon['error'] ?? 'Daemon utilization failed',
+                'DAEMON_UTILIZATION_FAILED',
+                502,
+            );
+        }
+        $body = is_array($daemon['body']) ? $daemon['body'] : [];
+
+        return ApiResponse::success([
+            'minutes' => (int) ($body['minutes'] ?? $minutes),
+            'samples' => is_array($body['samples'] ?? null) ? array_values($body['samples']) : [],
         ], 'OK', 200);
     }
 
@@ -280,9 +325,17 @@ class WebSpacesController
             $fields['waf_enabled'] = !empty($content['waf_enabled']) ? 1 : 0;
         }
         if (array_key_exists('waf_deny_ips', $content)) {
+            $badIp = WebSpaceWafRules::firstInvalidIp($content['waf_deny_ips']);
+            if ($badIp !== null) {
+                return ApiResponse::error('Invalid blocked IP or CIDR: ' . substr($badIp, 0, 64), 'INVALID_WAF_IP', 422);
+            }
             $fields['waf_deny_ips'] = $content['waf_deny_ips'];
         }
         if (array_key_exists('waf_deny_paths', $content)) {
+            $badPath = WebSpaceWafRules::firstInvalidPath($content['waf_deny_paths']);
+            if ($badPath !== null) {
+                return ApiResponse::error('Invalid blocked path: ' . substr($badPath, 0, 64), 'INVALID_WAF_PATH', 422);
+            }
             $fields['waf_deny_paths'] = $content['waf_deny_paths'];
         }
 
@@ -330,7 +383,7 @@ class WebSpacesController
 
         $space = WebSpace::getByUuid($uuid) ?? $space;
 
-        $daemon = \App\Helpers\WebSpaceDaemonSync::syncAfterUpdate($webNode, $space, $previousSpace);
+        $daemon = WebSpaceDaemonSync::syncAfterUpdate($webNode, $space, $previousSpace);
         if (!$daemon['ok']) {
             return ApiResponse::error(
                 'WebSpace saved on panel but daemon sync failed: ' . ($daemon['error'] ?? 'unknown'),
@@ -927,6 +980,10 @@ class WebSpacesController
         if ($resolved instanceof Response) {
             return $resolved;
         }
+        $denied = CheckWebSpacePermission::require($request, $resolved['space'], WebSpaceSubuserPermissions::CONSOLE_OUTPUT);
+        if ($denied instanceof Response) {
+            return $denied;
+        }
 
         $space = $resolved['space'];
         $webNode = WebNode::getWebNodeById((int) $space['web_node_id']);
@@ -966,6 +1023,10 @@ class WebSpacesController
         if ($resolved instanceof Response) {
             return $resolved;
         }
+        $denied = CheckWebSpacePermission::require($request, $resolved['space'], WebSpaceSubuserPermissions::CONSOLE_OUTPUT);
+        if ($denied instanceof Response) {
+            return $denied;
+        }
 
         $space = $resolved['space'];
         $webNode = WebNode::getWebNodeById((int) $space['web_node_id']);
@@ -998,6 +1059,11 @@ class WebSpacesController
         $space = $resolved['space'];
         $uuid = (string) $space['uuid'];
 
+        $denied = CheckWebSpacePermission::require($request, $space, WebSpaceSubuserPermissions::SETTINGS_UPDATE);
+        if ($denied instanceof Response) {
+            return $denied;
+        }
+
         $content = json_decode($request->getContent(), true);
         if (!is_array($content)) {
             $content = [];
@@ -1013,7 +1079,7 @@ class WebSpacesController
 
         WebSpace::updateStatus($uuid, 'reinstalling');
 
-        $daemon = FeatherQuilldClient::reinstallWebSpace($webNode, $uuid, $wipeFiles, $startOnCompletion);
+        $daemon = WebSpaceDaemonSync::reinstallOrCreate($webNode, $uuid, $wipeFiles, $startOnCompletion);
         if (!$daemon['ok']) {
             WebSpace::updateStatus($uuid, 'reinstall_failed');
 
@@ -1026,6 +1092,34 @@ class WebSpacesController
         }
 
         $body = is_array($daemon['body']) ? $daemon['body'] : [];
+        $created = !empty($daemon['created']);
+        $daemonStatus = (int) ($daemon['status'] ?? 0);
+
+        if ($created && ($daemonStatus === 202 || (($body['status'] ?? '') === 'installing'))) {
+            WebSpace::updateStatus($uuid, 'installing');
+            if (isset($body['state'])) {
+                WebSpace::updateRuntimeState(
+                    $uuid,
+                    (string) $body['state'],
+                    isset($body['backend_port']) ? (int) $body['backend_port'] : null,
+                );
+            }
+            $space = WebSpace::getByUuid($uuid) ?? $space;
+
+            WebSpacePluginEvents::emit(WebSpaceEvent::onWebSpaceReinstalled(), WebSpacePluginEvents::basePayload(
+                $resolved['user']['uuid'] ?? null,
+                $space,
+                ['context' => ['source' => 'user', 'wipe_files' => $wipeFiles, 'created' => true]],
+            ));
+
+            return ApiResponse::success([
+                'webspace' => $space,
+                'daemon' => $body,
+                'created' => true,
+                'installing' => true,
+            ], 'WebSpace created on daemon (was missing); install started', 202);
+        }
+
         if (isset($body['state'])) {
             WebSpace::updateRuntimeState(
                 $uuid,
@@ -1044,13 +1138,14 @@ class WebSpacesController
         WebSpacePluginEvents::emit(WebSpaceEvent::onWebSpaceReinstalled(), WebSpacePluginEvents::basePayload(
             $resolved['user']['uuid'] ?? null,
             $space,
-            ['context' => ['source' => 'user', 'wipe_files' => $wipeFiles]],
+            ['context' => ['source' => 'user', 'wipe_files' => $wipeFiles, 'created' => $created]],
         ));
 
         return ApiResponse::success([
             'webspace' => $space,
             'daemon' => $body,
-        ], 'OK', 200);
+            'created' => $created,
+        ], $created ? 'WebSpace created on daemon (was missing)' : 'OK', 200);
     }
 
     public function abortInstall(Request $request, string $uuidShort): Response
@@ -1104,6 +1199,10 @@ class WebSpacesController
         if ($resolved instanceof Response) {
             return $resolved;
         }
+        $denied = CheckWebSpacePermission::requireAny($request, $resolved['space'], [WebSpaceSubuserPermissions::DNS_READ, WebSpaceSubuserPermissions::SETTINGS_READ]);
+        if ($denied instanceof Response) {
+            return $denied;
+        }
 
         $space = $resolved['space'];
         $webNode = WebNode::getWebNodeById((int) $space['web_node_id']);
@@ -1150,6 +1249,10 @@ class WebSpacesController
         $resolved = $this->resolveAccessible($request, $uuidShort);
         if ($resolved instanceof Response) {
             return $resolved;
+        }
+        $denied = CheckWebSpacePermission::requireAny($request, $resolved['space'], [WebSpaceSubuserPermissions::DNS_READ, WebSpaceSubuserPermissions::SETTINGS_READ]);
+        if ($denied instanceof Response) {
+            return $denied;
         }
 
         // Reuse admin DNS logic via full UUID path on the same model.
@@ -1393,7 +1496,8 @@ class WebSpacesController
             ], 'OK', 200);
         }
 
-        return ApiResponse::error('No transfer found for this WebSpace', 'TRANSFER_NOT_FOUND', 404);
+        // No transfer is the normal case; the console polls this, so answer 200 instead of a 404 every few seconds.
+        return ApiResponse::success(null, 'No transfer for this WebSpace', 200);
     }
 
     public function generateJwt(Request $request, string $uuidShort): Response
@@ -1422,13 +1526,18 @@ class WebSpacesController
             return ApiResponse::error('Web node is missing fqdn', 'MISSING_FQDN', 500);
         }
 
+        $consolePermissions = self::consolePermissionsFor($resolved['user'], $space);
+        if ($consolePermissions === []) {
+            return ApiResponse::error('You do not have permission to perform this action', 'PERMISSION_DENIED', 403);
+        }
+
         try {
             $jwt = \App\Services\Quilld\QuilldConsoleJwt::create(
                 $uuid,
                 $tokenId,
                 $token,
                 \App\Services\Quilld\QuilldConsoleJwt::DEFAULT_TTL_SECONDS,
-                self::consolePermissionsFor($resolved['user'], $space),
+                $consolePermissions,
                 (string) ($resolved['user']['uuid'] ?? ''),
             );
             $socket = \App\Services\Quilld\QuilldConsoleJwt::buildSocketUrl($webNode, $uuid);
@@ -1526,7 +1635,7 @@ class WebSpacesController
             $perms[] = WebSpaceSubuserPermissions::CONSOLE_SEND;
         }
 
-        return $perms === [] ? [WebSpaceSubuserPermissions::CONSOLE_OUTPUT] : $perms;
+        return $perms;
     }
 
     /**

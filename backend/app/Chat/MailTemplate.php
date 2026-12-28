@@ -22,20 +22,47 @@ namespace App\Chat;
  */
 class MailTemplate
 {
+    /** @var list<string> */
+    public const REQUIRED_CREATE_FIELDS = ['name', 'subject', 'body'];
     private static string $table = 'featherpanel_mail_templates';
 
-    public static function create(array $data): int | false
+    /**
+     * Get the name of the table.
+     */
+    public static function getTableName(): string
     {
-        $required = ['name', 'subject', 'body'];
-        foreach ($required as $field) {
-            if (!isset($data[$field]) || trim($data[$field]) === '') {
+        return self::$table;
+    }
+
+    /**
+     * Pure required-field check for create payloads.
+     *
+     * @param array<string, mixed> $data
+     */
+    public static function hasRequiredCreateFields(array $data): bool
+    {
+        foreach (self::REQUIRED_CREATE_FIELDS as $field) {
+            if (!isset($data[$field]) || trim((string) $data[$field]) === '') {
                 return false;
             }
         }
+
+        return true;
+    }
+
+    public static function create(array $data): int | false
+    {
+        if (!self::hasRequiredCreateFields($data)) {
+            return false;
+        }
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
+        if ($data === []) {
+            return false;
+        }
         $fields = array_keys($data);
         $placeholders = array_map(fn ($f) => ':' . $f, $fields);
-        $sql = 'INSERT INTO ' . self::$table . ' (' . implode(',', $fields) . ') VALUES (' . implode(',', $placeholders) . ')';
+        $sql = 'INSERT INTO ' . self::$table . ' (`' . implode('`, `', $fields) . '`) VALUES (' . implode(',', $placeholders) . ')';
         $stmt = $pdo->prepare($sql);
         if ($stmt->execute($data)) {
             return (int) $pdo->lastInsertId();
@@ -87,11 +114,12 @@ class MailTemplate
         }
         unset($data['id']);
         $pdo = Database::getPdoConnection();
+        $data = Database::filterColumns(self::$table, $data);
         $fields = array_keys($data);
         if (empty($fields)) {
             return false;
         }
-        $set = implode(', ', array_map(fn ($f) => "$f = :$f", $fields));
+        $set = implode(', ', array_map(fn ($f) => "`$f` = :$f", $fields));
         $sql = 'UPDATE ' . self::$table . ' SET ' . $set . ' WHERE id = :id';
         $stmt = $pdo->prepare($sql);
         $data['id'] = $id;

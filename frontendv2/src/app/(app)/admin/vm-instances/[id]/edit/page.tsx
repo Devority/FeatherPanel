@@ -15,14 +15,18 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { cn } from '@/lib/utils';
+import { SIDE_TAB_TRIGGER, SIDE_TABS_LIST_MD } from '@/components/ui/side-tabs';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter, useParams, usePathname, useSearchParams } from 'next/navigation';
 import axios from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { PageHeader } from '@/components/featherui/PageHeader';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsContent, TabsTrigger } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { toast } from 'sonner';
 import {
@@ -64,6 +68,8 @@ import { NetworkTab } from './NetworkTab';
 import { ResourcesTab } from './ResourcesTab';
 import { DisksTab } from './DisksTab';
 import type { OwnerUser, FreeIp, NetworkRow } from './types';
+import { Sensitive } from '@/components/common/Sensitive';
+import { VdsMigrateCard } from '@/components/admin/VdsMigrateCard';
 
 export default function VmInstanceEditPage() {
     const { t } = useTranslation();
@@ -80,6 +86,7 @@ export default function VmInstanceEditPage() {
     const [notes, setNotes] = useState('');
     const [expiresAt, setExpiresAt] = useState<string | null>(null);
     const [selectedOwner, setSelectedOwner] = useState<OwnerUser | null>(null);
+    const [isSystem, setIsSystem] = useState(false);
     const [vmIpId, setVmIpId] = useState<number | null>(null);
     const [memory, setMemory] = useState(512);
     const [memorySizeValid, setMemorySizeValid] = useState(true);
@@ -87,6 +94,8 @@ export default function VmInstanceEditPage() {
     const [cores, setCores] = useState(1);
     const [onBoot, setOnBoot] = useState(false);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [reloadKey, setReloadKey] = useState(0);
     const [ownerModalOpen, setOwnerModalOpen] = useState(false);
     const [owners, setOwners] = useState<OwnerUser[]>([]);
     const [ownerSearch, setOwnerSearch] = useState('');
@@ -130,6 +139,9 @@ export default function VmInstanceEditPage() {
         reason_details: '',
     });
     const [vmBackupLimit, setVmBackupLimit] = useState(5);
+    const [snapshotLimit, setSnapshotLimit] = useState('');
+    const [isoMode, setIsoMode] = useState('inherit');
+    const [bandwidthLimit, setBandwidthLimit] = useState('');
     const [vmBackupRetention, setVmBackupRetention] = useState<'inherit' | 'hard_limit' | 'fifo_rolling'>('inherit');
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-vm-instance-edit');
@@ -147,11 +159,15 @@ export default function VmInstanceEditPage() {
             setHostname((inst.hostname as string) ?? '');
             setNotes((inst.notes as string) ?? '');
             setVmBackupLimit(Math.max(0, Math.min(100, Number(inst.backup_limit ?? 5))));
+            setSnapshotLimit(inst.snapshot_limit == null ? '' : String(inst.snapshot_limit));
+            setIsoMode(typeof inst.iso_mode === 'string' && inst.iso_mode ? inst.iso_mode : 'inherit');
+            setBandwidthLimit(inst.bandwidth_limit_gb == null ? '' : String(inst.bandwidth_limit_gb));
             const br = (inst.backup_retention_mode as string) || '';
             setVmBackupRetention(
                 br === 'fifo_rolling' || br === 'hard_limit' ? (br as 'fifo_rolling' | 'hard_limit') : 'inherit',
             );
             setVmIpId(inst.vm_ip_id != null ? Number(inst.vm_ip_id) : null);
+            setIsSystem(Number(inst.is_system ?? 0) === 1);
             const uuid = (inst.user_uuid as string) ?? '';
             if (uuid) {
                 setSelectedOwner({
@@ -225,12 +241,19 @@ export default function VmInstanceEditPage() {
             .get(`/api/admin/vm-instances/${id}`)
             .then((res) => {
                 const inst = res.data.data?.instance as Record<string, unknown>;
+                if (!inst) {
+                    setLoadError(t('admin.vmInstances.errors.fetch_failed'));
+                }
                 if (inst) {
+                    setLoadError(null);
                     setInstance(inst);
                     setHostname((inst.hostname as string) ?? '');
                     setNotes((inst.notes as string) ?? '');
                     setExpiresAt(inst.expires_at ? String(inst.expires_at).slice(0, 16) : null);
                     setVmBackupLimit(Math.max(0, Math.min(100, Number(inst.backup_limit ?? 5))));
+                    setSnapshotLimit(inst.snapshot_limit == null ? '' : String(inst.snapshot_limit));
+                    setIsoMode(typeof inst.iso_mode === 'string' && inst.iso_mode ? inst.iso_mode : 'inherit');
+                    setBandwidthLimit(inst.bandwidth_limit_gb == null ? '' : String(inst.bandwidth_limit_gb));
                     const br0 = (inst.backup_retention_mode as string) || '';
                     setVmBackupRetention(
                         br0 === 'fifo_rolling' || br0 === 'hard_limit'
@@ -238,6 +261,7 @@ export default function VmInstanceEditPage() {
                             : 'inherit',
                     );
                     setVmIpId(inst.vm_ip_id != null ? Number(inst.vm_ip_id) : null);
+                    setIsSystem(Number(inst.is_system ?? 0) === 1);
                     const uuid = (inst.user_uuid as string) ?? '';
                     if (uuid) {
                         setSelectedOwner({
@@ -251,9 +275,9 @@ export default function VmInstanceEditPage() {
                     }
                 }
             })
-            .catch((error) => toast.error(getApiErrorMessage(error, t, 'admin.vmInstances.errors.fetch_failed')))
+            .catch((error) => setLoadError(getApiErrorMessage(error, t, 'admin.vmInstances.errors.fetch_failed')))
             .finally(() => setLoading(false));
-    }, [id, router, t]);
+    }, [id, router, t, reloadKey]);
 
     useEffect(() => {
         if (!id || !instance) return;
@@ -406,14 +430,15 @@ export default function VmInstanceEditPage() {
                 hostname: hostname || null,
                 notes: notes || null,
                 expires_at: expiresAt || null,
-                user_uuid: selectedOwner?.uuid ?? null,
+                is_system: isSystem,
+                user_uuid: isSystem ? null : (selectedOwner?.uuid ?? null),
             };
             if (isLxc) {
                 payload.nameserver = dnsNameserver.trim() || undefined;
                 payload.searchdomain = dnsSearchDomain.trim() || undefined;
             }
             await axios.patch(`/api/admin/vm-instances/${id}`, payload);
-            toast.success(t('admin.vmInstances.update_success') ?? 'VM instance updated');
+            toast.success(t('admin.vmInstances.update_success'));
             await fetchInstance();
             if (isLxc) await fetchConfig(instance as Record<string, unknown>);
         } catch (err) {
@@ -443,7 +468,7 @@ export default function VmInstanceEditPage() {
             } else {
                 await axios.patch(`/api/admin/vm-instances/${id}`, { vm_ip_id: vmIpId ?? null });
             }
-            toast.success(t('admin.vmInstances.update_success') ?? 'VM instance updated');
+            toast.success(t('admin.vmInstances.update_success'));
             await fetchInstance();
             await fetchConfig();
         } catch (err) {
@@ -475,9 +500,12 @@ export default function VmInstanceEditPage() {
                 // TPM storage is enforced server-side from the VDS node default.
             }
             payload.backup_limit = vmBackupLimit;
+            payload.snapshot_limit = snapshotLimit === '' ? null : Number(snapshotLimit);
+            payload.iso_mode = isoMode === 'inherit' ? null : isoMode;
+            payload.bandwidth_limit_gb = bandwidthLimit === '' ? null : Number(bandwidthLimit);
             payload.backup_retention_mode = vmBackupRetention === 'inherit' ? null : vmBackupRetention;
             await axios.patch(`/api/admin/vm-instances/${id}`, payload);
-            toast.success(t('admin.vmInstances.update_success') ?? 'VM instance updated');
+            toast.success(t('admin.vmInstances.update_success'));
             await fetchConfig();
         } catch (err) {
             toast.error(getApiErrorMessage(err, t, 'common.error'));
@@ -498,7 +526,7 @@ export default function VmInstanceEditPage() {
                 disk: resizeDisk,
                 size: resizeSize.trim(),
             });
-            toast.success(t('admin.vmInstances.resize_success') ?? 'Disk resized successfully.');
+            toast.success(t('admin.vmInstances.resize_success'));
             setResizeSize('');
             await fetchConfig();
         } catch (err) {
@@ -515,7 +543,7 @@ export default function VmInstanceEditPage() {
             return;
         }
         if (newDiskSizeGb < 1) {
-            toast.error(t('admin.vmInstances.disk_size_min') ?? 'Size must be at least 1 GB');
+            toast.error(t('admin.vmInstances.disk_size_min'));
             return;
         }
         setCreatingDisk(true);
@@ -525,7 +553,7 @@ export default function VmInstanceEditPage() {
                 size_gb: newDiskSizeGb,
                 path: newDiskPath.trim() || undefined,
             });
-            toast.success(t('admin.vmInstances.disk_added') ?? 'Disk added successfully.');
+            toast.success(t('admin.vmInstances.disk_added'));
             setNewDiskPath('');
             await fetchConfig();
         } catch (err) {
@@ -545,7 +573,7 @@ export default function VmInstanceEditPage() {
         setDeletingDisk(key);
         try {
             await axios.delete(`/api/admin/vm-instances/${id}/disks/${key}`);
-            toast.success(t('admin.vmInstances.disk_removed') ?? 'Disk removed.');
+            toast.success(t('admin.vmInstances.disk_removed'));
             await fetchConfig();
         } catch (err) {
             toast.error(getApiErrorMessage(err, t, 'common.error'));
@@ -563,7 +591,7 @@ export default function VmInstanceEditPage() {
         setSuspending(true);
         try {
             await axios.post(`/api/admin/vm-instances/${id}/suspend`, suspendReason);
-            toast.success(t('admin.vmInstances.suspend_success') ?? 'VM instance suspended');
+            toast.success(t('admin.vmInstances.suspend_success'));
             setSuspendDialogOpen(false);
             setSuspendReason({ reason_category: '', reason_details: '' });
             await fetchInstance();
@@ -578,7 +606,7 @@ export default function VmInstanceEditPage() {
         setSuspending(true);
         try {
             await axios.post(`/api/admin/vm-instances/${id}/unsuspend`);
-            toast.success(t('admin.vmInstances.unsuspend_success') ?? 'VM instance unsuspended');
+            toast.success(t('admin.vmInstances.unsuspend_success'));
             await fetchInstance();
         } catch (err) {
             toast.error(getApiErrorMessage(err, t, 'common.error'));
@@ -594,13 +622,13 @@ export default function VmInstanceEditPage() {
         : [];
 
     const editTabs = [
-        { id: 'details', label: t('admin.vmInstances.edit_tabs.details') ?? 'Details', icon: Server },
-        { id: 'network', label: t('admin.vmInstances.edit_tabs.network') ?? 'Network', icon: Wifi },
-        { id: 'resources', label: t('admin.vmInstances.edit_tabs.resources') ?? 'Resources', icon: Cpu },
+        { id: 'details', label: t('admin.vmInstances.edit_tabs.details'), icon: Server },
+        { id: 'network', label: t('admin.vmInstances.edit_tabs.network'), icon: Wifi },
+        { id: 'resources', label: t('admin.vmInstances.edit_tabs.resources'), icon: Cpu },
         ...(isLxc || vmType === 'qemu'
-            ? [{ id: 'disks', label: t('admin.vmInstances.edit_tabs.disks') ?? 'Disks', icon: HardDrive }]
+            ? [{ id: 'disks', label: t('admin.vmInstances.edit_tabs.disks'), icon: HardDrive }]
             : []),
-        { id: 'history', label: t('admin.vmInstances.edit_tabs.history') ?? 'Task history', icon: History },
+        { id: 'history', label: t('admin.vmInstances.edit_tabs.history'), icon: History },
     ] as const;
 
     const allowedTabs = editTabs.map((tab) => tab.id);
@@ -639,6 +667,18 @@ export default function VmInstanceEditPage() {
         router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
     }, [searchParams, pathname, router]);
 
+    if (!loading && !instance && loadError) {
+        return (
+            <ErrorState
+                message={loadError}
+                onRetry={() => {
+                    setLoading(true);
+                    setReloadKey((k) => k + 1);
+                }}
+            />
+        );
+    }
+
     if (loading || !instance) {
         return (
             <div className='flex min-h-50 items-center justify-center'>
@@ -652,10 +692,8 @@ export default function VmInstanceEditPage() {
             <WidgetRenderer widgets={getWidgets('admin-vm-instance-edit', 'top-of-page')} context={{ id }} />
 
             <PageHeader
-                title={t('admin.vmInstances.edit') ?? 'Edit VM instance'}
-                description={
-                    t('admin.vmInstances.edit_desc') ?? 'Update hostname, notes, owner, IP, resources, and disks'
-                }
+                title={t('admin.vmInstances.edit')}
+                description={t('admin.vmInstances.edit_desc')}
                 icon={Server}
                 actions={
                     <div className='flex items-center gap-2'>
@@ -665,14 +703,14 @@ export default function VmInstanceEditPage() {
                                 size='sm'
                                 onClick={handleUnsuspend}
                                 disabled={suspending}
-                                className='border-green-500/20 text-green-600 hover:bg-green-500/10 hover:text-green-700'
+                                className='border-emerald-500/20 text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-700'
                             >
                                 {suspending ? (
                                     <Loader2 className='mr-2 h-4 w-4 animate-spin' />
                                 ) : (
                                     <ShieldCheck className='mr-2 h-4 w-4' />
                                 )}
-                                {t('admin.vmInstances.unsuspend') ?? 'Unsuspend'}
+                                {t('admin.vmInstances.unsuspend')}
                             </Button>
                         ) : (
                             <Button
@@ -690,7 +728,7 @@ export default function VmInstanceEditPage() {
                                 ) : (
                                     <Ban className='mr-2 h-4 w-4' />
                                 )}
-                                {t('admin.vmInstances.suspend') ?? 'Suspend'}
+                                {t('admin.vmInstances.suspend')}
                             </Button>
                         )}
                         <Button variant='outline' size='sm' onClick={() => router.push('/admin/vm-instances')}>
@@ -716,22 +754,18 @@ export default function VmInstanceEditPage() {
                 orientation='vertical'
                 className='flex w-full flex-col gap-6 md:flex-row'
             >
-                <aside className='w-full shrink-0 overflow-x-auto pb-2 md:w-64 md:overflow-visible md:pb-0'>
-                    <TabsList className='bg-card/30 border-border/50 flex h-auto w-max flex-row gap-2 rounded-2xl border p-2 md:w-full md:flex-col md:gap-1'>
+                <aside className='w-full shrink-0 md:sticky md:top-24 md:w-64 md:self-start'>
+                    <ScrollableTabsList className={cn(SIDE_TABS_LIST_MD)}>
                         {editTabs.map((tab) => {
                             const Icon = tab.icon;
                             return (
-                                <TabsTrigger
-                                    key={tab.id}
-                                    value={tab.id}
-                                    className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 h-auto w-auto justify-start rounded-xl border border-transparent px-4 py-3 text-sm font-normal whitespace-nowrap transition-all data-[state=active]:font-medium md:w-full md:text-base'
-                                >
-                                    <Icon className='mr-3 h-4 w-4 shrink-0' />
+                                <TabsTrigger key={tab.id} value={tab.id} className={cn(SIDE_TAB_TRIGGER)}>
+                                    <Icon className='h-4 w-4 shrink-0' />
                                     {tab.label}
                                 </TabsTrigger>
                             );
                         })}
-                    </TabsList>
+                    </ScrollableTabsList>
                 </aside>
 
                 <div className='min-w-0 flex-1 space-y-6'>
@@ -745,6 +779,8 @@ export default function VmInstanceEditPage() {
                             setExpiresAt={setExpiresAt}
                             selectedOwner={selectedOwner}
                             setSelectedOwner={setSelectedOwner}
+                            isSystem={isSystem}
+                            setIsSystem={setIsSystem}
                             onOpenOwnerModal={() => {
                                 setOwnerSearch('');
                                 setOwnerPagination((p) => ({ ...p, current_page: 1 }));
@@ -784,6 +820,12 @@ export default function VmInstanceEditPage() {
                             setVmBackupLimit={setVmBackupLimit}
                             vmBackupRetention={vmBackupRetention}
                             setVmBackupRetention={setVmBackupRetention}
+                            snapshotLimit={snapshotLimit}
+                            setSnapshotLimit={setSnapshotLimit}
+                            isoMode={isoMode}
+                            setIsoMode={setIsoMode}
+                            bandwidthLimit={bandwidthLimit}
+                            setBandwidthLimit={setBandwidthLimit}
                             config={config}
                             memory={memory}
                             setMemory={setMemory}
@@ -811,6 +853,14 @@ export default function VmInstanceEditPage() {
                             onSave={handleSaveResources}
                             saving={savingTab === 'resources'}
                         />
+                        {instance && typeof instance.pve_node === 'string' && instance.pve_node !== '' && (
+                            <VdsMigrateCard
+                                instanceId={id}
+                                vmNodeId={Number(instance.vm_node_id)}
+                                pveNode={instance.pve_node}
+                                onMigrated={() => window.location.reload()}
+                            />
+                        )}
                     </TabsContent>
 
                     <TabsContent value='history' className='mt-0 focus-visible:ring-0 focus-visible:outline-none'>
@@ -852,7 +902,7 @@ export default function VmInstanceEditPage() {
             <Sheet open={ownerModalOpen} onOpenChange={setOwnerModalOpen}>
                 <SheetContent className='sm:max-w-2xl'>
                     <SheetHeader>
-                        <SheetTitle>{t('admin.vmInstances.select_owner') ?? 'Select owner'}</SheetTitle>
+                        <SheetTitle>{t('admin.vmInstances.select_owner')}</SheetTitle>
                         <SheetDescription>
                             {ownerPagination.total_records > 0
                                 ? `Showing ${ownerPagination.total_records} users`
@@ -863,13 +913,13 @@ export default function VmInstanceEditPage() {
                         <div className='relative'>
                             <SearchIcon className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
                             <Input
-                                placeholder={t('common.search') ?? 'Search'}
+                                placeholder={t('common.search')}
                                 value={ownerSearch}
                                 onChange={(e) => {
                                     setOwnerSearch(e.target.value);
                                     setOwnerPagination((p) => ({ ...p, current_page: 1 }));
                                 }}
-                                className='pl-10'
+                                className='pl-9'
                             />
                         </div>
                         <div className='max-h-[60vh] space-y-2 overflow-y-auto'>
@@ -884,11 +934,13 @@ export default function VmInstanceEditPage() {
                                             setSelectedOwner(user);
                                             setOwnerModalOpen(false);
                                         }}
-                                        className='border-border/50 hover:border-primary hover:bg-primary/5 w-full rounded-xl border p-3 text-left'
+                                        className='border-border/50 hover:border-primary hover:bg-primary/5 w-full rounded-lg border p-3 text-left'
                                     >
                                         <div className='flex flex-col'>
                                             <span className='font-semibold'>{user.username}</span>
-                                            <span className='text-muted-foreground text-xs'>{user.email}</span>
+                                            <span className='text-muted-foreground text-xs'>
+                                                <Sensitive>{user.email}</Sensitive>
+                                            </span>
                                         </div>
                                     </button>
                                 ))

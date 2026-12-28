@@ -56,8 +56,8 @@ return function (RouteCollection $routes): void {
         $routes,
         'admin-settings-category',
         '/api/admin/settings/category/{category}',
-        function (Request $request, string $category) {
-            return (new SettingsController())->getSettingsByCategory($category);
+        function (Request $request, array $args) {
+            return (new SettingsController())->getSettingsByCategory((string) ($args['category'] ?? ''));
         },
         Permissions::ADMIN_SETTINGS_VIEW,
         ['GET']
@@ -66,8 +66,8 @@ return function (RouteCollection $routes): void {
         $routes,
         'admin-settings-show',
         '/api/admin/settings/{setting}',
-        function (Request $request, string $setting) {
-            return (new SettingsController())->show($request, $setting);
+        function (Request $request, array $args) {
+            return (new SettingsController())->show($request, (string) ($args['setting'] ?? ''));
         },
         Permissions::ADMIN_SETTINGS_VIEW,
         ['GET']
@@ -115,6 +115,25 @@ return function (RouteCollection $routes): void {
     );
     App::getInstance(true)->registerAdminRoute(
         $routes,
+        'admin-settings-backup-storage-test',
+        '/api/admin/settings/backup-storage/test',
+        function (Request $request) {
+            if (!\App\Services\Storage\StorageSettings::globalS3Configured()) {
+                return \App\Helpers\ApiResponse::error('Enable S3 backup storage and fill bucket, access key and secret key first', 'S3_NOT_CONFIGURED', 400);
+            }
+            try {
+                (new \App\Services\Storage\S3ObjectStore(\App\Services\Storage\StorageSettings::globalS3Config()))->test();
+            } catch (Throwable $e) {
+                return \App\Helpers\ApiResponse::error('S3 test failed: ' . $e->getMessage(), 'S3_TEST_FAILED', 400);
+            }
+
+            return \App\Helpers\ApiResponse::success(null, 'S3 storage works: wrote and deleted a test object');
+        },
+        Permissions::ADMIN_SETTINGS_EDIT,
+        ['POST']
+    );
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
         'admin-settings-docker-update',
         '/api/admin/settings/docker/update',
         function (Request $request) {
@@ -122,5 +141,35 @@ return function (RouteCollection $routes): void {
         },
         Permissions::ADMIN_SETTINGS_EDIT,
         ['POST']
+    );
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-settings-docker-updater-status',
+        '/api/admin/settings/docker/updater',
+        function (Request $request) {
+            return (new SettingsController())->getDockerUpdaterStatus($request);
+        },
+        Permissions::ADMIN_SETTINGS_VIEW,
+        ['GET']
+    );
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-settings-docker-updater-job',
+        '/api/admin/settings/docker/updater/job',
+        function (Request $request) {
+            return (new SettingsController())->getDockerUpdateJob($request);
+        },
+        Permissions::ADMIN_SETTINGS_VIEW,
+        ['GET']
+    );
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-settings-docker-updater-branches',
+        '/api/admin/settings/docker/updater/branches',
+        function (Request $request) {
+            return (new SettingsController())->getDockerUpdaterBranches($request);
+        },
+        Permissions::ADMIN_SETTINGS_VIEW,
+        ['GET']
     );
 };

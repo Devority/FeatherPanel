@@ -93,6 +93,34 @@ class Subdomain
     }
 
     /**
+     * Server IDs in the given set that already have at least one panel subdomain.
+     *
+     * @param list<int> $serverIds
+     *
+     * @return list<int>
+     */
+    public static function getServerIdsHavingSubdomains(array $serverIds): array
+    {
+        $serverIds = array_values(array_unique(array_filter(
+            array_map(static fn ($id) => (int) $id, $serverIds),
+            static fn (int $id) => $id > 0
+        )));
+
+        if ($serverIds === []) {
+            return [];
+        }
+
+        $placeholders = implode(',', array_fill(0, count($serverIds), '?'));
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare(
+            'SELECT DISTINCT server_id FROM ' . self::$table . ' WHERE server_id IN (' . $placeholders . ')'
+        );
+        $stmt->execute($serverIds);
+
+        return array_map(static fn ($row) => (int) $row['server_id'], $stmt->fetchAll(\PDO::FETCH_ASSOC));
+    }
+
+    /**
      * Find subdomain by UUID within a server scope.
      */
     public static function getByUuidAndServer(string $uuid, int $serverId): ?array
@@ -260,11 +288,7 @@ class Subdomain
      */
     public static function getColumns(): array
     {
-        $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('DESCRIBE ' . self::$table);
-        $stmt->execute();
-
-        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        return Database::getTableColumnDefinitions(self::$table);
     }
 
     /**
@@ -272,6 +296,9 @@ class Subdomain
      */
     public static function count(array $conditions): int
     {
+        if (Database::unknownColumns(self::$table, $conditions) !== []) {
+            return 0;
+        }
         $pdo = Database::getPdoConnection();
 
         if (empty($conditions)) {
@@ -281,7 +308,7 @@ class Subdomain
             return (int) $stmt->fetchColumn();
         }
 
-        $where = implode(' AND ', array_map(static fn ($key) => $key . ' = :' . $key, array_keys($conditions)));
+        $where = implode(' AND ', array_map(static fn ($key) => '`' . $key . '` = :' . $key, array_keys($conditions)));
         $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . self::$table . ' WHERE ' . $where);
         $stmt->execute($conditions);
 

@@ -328,11 +328,11 @@ async fn process_vm_task_inner(pool: &MySqlPool, task_id: &str, encryption_key: 
                 return Ok(());
             }
             "delete" => {
-                handle_delete_task(pool, task_id, &task, &meta, &client).await?;
+                handle_delete_task(pool, task_id, &task, &meta, &client, &node, encryption_key).await?;
                 return Ok(());
             }
             "create" => {
-                match handle_create_task(pool, task_id, &task, &meta, &client).await {
+                match handle_create_task(pool, task_id, &task, &meta, &client, &node, encryption_key).await {
                     Ok(_) => {
                         // Continue loop to check next step
                         tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -438,8 +438,20 @@ fn build_proxmox_client(node: &sqlx::mysql::MySqlRow, encryption_key: &str) -> R
     
     let token_id = encryptor.decrypt(&enc_token_id)?;
     let secret = encryptor.decrypt(&enc_secret)?;
-    let extra_headers: std::collections::HashMap<String, String> = serde_json::from_str(&dynamic_headers_str).unwrap_or_default();
-    let extra_params: std::collections::HashMap<String, String> = serde_json::from_str(&dynamic_params_str).unwrap_or_default();
+    let extra_headers: std::collections::HashMap<String, String> =
+        serde_json::from_str(&dynamic_headers_str).unwrap_or_default();
+    // Panel-only keys (VNC relay upstream) must never be sent as Proxmox query params.
+    const PANEL_ONLY: &[&str] = &[
+        "vnc_upstream_host",
+        "vnc_upstream_port",
+        "vnc_upstream_scheme",
+    ];
+    let extra_params: std::collections::HashMap<String, String> =
+        serde_json::from_str::<std::collections::HashMap<String, String>>(&dynamic_params_str)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| !PANEL_ONLY.contains(&k.as_str()))
+            .collect();
 
     ProxmoxClient::new(
         &fqdn,
@@ -520,6 +532,8 @@ async fn handle_delete_task(
     task: &sqlx::mysql::MySqlRow,
     meta: &Value,
     client: &ProxmoxClient,
+    node: &sqlx::mysql::MySqlRow,
+    encryption_key: &str,
 ) -> Result<()> {
     let target_node: String = task.try_get("target_node").unwrap_or_default();
     let vmid: i32 = task.try_get("vmid").unwrap_or(0);
@@ -527,7 +541,24 @@ async fn handle_delete_task(
     let vm_type = VmType::from_str(vm_type_str);
     let instance_id = meta["instance_id"].as_i64().unwrap_or(0);
 
-    // Step 1: Delete all backups for this VM
+    // Drop FeatherTail DHCP lease before destroying the guest (MAC still present).
+    let should_drop_lease = crate::feathertail::meta_uses_dhcp(meta)
+        || crate::feathertail::instance_uses_dhcp_ip(pool, instance_id)
+            .await
+            .unwrap_or(false);
+    if should_drop_lease && vmid > 0 {
+        match crate::feathertail::load_creds_from_node(node, encryption_key) {
+            Ok(Some(creds)) => {
+                if let Err(e) = crate::feathertail::delete_lease(&creds, vmid as u32).await {
+                    crate::feathertail::warn_lease_err("delete lease on VM delete", e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => crate::feathertail::warn_lease_err("load creds on VM delete", e),
+        }
+    }
+
+    // Delete all backups for this VM
     if instance_id > 0 {
         info!("🗑️ Checking for backups to delete...");
         let backups = sqlx::query("SELECT id, volid FROM featherpanel_vm_instance_backups WHERE vm_instance_id = ?")
@@ -558,7 +589,7 @@ async fn handle_delete_task(
         }
     }
 
-    // Step 2: Stop the VM (ignore errors if already stopped)
+    // Stop the VM (ignore errors if already stopped)
     if !target_node.is_empty() && vmid > 0 {
         info!("🛑 Stopping VM {} (if running)...", vmid);
         match client.stop_vm(&target_node, vmid as u32, vm_type).await {
@@ -576,7 +607,7 @@ async fn handle_delete_task(
             }
         }
         
-        // Step 3: Delete the VM from Proxmox (purge=1) and wait for the task so disks
+        // Delete the VM from Proxmox (purge=1) and wait for the task so disks
         // (cloud-init, EFI, data volumes) are actually removed otherwise JSON returns
         // before Proxmox finishes and space/orphans can linger.
         info!("🗑️ Deleting VM {} from Proxmox...", vmid);
@@ -605,14 +636,14 @@ async fn handle_delete_task(
         }
     }
 
-    // Step 4: Queue email notification before deletion
+    // Queue email notification before deletion
     if instance_id > 0 {
         if let Err(e) = queue_vm_deleted_email(pool, instance_id).await {
             warn!("⚠️ Failed to queue VM deleted email: {}", e);
         }
     }
 
-    // Step 5: Delete from database
+    // Delete from database
     if instance_id > 0 {
         info!("🗑️ Removing VM instance {} from database...", instance_id);
         sqlx::query("DELETE FROM featherpanel_vm_instances WHERE id = ?")

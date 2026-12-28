@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { activateOnKey } from '@/lib/a11y';
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { useTranslation } from '@/contexts/TranslationContext';
@@ -24,7 +26,12 @@ import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Badge } from '@/components/ui/badge';
+import { Switch } from '@/components/ui/switch';
+import { Checkbox } from '@/components/ui/checkbox';
 import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
+import { DataTable, RowActionsMenu, StatusDot, TableIdentity } from '@/components/featherui/DataTable';
+import { pluginListStatus } from '@/lib/plugin-list-status';
 import { Sheet, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import {
     Dialog,
@@ -51,7 +58,6 @@ import {
     ChevronRight,
     Store,
     Download,
-    CheckCircle2,
     Loader2,
     EyeOff,
 } from 'lucide-react';
@@ -105,6 +111,15 @@ interface Plugin {
     unmetDependencies?: string[];
     missingConfigs?: string[];
     configSchema?: ConfigField[];
+    enabled?: boolean;
+    pendingMigrations?: string[];
+    pendingMigrationCount?: number;
+    cleanupTables?: string[];
+    autoDisabled?: boolean;
+    autoDisabledReason?: string;
+    failureCount?: number;
+    quarantined?: boolean;
+    lastError?: { at?: string; source?: string; message?: string; event?: string } | null;
 }
 
 interface PluginConfig {
@@ -174,12 +189,85 @@ function updateVisibilityEntry(
     };
 }
 
+function PluginVersion({ plugin, update }: { plugin: Plugin; update?: PluginStoreUpdate }) {
+    return (
+        <span className='text-muted-foreground font-mono text-xs whitespace-nowrap'>
+            v{plugin.version || '?'}
+            {update?.update_available ? (
+                <span className='text-amber-600 dark:text-amber-400'> → v{update.latest_version}</span>
+            ) : null}
+        </span>
+    );
+}
+
+function PluginStatus({ plugin, update }: { plugin: Plugin; update?: PluginStoreUpdate }) {
+    const { t } = useTranslation();
+    const issues = [
+        ...(plugin.unmetDependencies ?? []).map((dep) => (
+            <Badge
+                key={`dep-${dep}`}
+                variant='outline'
+                className='border-amber-500/25 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-400'
+            >
+                {t('admin.plugins.grid.missing_badge', { dep })}
+            </Badge>
+        )),
+        ...(plugin.missingConfigs ?? []).map((cfg) => (
+            <Badge
+                key={`cfg-${String(cfg)}`}
+                variant='outline'
+                className='border-amber-500/25 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-400'
+            >
+                {t('admin.plugins.grid.config_badge', { cfg: String(cfg) })}
+            </Badge>
+        )),
+    ];
+    const status = pluginListStatus(plugin, Boolean(update?.update_available));
+    const statusDot = {
+        auto_disabled: (
+            <StatusDot tone='warning' data-testid={`plugin-auto-disabled-${plugin.identifier}`}>
+                {t('admin.plugins.grid.auto_disabled')}
+            </StatusDot>
+        ),
+        unavailable: (
+            <StatusDot tone='warning' data-testid={`plugin-unavailable-${plugin.identifier}`}>
+                {t('admin.plugins.grid.unavailable')}
+            </StatusDot>
+        ),
+        disabled: <StatusDot tone='muted'>{t('admin.plugins.grid.disabled')}</StatusDot>,
+        not_loaded: <StatusDot tone='muted'>{t('admin.plugins.grid.not_loaded')}</StatusDot>,
+        not_configured: <StatusDot tone='warning'>{t('admin.plugins.grid.not_configured')}</StatusDot>,
+        update: <StatusDot tone='warning'>{t('admin.plugins.actions.update')}</StatusDot>,
+        active: <StatusDot tone='success'>{t('admin.plugins.table.active')}</StatusDot>,
+    }[status];
+
+    return (
+        <div className='flex flex-wrap items-center gap-1.5'>
+            {statusDot}
+            {issues}
+            {(plugin.pendingMigrationCount ?? plugin.pendingMigrations?.length ?? 0) > 0 ? (
+                <Badge
+                    data-testid={`plugin-pending-migrations-${plugin.identifier}`}
+                    variant='outline'
+                    className='border-border bg-muted text-foreground text-xs'
+                >
+                    {t('admin.plugins.grid.pending_migrations', {
+                        count: String(plugin.pendingMigrationCount ?? plugin.pendingMigrations?.length ?? 0),
+                    })}
+                </Badge>
+            ) : null}
+        </div>
+    );
+}
+
 export default function PluginsPage() {
     const { t } = useTranslation();
     const router = useRouter();
 
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [plugins, setPlugins] = useState<Plugin[]>([]);
+    const [safeMode, setSafeMode] = useState(false);
     const [search, setSearch] = useState('');
     const [filter, setFilter] = useState<'all' | 'updates' | 'issues'>('all');
 
@@ -209,6 +297,9 @@ export default function PluginsPage() {
     const [installUrl, setInstallUrl] = useState('');
     const [installingFromUrl, setInstallingFromUrl] = useState(false);
     const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
+    const [cleanupOnUninstall, setCleanupOnUninstall] = useState(false);
+    const [togglingPluginIds, setTogglingPluginIds] = useState<Record<string, true>>({});
+    const [runningMigrationsIds, setRunningMigrationsIds] = useState<Record<string, true>>({});
     const [confirmUrlOpen, setConfirmUrlOpen] = useState(false);
     const [confirmUploadOpen, setConfirmUploadOpen] = useState(false);
     const [selectedPluginForUninstall, setSelectedPluginForUninstall] = useState<Plugin | null>(null);
@@ -228,6 +319,7 @@ export default function PluginsPage() {
         async (opts?: { silent?: boolean }) => {
             if (!opts?.silent) setLoading(true);
             try {
+                setLoadError(null);
                 const response = await axios.get('/api/admin/plugins');
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 const pluginsArray = Object.values(response.data.data.plugins || {}).map((pluginData: any) => {
@@ -248,13 +340,23 @@ export default function PluginsPage() {
                         unmetDependencies: Array.isArray(plugin.unmetDependencies) ? plugin.unmetDependencies : [],
                         missingConfigs: Array.isArray(plugin.missingConfigs) ? plugin.missingConfigs : [],
                         configSchema: pluginData.configSchema || [],
+                        enabled: plugin.enabled !== false,
+                        pendingMigrations: Array.isArray(plugin.pendingMigrations) ? plugin.pendingMigrations : [],
+                        pendingMigrationCount: Number(plugin.pendingMigrationCount || 0),
+                        cleanupTables: Array.isArray(plugin.cleanupTables) ? plugin.cleanupTables : [],
+                        autoDisabled: Boolean(plugin.autoDisabled),
+                        autoDisabledReason: plugin.autoDisabledReason || '',
+                        failureCount: Number(plugin.failureCount || 0),
+                        quarantined: Boolean(plugin.quarantined),
+                        lastError: plugin.lastError ?? null,
                     } as Plugin;
                 });
                 setPlugins(pluginsArray);
+                setSafeMode(Boolean(response.data.data.safeMode));
                 return pluginsArray;
             } catch (error) {
                 console.error(error);
-                toast.error(getApiErrorMessage(error, t, 'admin.plugins.messages.load_failed'));
+                setLoadError(getApiErrorMessage(error, t, 'admin.plugins.messages.load_failed'));
                 return [] as Plugin[];
             } finally {
                 if (!opts?.silent) setLoading(false);
@@ -598,13 +700,54 @@ export default function PluginsPage() {
 
     const requestUninstall = (plugin: Plugin) => {
         setSelectedPluginForUninstall(plugin);
+        setCleanupOnUninstall(false);
         setConfirmUninstallOpen(true);
+    };
+
+    const togglePluginEnabled = async (plugin: Plugin, enabled: boolean) => {
+        const identifier = plugin.identifier;
+        setTogglingPluginIds((prev) => ({ ...prev, [identifier]: true }));
+        try {
+            await axios.post(`/api/admin/plugins/${identifier}/enabled`, { enabled });
+            toast.success(
+                enabled ? t('admin.plugins.messages.enabled_success') : t('admin.plugins.messages.disabled_success'),
+            );
+            await fetchPlugins({ silent: true });
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'admin.plugins.messages.enable_failed'));
+        } finally {
+            setTogglingPluginIds((prev) => {
+                const next = { ...prev };
+                delete next[identifier];
+                return next;
+            });
+        }
+    };
+
+    const runPluginMigrations = async (plugin: Plugin) => {
+        const identifier = plugin.identifier;
+        setRunningMigrationsIds((prev) => ({ ...prev, [identifier]: true }));
+        try {
+            await axios.post(`/api/admin/plugins/${identifier}/migrations/run`);
+            toast.success(t('admin.plugins.messages.migrations_success'));
+            await fetchPlugins({ silent: true });
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'admin.plugins.messages.migrations_failed'));
+        } finally {
+            setRunningMigrationsIds((prev) => {
+                const next = { ...prev };
+                delete next[identifier];
+                return next;
+            });
+        }
     };
 
     const performUninstall = async () => {
         if (!selectedPluginForUninstall) return;
         try {
-            await axios.post(`/api/admin/plugins/${selectedPluginForUninstall.identifier}/uninstall`);
+            await axios.post(`/api/admin/plugins/${selectedPluginForUninstall.identifier}/uninstall`, {
+                cleanup: cleanupOnUninstall,
+            });
             toast.success(t('admin.plugins.messages.uninstall_success'));
             setConfirmUninstallOpen(false);
             setSelectedPluginForUninstall(null);
@@ -810,14 +953,23 @@ export default function PluginsPage() {
                 }
             />
 
+            {safeMode ? (
+                <div
+                    className='fp-surface-inset rounded-lg border px-4 py-3 text-sm'
+                    data-testid='plugin-safe-mode-banner'
+                >
+                    {t('admin.plugins.banners.safe_mode')}
+                </div>
+            ) : null}
+
             <WidgetRenderer widgets={getWidgets('admin-plugins', 'after-header')} />
 
             <div className='grid gap-3 sm:grid-cols-3'>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
+                <div className='fp-surface rounded-lg border px-4 py-3'>
                     <p className='text-muted-foreground text-xs'>{t('admin.plugins.stats.installed')}</p>
                     <p className='mt-1 text-sm font-medium'>{plugins.length}</p>
                 </div>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
+                <div className='fp-surface rounded-lg border px-4 py-3'>
                     <p className='text-muted-foreground text-xs'>{t('admin.plugins.stats.updates')}</p>
                     <p className='mt-1 text-sm font-medium'>
                         {storeError
@@ -829,7 +981,7 @@ export default function PluginsPage() {
                               : t('admin.plugins.stats.up_to_date')}
                     </p>
                 </div>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
+                <div className='fp-surface rounded-lg border px-4 py-3'>
                     <p className='text-muted-foreground text-xs'>{t('admin.plugins.stats.issues')}</p>
                     <p className='mt-1 text-sm font-medium'>
                         {issueCount > 0
@@ -840,7 +992,7 @@ export default function PluginsPage() {
             </div>
 
             {storeError ? (
-                <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm'>
+                <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-3 text-sm'>
                     <p className='text-muted-foreground'>{storeError}</p>
                     <Button size='sm' variant='outline' onClick={() => router.push('/admin/cloud-management')}>
                         {t('admin.plugins.actions.cloud_connections')}
@@ -855,6 +1007,7 @@ export default function PluginsPage() {
                         value={search}
                         onChange={(e) => setSearch(e.target.value)}
                         placeholder={t('admin.plugins.search_placeholder')}
+                        variant='surface'
                         className='pl-9'
                     />
                 </div>
@@ -869,8 +1022,9 @@ export default function PluginsPage() {
                         <Button
                             key={item.key}
                             size='sm'
-                            variant={filter === item.key ? 'default' : 'outline'}
+                            variant={filter === item.key ? 'selected' : 'outline'}
                             onClick={() => setFilter(item.key)}
+                            className='h-11'
                         >
                             {t(item.labelKey)}
                         </Button>
@@ -880,6 +1034,7 @@ export default function PluginsPage() {
                         variant='outline'
                         onClick={() => void fetchPlugins().then((list) => checkAllUpdates(list))}
                         disabled={loading}
+                        className='h-11'
                     >
                         <RefreshCw className={cn('mr-2 h-4 w-4', loading && 'animate-spin')} />
                         {t('admin.plugins.actions.refresh')}
@@ -891,6 +1046,8 @@ export default function PluginsPage() {
                 <div className='text-muted-foreground flex items-center gap-2 py-16 text-sm'>
                     <Loader2 className='h-4 w-4 animate-spin' /> {t('admin.plugins.loading')}
                 </div>
+            ) : loadError && plugins.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void fetchPlugins()} />
             ) : filteredPlugins.length === 0 ? (
                 <EmptyState
                     title={
@@ -908,155 +1065,152 @@ export default function PluginsPage() {
                     icon={Puzzle}
                 />
             ) : (
-                <div className='grid grid-cols-1 gap-4 md:grid-cols-2 2xl:grid-cols-3'>
-                    {filteredPlugins.map((plugin) => {
+                <DataTable
+                    rows={filteredPlugins}
+                    rowKey={(plugin) => plugin.identifier}
+                    onRowClick={(plugin) => router.push(`/admin/plugins/${encodeURIComponent(plugin.identifier)}`)}
+                    columns={[
+                        {
+                            key: 'plugin',
+                            header: t('admin.plugins.table.plugin'),
+                            className: 'w-[34%]',
+                            cell: (plugin) => (
+                                <div className='min-w-0'>
+                                    <TableIdentity
+                                        title={plugin.name || plugin.identifier}
+                                        subtitle={<span className='font-mono'>{plugin.identifier}</span>}
+                                        avatarUrl={plugin.icon}
+                                        icon={Puzzle}
+                                    />
+                                </div>
+                            ),
+                        },
+                        {
+                            key: 'version',
+                            header: t('admin.plugins.table.version'),
+                            cell: (plugin) => (
+                                <PluginVersion plugin={plugin} update={storeUpdates[plugin.identifier]} />
+                            ),
+                        },
+                        {
+                            key: 'author',
+                            header: t('admin.plugins.table.author'),
+                            cell: (plugin) => (
+                                <div className='text-muted-foreground flex min-w-0 items-center gap-2 text-xs'>
+                                    <span className='truncate'>
+                                        {plugin.author || t('admin.plugins.grid.author_unknown')}
+                                    </span>
+                                    {plugin.website ? (
+                                        <a
+                                            href={plugin.website}
+                                            target='_blank'
+                                            rel='noreferrer'
+                                            onClick={(e) => e.stopPropagation()}
+                                            className='text-primary inline-flex items-center gap-1 hover:underline'
+                                        >
+                                            <Globe className='h-3 w-3' />
+                                        </a>
+                                    ) : null}
+                                </div>
+                            ),
+                        },
+                        {
+                            key: 'status',
+                            header: t('admin.plugins.table.status'),
+                            cell: (plugin) => <PluginStatus plugin={plugin} update={storeUpdates[plugin.identifier]} />,
+                        },
+                    ]}
+                    mobileCard={(plugin) => (
+                        <div className='space-y-2.5'>
+                            <TableIdentity
+                                title={plugin.name || plugin.identifier}
+                                subtitle={<span className='font-mono'>{plugin.identifier}</span>}
+                                avatarUrl={plugin.icon}
+                                icon={Puzzle}
+                            />
+                            <p className='text-muted-foreground line-clamp-2 text-xs'>
+                                {plugin.description || t('admin.plugins.grid.no_description')}
+                            </p>
+                            <div className='flex flex-wrap items-center gap-3'>
+                                <PluginVersion plugin={plugin} update={storeUpdates[plugin.identifier]} />
+                                <PluginStatus plugin={plugin} update={storeUpdates[plugin.identifier]} />
+                            </div>
+                        </div>
+                    )}
+                    actions={(plugin) => {
                         const update = storeUpdates[plugin.identifier];
                         const needsUpdate = Boolean(update?.update_available);
-                        const hasIssue =
-                            (plugin.unmetDependencies && plugin.unmetDependencies.length > 0) ||
-                            (plugin.missingConfigs && plugin.missingConfigs.length > 0) ||
-                            !plugin.loaded;
                         const busy = installingUpdateId === plugin.identifier || bulkUpdatingPlugins;
-
+                        const pendingCount = plugin.pendingMigrationCount ?? plugin.pendingMigrations?.length ?? 0;
                         return (
-                            <article
-                                key={plugin.identifier}
-                                className={cn(
-                                    'bg-card/80 flex flex-col overflow-hidden rounded-2xl shadow-sm ring-1 ring-transparent transition',
-                                    'hover:bg-card hover:shadow-md',
-                                    hasIssue ? 'ring-amber-500/30' : 'ring-border/40',
-                                )}
-                            >
-                                <div className='flex flex-1 flex-col space-y-3 p-4'>
-                                    <div className='flex items-start gap-3'>
-                                        <div className='bg-muted flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl'>
-                                            {plugin.icon ? (
-                                                // eslint-disable-next-line @next/next/no-img-element
-                                                <img src={plugin.icon} alt='' className='h-full w-full object-cover' />
-                                            ) : (
-                                                <Puzzle className='text-muted-foreground h-5 w-5' />
-                                            )}
-                                        </div>
-                                        <div className='min-w-0 flex-1'>
-                                            <h3 className='truncate text-sm font-semibold'>
-                                                {plugin.name || plugin.identifier}
-                                            </h3>
-                                            <p className='text-muted-foreground truncate font-mono text-[11px]'>
-                                                {plugin.identifier}
-                                            </p>
-                                        </div>
-                                        <div className='flex shrink-0 flex-col items-end gap-1'>
-                                            {needsUpdate ? (
-                                                <span className='rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400'>
-                                                    {t('admin.plugins.actions.update')}
-                                                </span>
-                                            ) : update ? (
-                                                <span className='text-muted-foreground inline-flex items-center gap-1 text-[10px]'>
-                                                    <CheckCircle2 className='h-3 w-3 text-emerald-500' />
-                                                    {t('admin.plugins.grid.current')}
-                                                </span>
-                                            ) : null}
-                                        </div>
-                                    </div>
-
-                                    <p className='text-muted-foreground line-clamp-2 min-h-10 text-xs'>
-                                        {plugin.description || t('admin.plugins.grid.no_description')}
-                                    </p>
-
-                                    <div className='text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-[11px]'>
-                                        <span>
-                                            v{plugin.version || '?'}
-                                            {needsUpdate ? (
-                                                <span className='text-amber-600 dark:text-amber-400'>
-                                                    {' '}
-                                                    → v{update?.latest_version}
-                                                </span>
-                                            ) : null}
-                                        </span>
-                                        <span className='truncate'>
-                                            {plugin.author || t('admin.plugins.grid.author_unknown')}
-                                        </span>
-                                        {plugin.website ? (
-                                            <a
-                                                href={plugin.website}
-                                                target='_blank'
-                                                rel='noreferrer'
-                                                className='text-primary inline-flex items-center gap-1 hover:underline'
-                                            >
-                                                Site <Globe className='h-3 w-3' />
-                                            </a>
-                                        ) : null}
-                                    </div>
-
-                                    {(plugin.unmetDependencies?.length ||
-                                        plugin.missingConfigs?.length ||
-                                        !plugin.loaded) && (
-                                        <div className='flex flex-wrap gap-1.5'>
-                                            {plugin.unmetDependencies?.map((dep) => (
-                                                <Badge
-                                                    key={dep}
-                                                    variant='outline'
-                                                    className='border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-400'
-                                                >
-                                                    {t('admin.plugins.grid.missing_badge', { dep })}
-                                                </Badge>
-                                            ))}
-                                            {plugin.missingConfigs?.map((cfg) => (
-                                                <Badge
-                                                    key={String(cfg)}
-                                                    variant='outline'
-                                                    className='border-orange-500/40 bg-orange-500/10 text-[10px] text-orange-700 dark:text-orange-400'
-                                                >
-                                                    {t('admin.plugins.grid.config_badge', { cfg: String(cfg) })}
-                                                </Badge>
-                                            ))}
-                                            {!plugin.loaded ? (
-                                                <Badge variant='secondary' className='text-[10px]'>
-                                                    {t('admin.plugins.grid.not_loaded')}
-                                                </Badge>
-                                            ) : null}
-                                        </div>
-                                    )}
+                            <>
+                                <div
+                                    className='flex items-center gap-2'
+                                    onClick={(event) => event.stopPropagation()}
+                                    onKeyDown={(event) => event.stopPropagation()}
+                                >
+                                    <Switch
+                                        checked={plugin.enabled !== false}
+                                        disabled={Boolean(togglingPluginIds[plugin.identifier])}
+                                        onCheckedChange={(checked) => void togglePluginEnabled(plugin, checked)}
+                                        aria-label={t('admin.plugins.actions.toggle_enabled')}
+                                        data-testid={`plugin-enabled-${plugin.identifier}`}
+                                    />
                                 </div>
-
-                                <div className='flex items-center gap-2 px-4 pb-4'>
+                                {pendingCount > 0 ? (
                                     <Button
                                         size='sm'
                                         variant='outline'
-                                        className='flex-1'
-                                        onClick={() =>
-                                            router.push(`/admin/plugins/${encodeURIComponent(plugin.identifier)}`)
-                                        }
+                                        disabled={Boolean(runningMigrationsIds[plugin.identifier])}
+                                        onClick={() => void runPluginMigrations(plugin)}
+                                        data-testid={`plugin-run-migrations-${plugin.identifier}`}
                                     >
-                                        <Settings className='mr-1.5 h-3.5 w-3.5' />
-                                        {t('admin.plugins.actions.configure')}
+                                        {runningMigrationsIds[plugin.identifier] ? (
+                                            <Loader2 className='mr-1.5 h-3.5 w-3.5 animate-spin' />
+                                        ) : null}
+                                        {t('admin.plugins.actions.run_migrations')}
                                     </Button>
-                                    {needsUpdate ? (
-                                        <Button
-                                            size='sm'
-                                            disabled={busy || update?.can_download === false}
-                                            onClick={() => openUpdateDialog(plugin)}
-                                        >
-                                            {installingUpdateId === plugin.identifier ? (
-                                                <Loader2 className='h-3.5 w-3.5 animate-spin' />
-                                            ) : (
-                                                <Download className='h-3.5 w-3.5' />
-                                            )}
-                                        </Button>
-                                    ) : null}
+                                ) : null}
+                                {needsUpdate ? (
                                     <Button
                                         size='sm'
-                                        variant='ghost'
-                                        className='text-muted-foreground hover:text-destructive h-8 w-8 p-0'
-                                        onClick={() => requestUninstall(plugin)}
+                                        disabled={busy || update?.can_download === false}
+                                        onClick={() => openUpdateDialog(plugin)}
                                     >
-                                        <Trash2 className='h-3.5 w-3.5' />
+                                        {installingUpdateId === plugin.identifier ? (
+                                            <Loader2 className='mr-1.5 h-3.5 w-3.5 animate-spin' />
+                                        ) : (
+                                            <Download className='mr-1.5 h-3.5 w-3.5' />
+                                        )}
+                                        {t('admin.plugins.actions.update')}
                                     </Button>
-                                </div>
-                            </article>
+                                ) : null}
+                                <RowActionsMenu
+                                    items={[
+                                        {
+                                            label: t('admin.plugins.actions.configure'),
+                                            icon: Settings,
+                                            href: `/admin/plugins/${encodeURIComponent(plugin.identifier)}`,
+                                        },
+                                        {
+                                            label: t('ui.admin.plugins.site'),
+                                            icon: Globe,
+                                            hidden: !plugin.website,
+                                            onClick: () => window.open(plugin.website, '_blank', 'noopener'),
+                                        },
+                                        {
+                                            label: t('common.delete'),
+                                            icon: Trash2,
+                                            destructive: true,
+                                            separated: true,
+                                            onClick: () => requestUninstall(plugin),
+                                        },
+                                    ]}
+                                />
+                            </>
                         );
-                    })}
-                </div>
+                    }}
+                />
             )}
 
             <Sheet open={configDrawerOpen} onOpenChange={setConfigDrawerOpen} className='max-w-2xl'>
@@ -1078,34 +1232,33 @@ export default function PluginsPage() {
                         <div className='text-destructive py-8 text-center'>{configError}</div>
                     ) : pluginConfig ? (
                         <div className='space-y-6'>
-                            <div className='bg-secondary/20 space-y-6 rounded-xl p-6'>
-                                <div className='flex items-center justify-between border-b pb-4'>
-                                    <h3 className='text-lg font-semibold'>
+                            <div className='space-y-5'>
+                                <div className='border-border/60 flex items-center justify-between border-b pb-3'>
+                                    <h3 className='text-sm font-semibold'>
                                         {t('admin.plugins.drawers.config.settings_title')}
                                     </h3>
-                                    <Badge variant='outline' className='bg-primary/5 border-primary/20 text-primary'>
-                                        {configFields.length} fields
-                                    </Badge>
+                                    <span className='text-muted-foreground text-xs tabular-nums'>
+                                        {t('admin.plugins.drawers.config.field_count', {
+                                            count: String(configFields.length),
+                                        })}
+                                    </span>
                                 </div>
                                 {hasConfigSchema ? (
                                     <div className='space-y-5'>
                                         {configFields.map((field) => (
                                             <div key={field.name} className='space-y-2.5'>
                                                 <div className='flex items-center justify-between'>
-                                                    <label className='text-foreground/90 text-sm font-medium'>
+                                                    <label className='text-foreground text-sm font-medium'>
                                                         {field.display_name}
                                                     </label>
                                                     {field.required && (
-                                                        <Badge
-                                                            variant='secondary'
-                                                            className='text-[10px] font-bold tracking-wider uppercase'
-                                                        >
+                                                        <span className='text-muted-foreground text-xs'>
                                                             {t('admin.plugins.drawers.config.required')}
-                                                        </Badge>
+                                                        </span>
                                                     )}
                                                 </div>
                                                 {field.type === 'boolean' ? (
-                                                    <div className='bg-background/50 flex items-center gap-3 rounded-lg border p-3'>
+                                                    <div className='fp-surface-inset flex items-center gap-3 rounded-lg border p-3'>
                                                         <input
                                                             type='checkbox'
                                                             checked={pluginConfig.settings[field.name] === 'true'}
@@ -1155,10 +1308,9 @@ export default function PluginsPage() {
                                                                 )
                                                             }
                                                             placeholder={field.default}
-                                                            className='bg-background/50 border-input/50 focus:border-primary/50 focus:bg-background transition-all'
                                                         />
                                                         {field.description && (
-                                                            <p className='text-muted-foreground ml-1 text-[11px]'>
+                                                            <p className='text-muted-foreground text-xs'>
                                                                 {field.description}
                                                             </p>
                                                         )}
@@ -1168,8 +1320,6 @@ export default function PluginsPage() {
                                         ))}
                                         <div className='pt-2'>
                                             <Button
-                                                className='w-full'
-                                                size='lg'
                                                 onClick={saveAllSettings}
                                                 disabled={savingSetting}
                                                 data-fp-save-shortcut
@@ -1184,17 +1334,19 @@ export default function PluginsPage() {
                                         </div>
                                     </div>
                                 ) : (
-                                    <div className='text-muted-foreground bg-muted/20 rounded-xl border border-dashed py-12 text-center'>
-                                        <Settings className='mx-auto mb-3 h-10 w-10 opacity-20' />
-                                        <p className='font-medium'>{t('admin.plugins.drawers.config.no_schema')}</p>
-                                        <p className='text-muted-foreground/70 mt-1 text-xs'>
+                                    <div className='text-muted-foreground rounded-lg border border-dashed px-4 py-10 text-center text-sm'>
+                                        <Settings className='mx-auto mb-3 h-6 w-6 opacity-40' />
+                                        <p className='text-foreground font-medium'>
+                                            {t('admin.plugins.drawers.config.no_schema')}
+                                        </p>
+                                        <p className='text-muted-foreground mt-1 text-xs'>
                                             {t('admin.plugins.drawers.config.no_schema_desc')}
                                         </p>
                                     </div>
                                 )}
                             </div>
 
-                            <div className='border-border bg-muted/30 space-y-5 rounded-lg border p-6'>
+                            <div className='fp-surface-inset space-y-5 rounded-lg border p-6'>
                                 <div className='flex items-start justify-between gap-4'>
                                     <div className='space-y-1.5'>
                                         <h3 className='text-foreground text-base font-semibold'>
@@ -1257,7 +1409,7 @@ export default function PluginsPage() {
                                                                         {entry.hidden ? (
                                                                             <Badge
                                                                                 variant='secondary'
-                                                                                className='text-[10px]'
+                                                                                className='text-xs'
                                                                             >
                                                                                 {t(
                                                                                     'admin.plugins.drawers.config.visibility.hidden_badge',
@@ -1298,7 +1450,7 @@ export default function PluginsPage() {
                                 )}
                             </div>
 
-                            <div className='border-border bg-muted/30 space-y-5 rounded-lg border p-6'>
+                            <div className='fp-surface-inset space-y-5 rounded-lg border p-6'>
                                 <div className='space-y-1.5'>
                                     <h3 className='text-foreground text-base font-semibold'>
                                         {t('admin.plugins.drawers.config.spell_restrictions.title')}
@@ -1320,7 +1472,7 @@ export default function PluginsPage() {
                                                 setSpellSearchQuery(e.target.value);
                                                 setSpellPage(1);
                                             }}
-                                            className='bg-background/50 border-border text-foreground placeholder:text-muted-foreground focus:border-primary/50 focus:bg-background h-10 pl-10'
+                                            className='border-border text-foreground placeholder:text-muted-foreground focus:bg-background pl-9'
                                         />
                                         {spellsLoading && (
                                             <div className='absolute top-1/2 right-3 -translate-y-1/2 transform'>
@@ -1349,7 +1501,7 @@ export default function PluginsPage() {
                                                     )}
                                                 </Badge>
                                             </div>
-                                            <div className='bg-background/50 border-border flex flex-wrap gap-2 rounded-md border p-3'>
+                                            <div className='fp-surface-inset flex flex-wrap gap-2 rounded-md border p-3'>
                                                 {selectedSpellsDetails.map((spell) => (
                                                     <Badge
                                                         key={spell.id}
@@ -1406,6 +1558,9 @@ export default function PluginsPage() {
                                                         const isSelected = selectedSpellIds.has(spell.id);
                                                         return (
                                                             <div
+                                                                role='button'
+                                                                tabIndex={0}
+                                                                onKeyDown={activateOnKey}
                                                                 key={spell.id}
                                                                 className={`flex cursor-pointer items-start gap-3 p-3 transition-all ${
                                                                     isSelected
@@ -1447,7 +1602,7 @@ export default function PluginsPage() {
                                                                         {isSelected && (
                                                                             <Badge
                                                                                 variant='outline'
-                                                                                className='border-primary/40 text-primary bg-primary/10 px-1.5 py-0 text-[10px]'
+                                                                                className='border-primary/40 text-primary bg-primary/10 px-1.5 py-0 text-xs'
                                                                             >
                                                                                 {t(
                                                                                     'admin.plugins.drawers.config.spell_restrictions.selected_badge',
@@ -1546,7 +1701,7 @@ export default function PluginsPage() {
 
                                     <div className='pt-1'>
                                         <Button
-                                            className='bg-primary hover:bg-primary/90 h-10 w-full font-medium'
+                                            className='bg-primary hover:bg-primary/90 w-full font-medium'
                                             onClick={saveSpellRestrictions}
                                             disabled={savingSpellRestrictions}
                                             data-fp-save-shortcut
@@ -1587,11 +1742,26 @@ export default function PluginsPage() {
                             })}
                         </DialogDescription>
                     </DialogHeader>
+                    <label className='flex items-start gap-3 rounded-md border px-3 py-2 text-sm'>
+                        <Checkbox
+                            checked={cleanupOnUninstall}
+                            onCheckedChange={(checked) => setCleanupOnUninstall(checked === true)}
+                            data-testid='plugin-cleanup-uninstall'
+                        />
+                        <span>
+                            <span className='block font-medium'>
+                                {t('admin.plugins.dialogs.uninstall.cleanup_title')}
+                            </span>
+                            <span className='text-muted-foreground block text-xs'>
+                                {t('admin.plugins.dialogs.uninstall.cleanup_description')}
+                            </span>
+                        </span>
+                    </label>
                     <DialogFooter>
                         <Button variant='outline' onClick={() => setConfirmUninstallOpen(false)}>
                             {t('admin.plugins.actions.cancel')}
                         </Button>
-                        <Button variant='destructive' onClick={performUninstall}>
+                        <Button variant='destructive' onClick={performUninstall} data-testid='plugin-uninstall-confirm'>
                             {t('admin.plugins.actions.uninstall')}
                         </Button>
                     </DialogFooter>
@@ -1617,7 +1787,7 @@ export default function PluginsPage() {
                                 {t('admin.plugins.dialogs.install_url.url_description')}
                             </p>
                         </div>
-                        <div className='rounded-md border border-yellow-500/30 bg-yellow-500/10 p-3 text-sm text-yellow-700'>
+                        <div className='text-foreground fp-surface-inset rounded-md border p-3 text-sm [&_svg]:text-amber-500'>
                             <div className='mb-1 flex items-center gap-2 font-semibold'>
                                 <AlertTriangle className='h-4 w-4' />
                                 {t('admin.plugins.dialogs.install_url.security_warning_title')}
@@ -1643,7 +1813,7 @@ export default function PluginsPage() {
                         <DialogTitle>{t('admin.plugins.dialogs.upload.title')}</DialogTitle>
                         <DialogDescription>{pendingUploadFile?.name}</DialogDescription>
                     </DialogHeader>
-                    <p className='text-sm font-medium text-yellow-600'>{t('admin.plugins.dialogs.upload.warning')}</p>
+                    <p className='text-sm font-medium text-amber-600'>{t('admin.plugins.dialogs.upload.warning')}</p>
                     <DialogFooter>
                         <Button variant='outline' onClick={() => setConfirmUploadOpen(false)}>
                             {t('admin.plugins.actions.cancel')}
@@ -1668,7 +1838,7 @@ export default function PluginsPage() {
                         </DialogDescription>
                     </DialogHeader>
                     <div className='space-y-4'>
-                        <div className='rounded-2xl bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700 dark:text-emerald-400'>
+                        <div className='rounded-lg bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700 dark:text-emerald-400'>
                             <p className='font-medium'>{t('admin.plugins.dialogs.update.available')}</p>
                             <p className='mt-1'>
                                 {t('admin.plugins.dialogs.update.version_info', {
@@ -1677,10 +1847,10 @@ export default function PluginsPage() {
                                 })}
                             </p>
                         </div>
-                        <div className='rounded-2xl bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-400'>
+                        <div className='rounded-lg bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-400'>
                             <div className='mb-1 flex items-center gap-2 font-medium'>
                                 <AlertCircle className='h-4 w-4' />
-                                Note
+                                {t('ui.admin.plugins.note')}
                             </div>
                             <p>{t('admin.plugins.dialogs.update.backup_warning')}</p>
                         </div>
@@ -1696,6 +1866,8 @@ export default function PluginsPage() {
                     </DialogFooter>
                 </DialogContent>
             </Dialog>
+
+            <AdminPageTips page='plugins' />
 
             <WidgetRenderer widgets={getWidgets('admin-plugins', 'bottom-of-page')} />
         </div>

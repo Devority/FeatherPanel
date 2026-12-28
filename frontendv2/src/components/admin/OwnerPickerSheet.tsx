@@ -25,6 +25,7 @@ import { UserCircle, Search as SearchIcon, Plus } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { OwnerCreateForm } from '@/components/admin/OwnerCreateForm';
 import type { User } from '@/app/(app)/admin/servers/create/types';
+import { Sensitive } from '@/components/common/Sensitive';
 
 export interface OwnerPickerPaginationState {
     current_page: number;
@@ -85,7 +86,7 @@ export function OwnerPickerSheet({
             onPageChange={(page) => setOwnerPagination((p) => ({ ...p, current_page: page }))}
             showBrowseChrome={pickerMode === 'browse'}
             toolbar={
-                <div className='border-border/60 bg-muted/30 flex gap-1 rounded-xl border p-1'>
+                <div className='border-border/60 bg-muted/30 flex gap-1 rounded-lg border p-1'>
                     <button
                         type='button'
                         onClick={() => setPickerMode('browse')}
@@ -131,7 +132,7 @@ export function OwnerPickerSheet({
                         key={owner.id}
                         type='button'
                         onClick={() => onSelectOwner(owner)}
-                        className='border-border/50 hover:border-primary hover:bg-primary/5 w-full cursor-pointer rounded-xl border p-3 text-left transition-all'
+                        className='border-border/50 hover:border-primary hover:bg-primary/5 w-full cursor-pointer rounded-lg border p-3 text-left transition-all'
                     >
                         <div className='flex items-start gap-3'>
                             <div className='bg-primary/10 mt-0.5 rounded-lg p-2'>
@@ -139,7 +140,9 @@ export function OwnerPickerSheet({
                             </div>
                             <div className='min-w-0'>
                                 <div className='truncate font-semibold'>{owner.username}</div>
-                                <div className='text-muted-foreground truncate text-xs'>{owner.email}</div>
+                                <div className='text-muted-foreground truncate text-xs'>
+                                    <Sensitive>{owner.email}</Sensitive>
+                                </div>
                             </div>
                         </div>
                     </button>

@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import axios from 'axios';
@@ -23,9 +25,10 @@ import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Textarea } from '@/components/featherui/Textarea';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable, type ResourceBadge } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { ListPagination } from '@/components/featherui/ListPagination';
 import { Loader2, Plus, Trash2, RefreshCw, ShieldBan, Search } from 'lucide-react';
 import { toast } from 'sonner';
@@ -74,6 +77,7 @@ function formatWhen(iso: string | null): string {
 export default function BlockedIpsPage() {
     const { t } = useTranslation();
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [rows, setRows] = useState<BlockedIpRow[]>([]);
     const [page, setPage] = useState(1);
     const [totalPages, setTotalPages] = useState(1);
@@ -110,6 +114,7 @@ export default function BlockedIpsPage() {
             const effectiveSearch = opts?.search ?? debouncedSearch;
             const effectiveActiveOnly = opts?.activeOnly ?? activeOnly;
             setLoading(true);
+            setLoadError(null);
             try {
                 const res = await axios.get<{ success: boolean; data?: ListResponse; message?: string }>(
                     '/api/admin/blocked-ips',
@@ -128,10 +133,10 @@ export default function BlockedIpsPage() {
                     setTotalPages(tp);
                     setTotal(res.data.data.pagination.total_records);
                 } else {
-                    toast.error(getApiErrorMessageFromPayload(res.data, t, 'admin.blocked_ips.messages.load_failed'));
+                    setLoadError(getApiErrorMessageFromPayload(res.data, t, 'admin.blocked_ips.messages.load_failed'));
                 }
             } catch (error) {
-                toast.error(getApiErrorMessage(error, t, 'admin.blocked_ips.messages.load_failed'));
+                setLoadError(getApiErrorMessage(error, t, 'admin.blocked_ips.messages.load_failed'));
             } finally {
                 setLoading(false);
             }
@@ -269,24 +274,21 @@ export default function BlockedIpsPage() {
 
             {beforeListWidgets.length > 0 ? <WidgetRenderer widgets={beforeListWidgets} /> : null}
 
-            <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                <div className='group relative w-full flex-1'>
-                    <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                    <Input
-                        placeholder={t('admin.blocked_ips.search_placeholder')}
-                        value={searchInput}
-                        onChange={(e) => setSearchInput(e.target.value)}
-                        className='h-11 w-full pl-10'
-                    />
-                </div>
+            <AdminListToolbar
+                searchPlaceholder={t('admin.blocked_ips.search_placeholder')}
+                searchValue={searchInput}
+                onSearchChange={(value) => setSearchInput(value)}
+            >
                 <div className='flex shrink-0 items-center gap-2'>
                     <Switch id='active-only' checked={activeOnly} onCheckedChange={setActiveOnly} />
                     <Label htmlFor='active-only'>{t('admin.blocked_ips.active_only')}</Label>
                 </div>
-            </div>
+            </AdminListToolbar>
 
             {loading ? (
                 <TableSkeleton count={4} />
+            ) : loadError && rows.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void load()} />
             ) : isTrulyEmpty ? (
                 <EmptyState
                     icon={ShieldBan}
@@ -304,7 +306,7 @@ export default function BlockedIpsPage() {
                     <p className='text-muted-foreground text-sm'>
                         {t('admin.blocked_ips.list_summary', { total: String(total) })}
                     </p>
-                    <div className='space-y-3'>
+                    <ResourceTable className='lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)_auto]'>
                         {rows.map((row) => {
                             const badges: ResourceBadge[] = [
                                 {
@@ -312,7 +314,7 @@ export default function BlockedIpsPage() {
                                         ? t('admin.blocked_ips.status_active')
                                         : t('admin.blocked_ips.status_expired'),
                                     className: row.is_active
-                                        ? 'border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-300'
+                                        ? 'bg-red-500/10 border-red-500/25 text-red-700 dark:text-red-400'
                                         : 'border-border bg-muted text-muted-foreground',
                                 },
                                 {
@@ -330,7 +332,7 @@ export default function BlockedIpsPage() {
                                     key={row.id}
                                     icon={ShieldBan}
                                     title={row.ip}
-                                    titleClassName='font-mono'
+                                    titleClassName='font-mono break-all'
                                     subtitle={row.reason || t('admin.blocked_ips.no_reason')}
                                     description={t('admin.blocked_ips.added_at', {
                                         date: formatWhen(row.created_at),
@@ -341,7 +343,7 @@ export default function BlockedIpsPage() {
                                             type='button'
                                             variant='ghost'
                                             size='sm'
-                                            className='text-destructive hover:bg-destructive/10 hover:text-destructive'
+                                            className='hover:bg-destructive/10 hover:text-destructive'
                                             title={t('common.delete')}
                                             onClick={() => void handleDelete(row.id, row.ip)}
                                         >
@@ -351,12 +353,13 @@ export default function BlockedIpsPage() {
                                 />
                             );
                         })}
-                    </div>
+                    </ResourceTable>
                     <ListPagination page={page} totalPages={totalPages} disabled={loading} onPageChange={setPage} />
                 </div>
             )}
 
             {bottomWidgets.length > 0 ? <WidgetRenderer widgets={bottomWidgets} /> : null}
+            <AdminPageTips page='blocked-ips' />
         </div>
     );
 }

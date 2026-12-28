@@ -39,7 +39,9 @@ import SystemHealthCheck from '@/components/SystemHealthCheck';
 import PluginAssets from '@/components/common/PluginAssets';
 import ChunkLoadErrorHandler from '@/components/common/ChunkLoadErrorHandler';
 import { PwaInstaller } from '@/components/common/PwaInstaller';
+import ReauthDialog from '@/components/auth/ReauthDialog';
 import AnalyticsScript from '@/components/common/AnalyticsScript';
+import { ANALYTICS_CONSENT_COOKIE_NAME, DEVICE_ID_COOKIE_NAME, DEVICE_ID_STORAGE_KEY } from '@/lib/analytics-cookie';
 
 export async function generateViewport(): Promise<Viewport> {
     const cookieStore = await cookies();
@@ -50,6 +52,10 @@ export async function generateViewport(): Promise<Viewport> {
     const themeColor = boot.settings?.app_pwa_theme_color || '#000000';
 
     return {
+        width: 'device-width',
+        initialScale: 1,
+        // Lets the page draw under the notch / home bar; the shell pads itself with env(safe-area-inset-*).
+        viewportFit: 'cover',
         themeColor: [
             { media: '(prefers-color-scheme: light)', color: themeColor },
             { media: '(prefers-color-scheme: dark)', color: themeColor },
@@ -65,13 +71,13 @@ export async function generateMetadata(): Promise<Metadata> {
     );
     const settings = boot.settings;
 
-    const title = settings?.app_seo_title || settings?.app_name || 'FeatherPanel';
+    const title = settings?.app_seo_title || settings?.app_name || 'Panel';
     const description = settings?.app_seo_description || 'A powerful game server management panel.';
     const keywords = settings?.app_seo_keywords || 'game, server, management, panel, hosting';
     const logo = settings?.app_logo_dark || settings?.app_logo_white || '/assets/logo.png';
     const indexingEnabled = settings?.app_seo_indexing === 'true';
     const pwaEnabled = settings?.app_pwa_enabled === 'true';
-    const appName = settings?.app_name || 'FeatherPanel';
+    const appName = settings?.app_name || 'Panel';
 
     return {
         title: {
@@ -215,6 +221,16 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                   localStorage.setItem('motionLevel', motion);
                   document.documentElement.dataset.motion = motion;
 
+                  // Initialize layout density and UI scale (see ThemeContext).
+                  var savedDensity = localStorage.getItem('uiDensity');
+                  if (savedDensity === 'compact' || savedDensity === 'spacious') {
+                    document.documentElement.dataset.density = savedDensity;
+                  }
+                  var savedScale = localStorage.getItem('uiScale');
+                  if (savedScale === 'sm' || savedScale === 'lg' || savedScale === 'xl') {
+                    document.documentElement.dataset.uiScale = savedScale;
+                  }
+
                   // Initialize font preference for UI.
                   const savedFont = localStorage.getItem('fontFamily');
                   var fontStacks = ${APP_FONT_BOOT_STACKS_JSON};
@@ -234,18 +250,10 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                     document.cookie = '${ICON_LIBRARY_COOKIE_NAME}=' + encodeURIComponent(savedIconLibrary) + '; path=/; max-age=' + (365*24*60*60) + '; SameSite=Lax';
                   }
 
-                  // UI preference sync id (keeps theme/layout prefs aligned across tabs).
-                  var syncKey = 'fp:ui:pref:sync';
-                  var syncCookie = '_fp_ui_sid';
-                  var syncId = localStorage.getItem(syncKey);
-                  if (!syncId) {
-                    syncId = ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g, function(c){
-                      return (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16);
-                    }).replace(/-/g, '');
-                    localStorage.setItem(syncKey, syncId);
-                  }
-                  if (document.cookie.indexOf(syncCookie + '=') === -1) {
-                    document.cookie = syncCookie + '=' + syncId + '; path=/; max-age=' + (365*24*60*60) + '; SameSite=Lax';
+                  // The device ID only exists after the visitor accepted optional cookies; remove leftovers otherwise.
+                  if (!/(?:^|;\\s*)${ANALYTICS_CONSENT_COOKIE_NAME}=granted/.test(document.cookie)) {
+                    localStorage.removeItem('${DEVICE_ID_STORAGE_KEY}');
+                    document.cookie = '${DEVICE_ID_COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax';
                   }
                 } catch (e) {}
               })();
@@ -258,7 +266,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                 <SettingsProvider initialSettings={boot.settings} initialCore={boot.core}>
                     <ThemeProvider>
                         <PluginUiProvider>
-                            <TranslationProvider initialLocale={boot.locale} initialTranslations={boot.translations}>
+                            <TranslationProvider
+                                initialLocale={boot.locale}
+                                initialTranslations={boot.translations}
+                                initialTranslationsPartial={boot.translationsPartial}
+                            >
                                 <Suspense fallback={null}>
                                     <AnalyticsScript />
                                 </Suspense>
@@ -271,8 +283,16 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                                                     <ChunkLoadErrorHandler />
                                                     <SystemHealthCheck />
                                                     <PwaInstaller />
+                                                    <ReauthDialog />
                                                     <AppContent>{children}</AppContent>
-                                                    <Toaster richColors position='top-right' />
+                                                    {/* Below the floating top bar, not on top of its buttons. */}
+                                                    <Toaster
+                                                        richColors
+                                                        position='top-right'
+                                                        offset={{ top: '4.75rem', right: '1.5rem' }}
+                                                        mobileOffset={{ top: '4.25rem' }}
+                                                        toastOptions={{ classNames: { toast: 'fp-toast' } }}
+                                                    />
                                                 </FeatherPanelHost>
                                             </NotificationProvider>
                                         </SidebarPrefsBootstrap>

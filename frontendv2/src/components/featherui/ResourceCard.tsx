@@ -18,14 +18,67 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 import Link from 'next/link';
 import { cn } from '@/lib/utils';
 import { LucideIcon } from 'lucide-react';
-import { ReactNode, ComponentType } from 'react';
+import { ReactNode, ComponentType, createContext, useContext } from 'react';
+import { useTranslation } from '@/contexts/TranslationContext';
 import { OverflowText } from './OverflowText';
+import { COLOUR_TONE_DOT, COLOUR_TONE_TEXT, stripColourClasses, toneFromClasses } from '@/lib/status-tone';
+import { FallbackImg } from '@/components/ui/fallback-img';
 
 export interface ResourceBadge {
     label: string;
     className?: string;
     style?: React.CSSProperties;
     iconUrl?: string;
+}
+
+/** Set by ResourceTable: cards inside it render as table rows on desktop. */
+const ResourceTableContext = createContext(false);
+
+/**
+ * Wraps a list of ResourceCards so they read as one table on desktop (name, details and actions
+ * columns aligned across rows) and as separate cards on smaller screens.
+ */
+export function ResourceTable({
+    children,
+    className,
+    nameHeader,
+    detailsHeader,
+    actionsHeader,
+}: {
+    children: ReactNode;
+    className?: string;
+    nameHeader?: ReactNode;
+    detailsHeader?: ReactNode;
+    actionsHeader?: ReactNode;
+}) {
+    const { t } = useTranslation();
+    return (
+        <ResourceTableContext.Provider value={true}>
+            <div
+                role='table'
+                className={cn(
+                    'lg:fp-surface-solid space-y-2 lg:grid lg:grid-cols-[minmax(0,5fr)_minmax(0,6fr)_auto] lg:space-y-0 lg:divide-y lg:divide-[var(--fp-surface-border)] lg:overflow-hidden lg:rounded-lg lg:border',
+                    className,
+                )}
+            >
+                <div
+                    role='row'
+                    className='text-muted-foreground lg:bg-foreground/[0.02] hidden text-xs font-medium lg:col-span-3 lg:grid lg:grid-cols-subgrid'
+                >
+                    <div role='columnheader' className='px-4 py-2.5'>
+                        {nameHeader ?? t('common.name')}
+                    </div>
+                    <div role='columnheader' className='px-4 py-2.5'>
+                        {detailsHeader ?? t('common.details')}
+                    </div>
+                    <div role='columnheader' className='px-4 py-2.5 text-right'>
+                        {actionsHeader ?? t('common.actions')}
+                    </div>
+                </div>
+                {children}
+            </div>
+        </ResourceTableContext.Provider>
+    );
 }
 
 interface ResourceCardProps {
@@ -65,6 +118,10 @@ export function ResourceCard({
     titleClassName,
     layout = 'horizontal',
 }: ResourceCardProps) {
+    const inTable = useContext(ResourceTableContext);
+    // A tinted tile per row is noise; a status colour given for the tile moves to the icon instead.
+    const wrapperTone = toneFromClasses(iconWrapperClassName);
+    const wrapperToneText = wrapperTone ? COLOUR_TONE_TEXT[wrapperTone] : undefined;
     const renderBadges = () => {
         if (!badges) return null;
 
@@ -75,90 +132,191 @@ export function ResourceCard({
             badges[0] &&
             'label' in badges[0]
         ) {
-            return (badges as ResourceBadge[]).map((badge, i) => (
-                <span
-                    key={i}
-                    className={cn(
-                        'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium',
-                        badge.className || 'bg-secondary text-secondary-foreground border-transparent',
-                    )}
-                    style={badge.style}
-                >
-                    {badge.iconUrl && (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={badge.iconUrl} alt='' className='h-3.5 w-3.5 shrink-0 rounded-sm object-cover' />
-                    )}
-                    {badge.label}
-                </span>
-            ));
+            return (badges as ResourceBadge[]).map((badge, i) => {
+                const tone = toneFromClasses(badge.className);
+                if (tone) {
+                    // Coloured badges read as status: a dot carries the colour, the label stays in text ink.
+                    return (
+                        <span
+                            key={i}
+                            className='text-muted-foreground inline-flex items-center gap-1.5 text-xs font-medium'
+                        >
+                            {badge.iconUrl ? (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img
+                                    src={badge.iconUrl}
+                                    alt=''
+                                    className='h-3.5 w-3.5 shrink-0 rounded-sm object-cover'
+                                />
+                            ) : (
+                                <span
+                                    aria-hidden
+                                    className={cn('h-1.5 w-1.5 shrink-0 rounded-full', COLOUR_TONE_DOT[tone])}
+                                />
+                            )}
+                            {badge.label}
+                        </span>
+                    );
+                }
+                return (
+                    <span key={i} className='text-muted-foreground inline-flex items-center gap-1 text-xs font-medium'>
+                        <FallbackImg
+                            src={badge.iconUrl}
+                            className='h-3.5 w-3.5 shrink-0 rounded-sm object-cover'
+                            fallback={null}
+                        />
+                        {badge.label}
+                    </span>
+                );
+            });
         }
 
         return badges as ReactNode;
     };
 
+    if (inTable) {
+        const rowClassName = cn(
+            'group relative max-lg:fp-surface-solid max-lg:rounded-lg max-lg:border lg:col-span-3 lg:grid lg:grid-cols-subgrid lg:transition-colors lg:hover:bg-foreground/[0.025]',
+            (href || onClick) && 'cursor-pointer max-lg:fp-surface-interactive',
+            className,
+        );
+        const rowBody = (
+            <>
+                {highlightClassName ? (
+                    <div className={cn('absolute inset-0 z-0 transition-colors', highlightClassName)} />
+                ) : null}
+                <div
+                    role='row'
+                    className={cn(
+                        'relative z-10 flex flex-col gap-3 p-3.5 lg:col-span-3 lg:grid lg:grid-cols-subgrid lg:items-center lg:gap-0 lg:p-0',
+                        href && 'pointer-events-none [&_a]:pointer-events-auto [&_button]:pointer-events-auto',
+                    )}
+                >
+                    <div role='cell' className='flex min-w-0 items-center gap-3 lg:px-4 lg:py-3'>
+                        <div
+                            className={cn(
+                                'fp-icon-tile relative flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md',
+                                stripColourClasses(iconWrapperClassName),
+                            )}
+                        >
+                            <FallbackImg
+                                src={image}
+                                alt={title}
+                                className='h-full w-full object-cover'
+                                fallback={
+                                    <Icon
+                                        className={cn('text-muted-foreground h-4 w-4', wrapperToneText, iconClassName)}
+                                    />
+                                }
+                            />
+                        </div>
+                        <div className='min-w-0 flex-1'>
+                            <div
+                                className={cn(
+                                    'text-foreground min-w-0 text-sm font-semibold tracking-tight',
+                                    titleClassName,
+                                )}
+                            >
+                                {titleClassName?.includes('break-') ? title : <OverflowText>{title}</OverflowText>}
+                            </div>
+                            {subtitle ? (
+                                <div className='text-muted-foreground mt-0.5 min-w-0 truncate text-xs'>{subtitle}</div>
+                            ) : null}
+                        </div>
+                    </div>
+                    <div role='cell' className='flex min-w-0 flex-col gap-1.5 lg:px-4 lg:py-3'>
+                        {badges ? (
+                            <div className='flex flex-wrap items-center gap-x-3 gap-y-1'>{renderBadges()}</div>
+                        ) : null}
+                        {description ? <div className='min-w-0 text-sm [&_.mt-2]:mt-0'>{description}</div> : null}
+                    </div>
+                    <div
+                        role='cell'
+                        className={cn(
+                            'flex items-center justify-end gap-1 lg:px-4 lg:py-2',
+                            href && 'pointer-events-auto',
+                            actions
+                                ? 'max-lg:border-t max-lg:border-[var(--fp-surface-border)] max-lg:pt-2.5'
+                                : 'max-lg:hidden',
+                        )}
+                    >
+                        {actions}
+                    </div>
+                </div>
+            </>
+        );
+        if (href) {
+            return (
+                <div style={style} className={rowClassName}>
+                    <Link href={href} aria-label={title} className='absolute inset-0 z-[5]' onClick={onClick} />
+                    {rowBody}
+                </div>
+            );
+        }
+        return (
+            <div
+                style={style}
+                className={rowClassName}
+                onClick={onClick}
+                onKeyDown={
+                    onClick
+                        ? (e) => {
+                              if (e.key === 'Enter') onClick();
+                          }
+                        : undefined
+                }
+                tabIndex={onClick ? 0 : undefined}
+            >
+                {rowBody}
+            </div>
+        );
+    }
+
     const cardClassName = cn(
-        'group bg-card/30 border-border/10 hover:border-primary/30 hover:bg-accent/50 relative overflow-hidden rounded-3xl border backdrop-blur-sm transition-all duration-300',
-        (href || onClick) && 'cursor-pointer',
+        'group fp-surface-solid relative overflow-hidden rounded-lg border',
+        (href || onClick) && 'fp-surface-interactive cursor-pointer',
         className,
     );
 
     const cardBody = (
         <>
-            {image ? (
-                <div className='absolute inset-0 z-0 opacity-10 blur-sm transition-opacity group-hover:opacity-20'>
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={image} alt='' className='h-full w-full object-cover' />
-                </div>
-            ) : (
-                <div
-                    className={cn(
-                        'absolute inset-0 z-0 transition-colors',
-                        highlightClassName || 'bg-primary/5 group-hover:bg-primary/10',
-                    )}
-                />
-            )}
+            {highlightClassName ? (
+                <div className={cn('absolute inset-0 z-0 transition-colors', highlightClassName)} />
+            ) : null}
 
             <div
                 className={cn(
-                    'relative z-10 flex flex-col gap-6 p-6',
+                    'relative z-10 flex flex-col gap-3 p-3.5 sm:px-4 sm:py-3.5',
                     href && 'pointer-events-none [&_a]:pointer-events-auto [&_button]:pointer-events-auto',
                     layout === 'horizontal' ? 'md:flex-row md:items-center' : 'sm:flex-row sm:items-start',
                 )}
             >
                 <div
                     className={cn(
-                        'bg-primary/10 relative z-10 flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl transition-transform group-hover:scale-105',
-                        layout === 'horizontal' && 'group-hover:rotate-2',
-                        iconWrapperClassName,
+                        'fp-icon-tile relative z-10 flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-md',
+                        stripColourClasses(iconWrapperClassName),
                     )}
                 >
-                    {image ? (
-                        /* eslint-disable-next-line @next/next/no-img-element */
-                        <img src={image} alt={title} className='h-full w-full object-cover' />
-                    ) : (
-                        <Icon className={cn('text-primary h-8 w-8', iconClassName)} />
-                    )}
+                    <FallbackImg
+                        src={image}
+                        alt={title}
+                        className='h-full w-full object-cover'
+                        fallback={
+                            <Icon className={cn('text-muted-foreground h-4 w-4', wrapperToneText, iconClassName)} />
+                        }
+                    />
                 </div>
 
-                <div className='min-w-0 flex-1 space-y-2'>
-                    <div className='flex flex-wrap items-center gap-3'>
-                        <h3
-                            className={cn(
-                                'text-foreground group-hover:text-primary max-w-full min-w-0 text-xl font-bold tracking-tight transition-colors',
-                                titleClassName,
-                            )}
-                        >
-                            {titleClassName ? title : <OverflowText>{title}</OverflowText>}
+                <div className='min-w-0 flex-1 space-y-1.5'>
+                    <div className='flex flex-wrap items-center gap-2'>
+                        <h3 className={cn('text-foreground max-w-full min-w-0 text-sm font-semibold', titleClassName)}>
+                            {titleClassName?.includes('break-') ? title : <OverflowText>{title}</OverflowText>}
                         </h3>
                         {renderBadges()}
                     </div>
-                    {subtitle && (
-                        <div className='text-muted-foreground/60 group-hover:text-muted-foreground/80 -mt-1 text-sm font-medium transition-colors'>
-                            {subtitle}
-                        </div>
-                    )}
+                    {subtitle && <div className='text-muted-foreground -mt-0.5 text-[13px]'>{subtitle}</div>}
 
-                    {description && <div className='w-full min-w-0'>{description}</div>}
+                    {description && <div className='w-full min-w-0 wrap-anywhere'>{description}</div>}
                 </div>
 
                 {actions && (
@@ -185,11 +343,20 @@ export function ResourceCard({
         );
     }
 
+    // Use a div (not <button>) so action buttons inside the card stay valid HTML.
     if (onClick) {
         return (
-            <button type='button' onClick={onClick} style={style} className={cn(cardClassName, 'w-full text-left')}>
+            <div
+                style={style}
+                className={cn(cardClassName, 'w-full text-left')}
+                onClick={onClick}
+                onKeyDown={(e) => {
+                    if (e.key === 'Enter') onClick();
+                }}
+                tabIndex={0}
+            >
                 {cardBody}
-            </button>
+            </div>
         );
     }
 

@@ -61,6 +61,14 @@ function parseInstallerMeta(source) {
             flag: '--wings-install-only',
             description: 'Install FeatherWings only (no setup wizard)',
         },
+        {
+            flag: '--quilld-install-only',
+            description: 'Install FeatherQuilld only (no setup wizard)',
+        },
+        {
+            flag: '--system-cleanup',
+            description: 'Opt-in apt purge + autoremove after essentials (risky on production hosts)',
+        },
         { flag: '--dev', description: 'Use latest dev release images' },
         { flag: '--dev-branch BRANCH', description: 'Use dev images for a specific branch' },
         { flag: '--dev-sha SHA', description: 'Use dev images for a specific commit SHA' },
@@ -82,7 +90,7 @@ function parseInstallerMeta(source) {
                 { key: '3', label: 'CLI', description: 'Migration & server management helpers' },
                 { key: '4', label: 'SSL Certificates', description: "Let's Encrypt tools" },
                 { key: '5', label: 'Databases', description: 'Remote MySQL/MariaDB hosts' },
-                { key: '6', label: 'Proxmox VNC Agent', description: 'Install on Proxmox node' },
+                { key: '6', label: 'FeatherTail', description: 'Proxmox host agent (APT)' },
                 { key: '7', label: 'FeatherQuilld Daemon', description: 'WebHosting daemon' },
                 { key: '8', label: 'Configuration', description: 'Settings & preferences' },
             ],
@@ -104,13 +112,33 @@ function parseInstallerMeta(source) {
     const envAutomation = [
         {
             name: 'FP_COMPONENT',
-            description: 'Non-interactive target: panel | wings | …',
+            description: 'Non-interactive target: panel | wings | featherquilld | …',
             example: 'FP_COMPONENT=panel',
         },
         {
             name: 'FP_ACTION',
             description: 'Non-interactive action: install | update | uninstall | …',
             example: 'FP_ACTION=update',
+        },
+        {
+            name: 'FP_QUILLD_SKIP_CONFIGURE',
+            description: 'Skip FeatherQuilld configure wizard after install (panel step 2 handles join-data)',
+            example: 'FP_QUILLD_SKIP_CONFIGURE=true',
+        },
+        {
+            name: 'FP_TAIL_TOKEN',
+            description: 'Panel-issued FeatherTail api_token written to /etc/feathertail/feathertail.toml on install',
+            example: "FP_TAIL_TOKEN='…'",
+        },
+        {
+            name: 'FP_TAIL_SKIP_CONFIRM',
+            description: 'Skip interactive “are you on Proxmox?” prompt when host checks pass',
+            example: 'FP_TAIL_SKIP_CONFIRM=true',
+        },
+        {
+            name: 'FP_TAIL_BIND',
+            description: 'Optional FeatherTail API bind (default 0.0.0.0:8686 when writing config from panel)',
+            example: 'FP_TAIL_BIND=0.0.0.0:8686',
         },
     ];
 
@@ -159,7 +187,7 @@ sudo bash installer/install.bash --help
 ## What it does (high level)
 
 1. Validates OS / virt / existing install (unless skipped).
-2. Interactive main menu (Panel, Wings, CLI helpers, SSL, DBs, Proxmox VNC, Quilld, Configuration).
+2. Interactive main menu (Panel, Wings, CLI helpers, SSL, DBs, FeatherTail, Quilld, Configuration).
 3. For Panel (Docker mode): installs Docker, writes compose + \`.featherpanel.conf\`, pulls images, starts \`featherpanel_backend\` (+ mysql/redis as configured), installs reverse proxy / tunnel options, installs global \`featherpanel\` CLI.
 4. Logs to \`${meta.paths.install_log}\`. Failed installs may upload logs for support tickets.
 
@@ -183,6 +211,14 @@ sudo bash installer/install.bash --dev-branch develop --dev-sha abc1234
 sudo bash installer/install.bash --wings-install-only
 \`\`\`
 
+### FeatherQuilld-only (web node quick-setup)
+
+\`\`\`bash
+sudo bash installer/install.bash --quilld-install-only
+# or: sudo bash installer/install.bash featherquilld
+# or: curl -sSL https://get.featherpanel.com/installer.sh | env FP_COMPONENT=featherquilld FP_ACTION=install FP_QUILLD_SKIP_CONFIGURE=true bash
+\`\`\`
+
 ### Configuration manager only
 
 \`\`\`bash
@@ -200,7 +236,7 @@ sudo FP_COMPONENT=panel FP_ACTION=install bash installer/install.bash --dev-bran
 | --- | --- |
 ${meta.env_automation.map((e) => `| \`${e.name}\` | ${e.description} (e.g. \`${e.example}\`) |`).join('\n')}
 
-## After install — guide users
+## After install - guide users
 
 | Task | What to tell the user |
 | --- | --- |
@@ -227,14 +263,14 @@ ${meta.menus
     .map(
         (menu) =>
             `### ${menu.title}\n\n` +
-            menu.items.map((i) => `- **[${i.key}] ${i.label}** — ${i.description}`).join('\n'),
+            menu.items.map((i) => `- **[${i.key}] ${i.label}** - ${i.description}`).join('\n'),
     )
     .join('\n\n')}
 
 ## AI support tips
 
 - Prefer Docker mode for most users; source mode is advanced.
-- Never invent flags — use the table above.
+- Never invent flags - use the table above.
 - For install failures: ask for \`${meta.paths.install_log}\` and any paste URLs the installer printed.
 - Remote shell (sshx) is **only** when FeatherPanel staff request it in an active ticket (Admin → Settings → Support).
 - After install, \`featherpanel\` wraps \`docker exec … php cli\`.
@@ -270,7 +306,7 @@ function generatePage(meta) {
 
     const body = `${hero({
         title: 'Installer',
-        subtitle: `install.bash v${escapeHtml(meta.script_version)} — Docker-first Ubuntu/Debian installer, updates, Wings, SSL, and the global featherpanel CLI.`,
+        subtitle: `install.bash v${escapeHtml(meta.script_version)} - Docker-first Ubuntu/Debian installer, updates, Wings, SSL, and the global featherpanel CLI.`,
         badges: [`${meta.flags.length} flags`, 'root required'],
         formats: [
             { href: `${DOCS_BASE}/installer/guide.md`, label: 'guide.md' },

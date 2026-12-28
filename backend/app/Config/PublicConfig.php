@@ -59,6 +59,8 @@ class PublicConfig extends ConfigFactory
             // Optional global background image URL and a lock flag to force it for all users.
             ConfigInterface::APP_BACKGROUND_IMAGE_URL => '',
             ConfigInterface::APP_BACKGROUND_LOCK => 'false',
+            // Source code offer shown to every user (AGPL-3.0 section 13). Empty falls back to the upstream repository.
+            ConfigInterface::APP_SOURCE_CODE_URL => '',
             // Optional admin default/lock for panel language (locale).
             ConfigInterface::APP_LOCALE_DEFAULT => 'en',
             ConfigInterface::APP_LOCALE_LOCK => 'false',
@@ -109,6 +111,8 @@ class PublicConfig extends ConfigFactory
             ConfigInterface::APP_PWA_DESCRIPTION => '',
             ConfigInterface::APP_PWA_THEME_COLOR => '#000000',
             ConfigInterface::APP_PWA_BG_COLOR => '#ffffff',
+            ConfigInterface::APP_PWA_PUSH_ENABLED => 'false',
+            ConfigInterface::APP_PWA_VAPID_PUBLIC => '',
 
             // Social Media Links
             ConfigInterface::LINKEDIN_URL => '',
@@ -132,13 +136,6 @@ class PublicConfig extends ConfigFactory
             ConfigInterface::RECAPTCHA_V3_ACTION => 'submit',
             ConfigInterface::FRIENDLY_CAPTCHA_SITE_KEY => 'XXXX',
 
-            ConfigInterface::REFORGE_CAPTCHA_SITE_KEY => '',
-            ConfigInterface::REFORGE_CAPTCHA_WIDGET_TYPE => 'checkbox',
-            ConfigInterface::REFORGE_CAPTCHA_THEME => 'auto',
-            ConfigInterface::REFORGE_CAPTCHA_SIZE => 'normal',
-            ConfigInterface::REFORGE_CAPTCHA_LANG => '',
-            ConfigInterface::REFORGE_CAPTCHA_MIN_SCORE => '0.5',
-
             // Legal links
             ConfigInterface::LEGAL_TOS => '/tos',
             ConfigInterface::LEGAL_PRIVACY => '/privacy',
@@ -157,6 +154,10 @@ class PublicConfig extends ConfigFactory
             ConfigInterface::DISCORD_OAUTH_ENABLED => 'false',
             ConfigInterface::DISCORD_OAUTH_CLIENT_ID => 'XXXX',
 
+            // Google / GitHub single sign-on (only the enabled flags are public)
+            ConfigInterface::SSO_GOOGLE_ENABLED => 'false',
+            ConfigInterface::SSO_GITHUB_ENABLED => 'false',
+
             // OIDC (generic OpenID Connect SSO) settings
             // Only non-sensitive values are exposed here.
             ConfigInterface::OIDC_ENABLED => 'false',
@@ -167,7 +168,7 @@ class PublicConfig extends ConfigFactory
 
             // Servers related settings
             ConfigInterface::SERVER_ALLOW_EGG_CHANGE => 'false',
-            ConfigInterface::SERVER_ALLOW_STARTUP_CHANGE => 'true',
+            ConfigInterface::SERVER_ALLOW_STARTUP_CHANGE => 'false',
             ConfigInterface::SERVER_ALLOW_CUSTOM_DOCKER_IMAGE => 'false',
             ConfigInterface::SERVER_ALLOW_SUBUSERS => 'true',
             ConfigInterface::SERVER_ALLOW_SCHEDULES => 'true',
@@ -185,14 +186,28 @@ class PublicConfig extends ConfigFactory
             ConfigInterface::SERVER_ALLOW_USER_MADE_IMPORT => 'false',
             ConfigInterface::SERVER_ALLOW_USER_MADE_FASTDL => 'false',
             ConfigInterface::SERVER_ALLOW_USER_MADE_SUBDOMAINS => 'false',
+            ConfigInterface::SERVER_REQUIRE_SUBDOMAIN => 'false',
             ConfigInterface::SERVER_AUTO_START_ON_NODE_RECONNECT => 'true',
             ConfigInterface::SERVER_AUTO_START_STAGGER_SECONDS => '5',
             ConfigInterface::SERVER_AUTO_START_INITIAL_DELAY_SECONDS => '15',
             ConfigInterface::SERVER_ALLOW_USER_AUTO_START => 'false',
             ConfigInterface::SERVER_HIDE_IPS => 'false',
             ConfigInterface::FILE_TRASH_ENABLED => 'false',
+            ConfigInterface::NODE_VIEWER_ENABLED => 'true',
+            ConfigInterface::NODE_DAEMON_HEALTH_ENABLED => 'true',
+            ConfigInterface::NODE_DIAGNOSTICS_ENABLED => 'true',
+            ConfigInterface::NODE_SYSTEM_LOGS_ENABLED => 'true',
+            ConfigInterface::SERVER_DATABASE_BROWSER_ENABLED => 'true',
+            ConfigInterface::SERVER_FILE_HISTORY_ENABLED => 'true',
+            ConfigInterface::SERVER_FILE_COLLABORATION_ENABLED => 'true',
+            ConfigInterface::USER_NODE_VIEWER_ENABLED => 'true',
+            ConfigInterface::SERVER_COMMAND_SNIPPETS_ENABLED => 'true',
+            ConfigInterface::SERVER_CRASH_HISTORY_ENABLED => 'true',
+            ConfigInterface::TEAMS_ENABLED => 'true',
+            ConfigInterface::SERVER_GROUPS_ENABLED => 'true',
             ConfigInterface::FILE_TRASH_MAX_SIZE_MB => '512',
             ConfigInterface::FILE_TRASH_RETENTION_DAYS => '30',
+            ConfigInterface::SERVER_BANDWIDTH_ENABLED => 'true',
 
             // User related settings
             ConfigInterface::AVATAR_PROVIDER => 'gravatar',
@@ -211,6 +226,7 @@ class PublicConfig extends ConfigFactory
 
             // Chatbot related settings
             ConfigInterface::CHATBOT_ENABLED => 'false',
+            ConfigInterface::CHATBOT_EDITOR_HELPER_ENABLED => 'true',
             ConfigInterface::CHATBOT_AI_PROVIDER => 'basic',
             ConfigInterface::CHATBOT_TEMPERATURE => '0.7',
             ConfigInterface::CHATBOT_MAX_TOKENS => '2048',
@@ -218,13 +234,24 @@ class PublicConfig extends ConfigFactory
 
             // Status page settings
             ConfigInterface::STATUS_PAGE_ENABLED => 'false',
+            ConfigInterface::MAINTENANCE_MODE_ENABLED => 'false',
+            ConfigInterface::MAINTENANCE_MODE_MESSAGE => '',
             ConfigInterface::STATUS_PAGE_PUBLIC_ENABLED => 'true',
             ConfigInterface::STATUS_PAGE_ALLOW_IFRAME => 'false',
             ConfigInterface::STATUS_PAGE_SHOW_RAW_VALUES => 'false',
             ConfigInterface::STATUS_PAGE_SHOW_PLAYER_COUNT => 'false',
+            ConfigInterface::STATUS_PAGE_SHOW_WEB_NODES => 'true',
+            ConfigInterface::STATUS_PAGE_SHOW_VDS_NODES => 'true',
+            ConfigInterface::STATUS_PAGE_SHOW_INCIDENTS => 'true',
+            ConfigInterface::STATUS_PAGE_SHOW_MAP => 'true',
 
             // Knowledgebase settings
             ConfigInterface::KNOWLEDGEBASE_ENABLED => 'true',
+            ConfigInterface::MODULE_GAME_ENABLED => 'true',
+            ConfigInterface::MODULE_WEB_ENABLED => 'true',
+            ConfigInterface::MODULE_VDS_ENABLED => 'true',
+            ConfigInterface::SETUP_COMPLETED => 'false',
+            ConfigInterface::PTERODACTYL_IMPORTER_VISIBILITY => 'auto',
             ConfigInterface::KNOWLEDGEBASE_PUBLIC_ENABLED => 'true',
             ConfigInterface::KNOWLEDGEBASE_SHOW_CATEGORIES => 'true',
             ConfigInterface::KNOWLEDGEBASE_SHOW_ARTICLES => 'true',
@@ -262,6 +289,8 @@ class PublicConfig extends ConfigFactory
             ConfigInterface::AUTH_SHOW_QR_LOGIN => 'true',
             ConfigInterface::AUTH_SHOW_MARKETING_PANEL => 'true',
             ConfigInterface::AUTH_ASIDE_IMAGE_URL => '',
+            ConfigInterface::AUTH_TEMPLATE => 'split',
+            ConfigInterface::AUTH_VISUAL_PRESET => 'aurora',
             ConfigInterface::AUTH_FORM_DENSITY => 'compact',
             ConfigInterface::AUTH_SECONDARY_LAYOUT => 'chips',
             ConfigInterface::AUTH_SHOW_THEME_CUSTOMIZER => 'true',

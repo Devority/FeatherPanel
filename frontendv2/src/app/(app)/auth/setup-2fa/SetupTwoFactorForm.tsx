@@ -23,6 +23,7 @@ import QRCode from 'react-qr-code';
 import { ShieldCheck, ArrowRight, Clipboard } from 'lucide-react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { useSettings } from '@/contexts/SettingsContext';
+import { useSession } from '@/contexts/SessionContext';
 import { Captcha } from '@/components/Captcha';
 import axios from 'axios';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
@@ -33,6 +34,7 @@ import { AuthAlert, AuthLoadingState, AuthPage, AuthPageHeader, AuthPanel } from
 
 export default function SetupTwoFactorForm() {
     const router = useRouter();
+    const { refreshSession } = useSession();
     const { t } = useTranslation();
     const { settings } = useSettings();
     const { getWidgets, fetchWidgets } = usePluginWidgets('auth-setup-2fa');
@@ -138,6 +140,8 @@ export default function SetupTwoFactorForm() {
 
             if (response.data && response.data.success) {
                 setSuccess(t('common.success'));
+                // Refresh so a role that requires 2FA stops sending the user back here.
+                void refreshSession().catch(() => false);
                 setTimeout(() => {
                     router.push('/dashboard');
                 }, 1500);
@@ -194,14 +198,16 @@ export default function SetupTwoFactorForm() {
             <AuthPanel>
                 <WidgetRenderer widgets={getWidgets('auth-setup-2fa', 'auth-setup-2fa-before-form')} />
                 <form onSubmit={handleSubmit} className='space-y-5'>
-                    <div className='dark:bg-muted/20 border-border/50 flex justify-center rounded-2xl border bg-white p-5 shadow-sm'>
-                        <QRCode value={qrCodeUrl} size={188} level='M' />
+                    <div className='dark:bg-muted/20 border-border/50 flex justify-center rounded-lg border bg-white p-5'>
+                        <div className='rounded-lg bg-white p-3'>
+                            <QRCode value={qrCodeUrl} size={188} level='M' />
+                        </div>
                     </div>
 
                     <div className='space-y-3'>
                         <p className='text-muted-foreground text-center text-sm'>{t('auth.setup_2fa.manual_entry')}</p>
                         <div className='flex items-center gap-2'>
-                            <code className='bg-muted flex-1 rounded-xl px-4 py-3 text-center font-mono text-sm'>
+                            <code className='bg-muted flex-1 rounded-lg px-4 py-3 text-center font-mono text-sm'>
                                 {secret}
                             </code>
                             <Button
@@ -233,7 +239,7 @@ export default function SetupTwoFactorForm() {
                             maxLength={6}
                             autoComplete='one-time-code'
                             inputMode='numeric'
-                            className='text-center font-mono text-2xl tracking-widest'
+                            className='text-center font-mono text-2xl tracking-wide'
                         />
 
                         <Captcha

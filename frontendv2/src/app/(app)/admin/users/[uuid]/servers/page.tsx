@@ -24,7 +24,7 @@ import { cn } from '@/lib/utils';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable, type ResourceBadge } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
@@ -46,6 +46,8 @@ import {
     HardDrive,
     Network,
 } from 'lucide-react';
+import { Sensitive } from '@/components/common/Sensitive';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface UserServersPagination {
     current_page: number;
@@ -242,21 +244,24 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                     }
                 />
 
-                <div className='flex flex-col gap-4 sm:flex-row'>
+                <div className='flex flex-col gap-4 sm:flex-row sm:items-center'>
                     <div className='relative flex-1'>
                         <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
                         <Input
                             placeholder={t('admin.servers.search_placeholder', { defaultValue: 'Search servers...' })}
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
+                            variant='surface'
                             className='pl-9'
                         />
                     </div>
                     <Button
+                        aria-label={t('common.refresh')}
                         variant='outline'
                         size='icon'
                         onClick={() => fetchServers(pagination.current_page)}
                         disabled={loading}
+                        className='h-11 w-11'
                     >
                         <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} />
                     </Button>
@@ -267,31 +272,12 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                 ) : (
                     <>
                         {pagination.total_pages > 1 && (
-                            <div className='border-border bg-card/50 mb-4 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                                <Button
-                                    variant='outline'
-                                    size='sm'
-                                    disabled={!pagination.has_prev}
-                                    onClick={() => changePage(pagination.current_page - 1)}
-                                    className='gap-1.5'
-                                >
-                                    <ChevronLeft className='h-4 w-4' />
-                                    {t('common.previous')}
-                                </Button>
-                                <span className='text-sm font-medium'>
-                                    {pagination.current_page} / {pagination.total_pages}
-                                </span>
-                                <Button
-                                    variant='outline'
-                                    size='sm'
-                                    disabled={!pagination.has_next}
-                                    onClick={() => changePage(pagination.current_page + 1)}
-                                    className='gap-1.5'
-                                >
-                                    {t('common.next')}
-                                    <ChevronRight className='h-4 w-4' />
-                                </Button>
-                            </div>
+                            <ListPagination
+                                page={pagination.current_page}
+                                totalPages={pagination.total_pages}
+                                onPageChange={(nextPage) => changePage(nextPage)}
+                                className='mb-4'
+                            />
                         )}
                         {servers.length === 0 ? (
                             <EmptyState
@@ -302,7 +288,7 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                                 })}
                             />
                         ) : (
-                            <div className='grid grid-cols-1 gap-4'>
+                            <ResourceTable>
                                 {servers.map((server) => {
                                     const badges: ResourceBadge[] = [
                                         {
@@ -375,7 +361,7 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                                         />
                                     );
                                 })}
-                            </div>
+                            </ResourceTable>
                         )}
 
                         {pagination.total_pages > 1 && (
@@ -389,6 +375,7 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                                 </p>
                                 <div className='flex items-center gap-2'>
                                     <Button
+                                        aria-label={t('common.previousPage')}
                                         variant='outline'
                                         size='icon'
                                         disabled={!pagination.has_prev}
@@ -400,6 +387,7 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                                         {pagination.current_page} / {pagination.total_pages}
                                     </span>
                                     <Button
+                                        aria-label={t('common.nextPage')}
                                         variant='outline'
                                         size='icon'
                                         disabled={!pagination.has_next}
@@ -413,7 +401,7 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
 
                         <div className='mt-8'>
                             <div className='mb-4 flex items-center justify-between'>
-                                <h3 className='text-lg font-semibold'>
+                                <h3 className='text-base font-semibold'>
                                     {t('admin.users.servers.vdsTitle', { defaultValue: 'Owned VDS' })}
                                 </h3>
                                 <Button variant='outline' size='sm' onClick={() => router.push('/admin/vm-instances')}>
@@ -430,7 +418,7 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                                     })}
                                 />
                             ) : (
-                                <div className='grid grid-cols-1 gap-4'>
+                                <ResourceTable>
                                     {vms.map((vm) => {
                                         const vmBadges: ResourceBadge[] = [
                                             {
@@ -470,7 +458,13 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                                                         </Badge>
                                                         <div className='text-muted-foreground flex items-center gap-1.5 text-xs'>
                                                             <Network className='h-3.5 w-3.5' />
-                                                            <span>{vm.ip_address || '-'}</span>
+                                                            <span>
+                                                                {vm.ip_address ? (
+                                                                    <Sensitive>{vm.ip_address}</Sensitive>
+                                                                ) : (
+                                                                    '-'
+                                                                )}
+                                                            </span>
                                                         </div>
                                                     </div>
                                                 }
@@ -503,7 +497,7 @@ export default function UserServersPage({ params }: { params: Promise<{ uuid: st
                                             />
                                         );
                                     })}
-                                </div>
+                                </ResourceTable>
                             )}
                         </div>
                     </>

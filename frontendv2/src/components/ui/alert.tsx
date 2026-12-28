@@ -24,12 +24,12 @@ const Alert = React.forwardRef<
         ref={ref}
         role='alert'
         className={cn(
-            '[&>svg]:text-foreground relative w-full rounded-xl border p-4 [&>svg]:absolute [&>svg]:top-4 [&>svg]:left-4 [&>svg+div]:translate-y-[-3px] [&>svg~*]:pl-7',
-            variant === 'default' && 'bg-background text-foreground',
+            'relative w-full rounded-lg border px-3.5 py-3 text-sm [&>svg]:absolute [&>svg]:top-3.5 [&>svg]:left-3.5 [&>svg]:h-4 [&>svg]:w-4 [&>svg~*]:pl-6',
+            variant === 'default' && 'border-border text-foreground [&>svg]:text-muted-foreground',
             variant === 'destructive' &&
-                'border-destructive/50 text-destructive dark:border-destructive [&>svg]:text-destructive bg-destructive/10',
+                'text-foreground border-red-500/30 [&_h5]:text-red-600 dark:[&_h5]:text-red-400 [&>svg]:text-red-600 dark:[&>svg]:text-red-400',
             variant === 'warning' &&
-                'border-warning/50 text-warning dark:border-warning [&>svg]:text-warning bg-warning/10',
+                'text-foreground border-amber-500/30 [&_h5]:text-amber-700 dark:[&_h5]:text-amber-400 [&>svg]:text-amber-600 dark:[&>svg]:text-amber-400',
             className,
         )}
         {...props}
@@ -39,14 +39,14 @@ Alert.displayName = 'Alert';
 
 const AlertTitle = React.forwardRef<HTMLParagraphElement, React.HTMLAttributes<HTMLHeadingElement>>(
     ({ className, ...props }, ref) => (
-        <h5 ref={ref} className={cn('mb-1 leading-none font-medium tracking-tight', className)} {...props} />
+        <h5 ref={ref} className={cn('mb-1 leading-5 font-medium', className)} {...props} />
     ),
 );
 AlertTitle.displayName = 'AlertTitle';
 
 const AlertDescription = React.forwardRef<HTMLParagraphElement, React.HTMLAttributes<HTMLParagraphElement>>(
     ({ className, ...props }, ref) => (
-        <div ref={ref} className={cn('text-sm opacity-90 [&_p]:leading-relaxed', className)} {...props} />
+        <div ref={ref} className={cn('text-muted-foreground text-sm [&_p]:leading-relaxed', className)} {...props} />
     ),
 );
 AlertDescription.displayName = 'AlertDescription';

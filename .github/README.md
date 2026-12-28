@@ -54,8 +54,11 @@ This branch ships experimental features that may be unstable, incomplete, or uns
 <td valign="top">
 
 - [Installation guides](https://docs.mythical.systems/docs)
+- [FeatherPanel on Linux VMs](../deploy/oci/README.md)
+- [Install FeatherCLI](../cli/README.md)
 - [Configuration](https://docs.mythical.systems/docs)
 - [Releases](https://github.com/mythicalltd/featherpanel/releases)
+- [Changelog](https://github.com/mythicalltd/featherpanel/blob/develop/CHANGELOG.md)
 
 </td>
 <td valign="top">
@@ -162,7 +165,7 @@ Examples for crawlers: `…/pages/all.json`, `…/cli/all.json`, `…/cli/usage.
 
 <br />
 
-Hand-authored inputs live in `frontendv2/icanhas/` (plugin Markdown, auth guides, assets, schemas). One command — `pnpm export:docs` — builds the **entire** `public/icanhasfeatherpanel/` tree (widgets, pages, permissions, events, API + OpenAPI, CLI, settings, installer, plugins/auth indexes, RAG). That output is gitignored and produced at ship time for **both** GitHub Pages (`pnpm build:public-docs`) and Docker/panel images (host `export:docs` then `frontendv2` image build, or `pnpm build:with-docs` / `make frontend`).
+Hand-authored inputs live in `frontendv2/icanhas/` (plugin Markdown, auth guides, assets, schemas). One command - `pnpm export:docs` - builds the **entire** `public/icanhasfeatherpanel/` tree (widgets, pages, permissions, events, API + OpenAPI, CLI, settings, installer, plugins/auth indexes, RAG). That output is gitignored and produced at ship time for **both** GitHub Pages (`pnpm build:public-docs`) and Docker/panel images (host `export:docs` then `frontendv2` image build, or `pnpm build:with-docs` / `make frontend`).
 
 ```bash
 # 1. Generate OpenAPI from PHP controller annotations
@@ -235,7 +238,7 @@ Optional environment variables for `build:public-docs`:
 </tr>
 <tr>
 <td><a href="workflows/docker-oci-release.yml">docker-oci-release.yml</a></td>
-<td>OCI release artifacts</td>
+<td>OCI dev and stable images on amd64, ARM64, x86 (32-bit), and ARMv7</td>
 </tr>
 <tr>
 <td><a href="workflows/codeql.yml">codeql.yml</a></td>
@@ -253,20 +256,21 @@ Optional environment variables for `build:public-docs`:
 
 <!-- COUNT-STATS:START -->
 
-_Last updated: 2026-10-10T10:56:03.507Z_
+_Last updated: 2026-12-19T16:57:01.496Z_
 
 | Extension | Files | Lines |
 | --- | ---: | ---: |
-| `.php` | 743 | 188,549 |
-| `.tsx` | 580 | 169,239 |
-| `.ts` | 195 | 24,660 |
-| `.json` | 19 | 16,057 |
-| `.yaml` | 5 | 7,755 |
-| `.sql` | 211 | 3,428 |
-| `.rs` | 16 | 3,363 |
-| `.yml` | 26 | 2,909 |
-| `.css` | 6 | 657 |
-| **Total** | 1,801 | 416,617 |
+| `.php` | 1,517 | 295,597 |
+| `.tsx` | 867 | 246,501 |
+| `.ts` | 326 | 50,788 |
+| `.json` | 34 | 33,985 |
+| `.cs` | 175 | 31,748 |
+| `.yaml` | 11 | 9,138 |
+| `.sql` | 291 | 7,360 |
+| `.css` | 8 | 6,509 |
+| `.rs` | 33 | 5,371 |
+| `.yml` | 34 | 4,048 |
+| **Total** | 3,296 | 691,045 |
 
 <!-- COUNT-STATS:END -->
 

@@ -22,10 +22,11 @@ use App\Chat\Node;
 use App\Chat\Server;
 use App\Chat\ServerActivity;
 use App\Services\Wings\Wings;
-use App\Helpers\ServerGateway;
 use App\Helpers\WingsUrlHelper;
+use App\Helpers\ScheduleTaskPermissions;
 use App\Plugins\Events\Events\ServerEvent;
 use App\Services\Server\LifecycleHookPowerGate;
+use App\Helpers\ServerSubdomainRequirementHelper;
 use App\Services\Server\LifecycleHookExecutorService;
 
 /**
@@ -108,10 +109,22 @@ class ServerPowerActionTool implements ToolInterface
         }
 
         // Verify user has access
-        if (!ServerGateway::canUserAccessServer($user['uuid'], $server['uuid'])) {
+        if (!ToolServerAccess::allowed($user, $server, ...ScheduleTaskPermissions::required($action))) {
             return [
                 'success' => false,
                 'error' => 'Access denied to server',
+                'action_type' => 'server_power',
+            ];
+        }
+
+        if (
+            in_array($action, ['start', 'restart'], true)
+            && ServerSubdomainRequirementHelper::shouldEnforce($user, (int) $server['id'])
+        ) {
+            return [
+                'success' => false,
+                'error' => 'A subdomain is required before you can start this server. Create one under Network → Subdomains.',
+                'error_code' => 'SUBDOMAIN_REQUIRED',
                 'action_type' => 'server_power',
             ];
         }

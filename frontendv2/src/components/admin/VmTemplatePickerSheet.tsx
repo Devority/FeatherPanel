@@ -184,7 +184,7 @@ export function VmTemplatePickerSheet({
             onSearchChange={setSearch}
             showBrowseChrome={mode === 'browse'}
             toolbar={
-                <div className='border-border/60 bg-muted/30 flex gap-1 rounded-xl border p-1'>
+                <div className='border-border/60 bg-muted/30 flex gap-1 rounded-lg border p-1'>
                     <button
                         type='button'
                         onClick={() => setMode('browse')}
@@ -196,7 +196,7 @@ export function VmTemplatePickerSheet({
                         )}
                     >
                         <SearchIcon className='h-4 w-4' />
-                        Existing
+                        {t('ui.components.admin.vmTemplatePickerSheet.existing')}
                     </button>
                     <button
                         type='button'
@@ -209,7 +209,7 @@ export function VmTemplatePickerSheet({
                         )}
                     >
                         <Plus className='h-4 w-4' />
-                        Create new
+                        {t('ui.components.admin.vmTemplatePickerSheet.createNew')}
                     </button>
                 </div>
             }
@@ -233,7 +233,8 @@ export function VmTemplatePickerSheet({
                                 <option value=''>{t('admin.vdsNodes.templates.select_vm_placeholder')}</option>
                                 {proxmoxVms.map((vm) => (
                                     <option key={vm.vmid} value={vm.vmid}>
-                                        {vm.name} (VMID {vm.vmid}){vm.template ? ' Template' : ''}
+                                        {vm.name} (VMID {vm.vmid})
+                                        {vm.template ? t('ui.components.admin.vmTemplatePickerSheet.template') : ''}
                                     </option>
                                 ))}
                             </Select>
@@ -265,7 +266,7 @@ export function VmTemplatePickerSheet({
                             <AlertTitle className='text-xs'>
                                 {t('admin.vdsNodes.templates.security_recommendation')}
                             </AlertTitle>
-                            <AlertDescription className='text-[10px] leading-tight'>
+                            <AlertDescription className='text-xs leading-tight'>
                                 {t('admin.vdsNodes.templates.lxc_security_warning')}
                             </AlertDescription>
                         </Alert>
@@ -311,7 +312,7 @@ export function VmTemplatePickerSheet({
                             onOpenChange(false);
                         }}
                         className={cn(
-                            'w-full rounded-xl border p-3 text-left transition-all',
+                            'w-full rounded-lg border p-3 text-left transition-all',
                             selectedTemplateId === tpl.id
                                 ? 'border-primary bg-primary/5'
                                 : 'border-border/50 hover:border-primary hover:bg-primary/5',
@@ -328,7 +329,8 @@ export function VmTemplatePickerSheet({
                             <div>
                                 <div className='font-semibold'>{tpl.name}</div>
                                 <div className='text-muted-foreground font-mono text-xs'>
-                                    VMID {tpl.template_file ?? '-'} · {tpl.guest_type === 'lxc' ? 'LXC' : 'QEMU/KVM'}
+                                    {t('ui.components.admin.vmTemplatePickerSheet.vMID')} {tpl.template_file ?? '-'} ·{' '}
+                                    {tpl.guest_type === 'lxc' ? 'LXC' : 'QEMU/KVM'}
                                 </div>
                             </div>
                         </div>

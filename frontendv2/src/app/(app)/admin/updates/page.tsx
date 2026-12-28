@@ -15,10 +15,28 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowUpCircle, CheckCircle2, Download, Loader2, Package, RefreshCw, Search, Server } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState, type ComponentType } from 'react';
+import {
+    ArrowRight,
+    ArrowUpCircle,
+    DatabaseBackup,
+    Download,
+    FileText,
+    Globe,
+    ListChecks,
+    Loader2,
+    Package,
+    RefreshCw,
+    Search,
+    Server,
+    ShieldCheck,
+} from 'lucide-react';
+import { DataTable, StatusDot, TableIdentity, type DataTableColumn } from '@/components/featherui/DataTable';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import { useRouter } from 'next/navigation';
 import { useTranslation } from '@/contexts/TranslationContext';
+import { useSettings } from '@/contexts/SettingsContext';
+import { isModuleEnabled } from '@/lib/modules';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
@@ -27,8 +45,7 @@ import { EmptyState } from '@/components/featherui/EmptyState';
 import { Checkbox } from '@/components/ui/checkbox';
 import { ReleaseNotesPanel } from '@/components/admin/ReleaseNotesPanel';
 import { useAdminDashboard } from '@/hooks/useAdminDashboard';
-import { adminSettingsApi } from '@/lib/admin-settings-api';
-import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import { getApiErrorMessage } from '@/lib/api-errors';
 import { cn } from '@/lib/utils';
 import axios from 'axios';
 import { toast } from 'sonner';
@@ -45,6 +62,10 @@ import {
     resolveInstallVersion,
     storeLatestVersion,
 } from '@/app/(app)/admin/feathercloud/products/_shared';
+import { Sensitive } from '@/components/common/Sensitive';
+import { PanelUpdateDialog, PanelUpdateProgress } from '@/components/admin/PanelUpdater';
+import type { DockerUpdateJob } from '@/lib/admin-settings-api';
+import { formatApiDate } from '@/lib/dateUtils';
 
 interface NodeRow {
     id: number;
@@ -97,10 +118,16 @@ export default function AdminUpdatesPage() {
     const { t } = useTranslation();
     const router = useRouter();
     const { data: dashboardData, refresh: refreshDashboard } = useAdminDashboard();
+    const { settings } = useSettings();
+    const webEnabled = isModuleEnabled(settings, 'web');
 
     const [nodes, setNodes] = useState<NodeRow[]>([]);
     const [nodesLoading, setNodesLoading] = useState(true);
     const [nodeVersions, setNodeVersions] = useState<Record<number, NodeVersionInfo>>({});
+
+    const [webNodes, setWebNodes] = useState<NodeRow[]>([]);
+    const [webNodesLoading, setWebNodesLoading] = useState(true);
+    const [webNodeVersions, setWebNodeVersions] = useState<Record<number, NodeVersionInfo>>({});
 
     const [plugins, setPlugins] = useState<PluginRow[]>([]);
     const [pluginsLoading, setPluginsLoading] = useState(true);
@@ -110,12 +137,13 @@ export default function AdminUpdatesPage() {
     const [search, setSearch] = useState('');
     const [pluginFilter, setPluginFilter] = useState<'updates' | 'all'>('updates');
     const [nodeFilter, setNodeFilter] = useState<'updates' | 'all'>('updates');
+    const [webNodeFilter, setWebNodeFilter] = useState<'updates' | 'all'>('updates');
 
     const [selectedNodes, setSelectedNodes] = useState<Set<number>>(new Set());
+    const [selectedWebNodes, setSelectedWebNodes] = useState<Set<number>>(new Set());
     const [selectedPlugins, setSelectedPlugins] = useState<Set<string>>(new Set());
 
     const [isChecking, setIsChecking] = useState(false);
-    const [isUpdatingPanel, setIsUpdatingPanel] = useState(false);
     const [updatingPluginId, setUpdatingPluginId] = useState<string | null>(null);
     const [isBulkUpdating, setIsBulkUpdating] = useState(false);
 
@@ -133,6 +161,24 @@ export default function AdminUpdatesPage() {
             setNodesLoading(false);
         }
     }, [t]);
+
+    const fetchWebNodes = useCallback(async () => {
+        if (!webEnabled) {
+            setWebNodes([]);
+            setWebNodesLoading(false);
+            return;
+        }
+        setWebNodesLoading(true);
+        try {
+            const response = await axios.get('/api/admin/web-nodes?limit=100');
+            setWebNodes(response.data?.data?.web_nodes || []);
+        } catch (error) {
+            toast.error(getApiErrorMessage(error, t, 'admin_updates.featherquilld.failed'));
+            setWebNodes([]);
+        } finally {
+            setWebNodesLoading(false);
+        }
+    }, [t, webEnabled]);
 
     const fetchPlugins = useCallback(async (opts?: { silent?: boolean }): Promise<PluginRow[]> => {
         if (!opts?.silent) setPluginsLoading(true);
@@ -179,6 +225,31 @@ export default function AdminUpdatesPage() {
             }));
         } catch {
             setNodeVersions((prev) => ({
+                ...prev,
+                [id]: { ...prev[id], loading: false, error: 'Failed' },
+            }));
+        }
+    }, []);
+
+    const checkWebNodeVersion = useCallback(async (id: number) => {
+        setWebNodeVersions((prev) => ({
+            ...prev,
+            [id]: { ...prev[id], loading: true, error: undefined },
+        }));
+        try {
+            const response = await axios.get(`/api/admin/web-nodes/${id}/version-status`);
+            const data = response.data?.data || {};
+            setWebNodeVersions((prev) => ({
+                ...prev,
+                [id]: {
+                    current_version: data.current_version,
+                    latest_version: data.latest_version ?? undefined,
+                    update_available: Boolean(data.update_available),
+                    loading: false,
+                },
+            }));
+        } catch {
+            setWebNodeVersions((prev) => ({
                 ...prev,
                 [id]: { ...prev[id], loading: false, error: 'Failed' },
             }));
@@ -237,17 +308,27 @@ export default function AdminUpdatesPage() {
     const checkAll = useCallback(async () => {
         setIsChecking(true);
         setSelectedNodes(new Set());
+        setSelectedWebNodes(new Set());
         setSelectedPlugins(new Set());
         try {
             await Promise.all([
                 ...nodes.map((node) => checkNodeVersion(node.id)),
+                ...webNodes.map((node) => checkWebNodeVersion(node.id)),
                 checkPluginUpdatesFromStore(plugins),
                 refreshDashboard(),
             ]);
         } finally {
             setIsChecking(false);
         }
-    }, [nodes, plugins, checkNodeVersion, checkPluginUpdatesFromStore, refreshDashboard]);
+    }, [
+        nodes,
+        webNodes,
+        plugins,
+        checkNodeVersion,
+        checkWebNodeVersion,
+        checkPluginUpdatesFromStore,
+        refreshDashboard,
+    ]);
 
     useEffect(() => {
         void fetchNodes();
@@ -255,10 +336,14 @@ export default function AdminUpdatesPage() {
     }, [fetchNodes, fetchPlugins]);
 
     useEffect(() => {
-        if (nodesLoading || pluginsLoading) return;
+        void fetchWebNodes();
+    }, [fetchWebNodes]);
+
+    useEffect(() => {
+        if (nodesLoading || webNodesLoading || pluginsLoading) return;
         void checkAll();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [nodesLoading, pluginsLoading, nodes.length, plugins.length]);
+    }, [nodesLoading, webNodesLoading, pluginsLoading, nodes.length, webNodes.length, plugins.length]);
 
     const pluginUpdateCount = useMemo(
         () => Object.values(pluginUpdates).filter((u) => u.update_available).length,
@@ -267,6 +352,10 @@ export default function AdminUpdatesPage() {
     const nodeUpdateCount = useMemo(
         () => Object.values(nodeVersions).filter((v) => v.update_available).length,
         [nodeVersions],
+    );
+    const webNodeUpdateCount = useMemo(
+        () => Object.values(webNodeVersions).filter((v) => v.update_available).length,
+        [webNodeVersions],
     );
 
     const filteredPlugins = useMemo(() => {
@@ -288,6 +377,16 @@ export default function AdminUpdatesPage() {
             return `${node.name} ${node.fqdn}`.toLowerCase().includes(q);
         });
     }, [nodes, nodeVersions, nodeFilter, search]);
+
+    const filteredWebNodes = useMemo(() => {
+        const q = search.trim().toLowerCase();
+        return webNodes.filter((node) => {
+            const version = webNodeVersions[node.id];
+            if (webNodeFilter === 'updates' && !version?.update_available) return false;
+            if (!q) return true;
+            return `${node.name} ${node.fqdn}`.toLowerCase().includes(q);
+        });
+    }, [webNodes, webNodeVersions, webNodeFilter, search]);
 
     const selectablePluginIds = useMemo(
         () =>
@@ -312,22 +411,15 @@ export default function AdminUpdatesPage() {
         [filteredNodes, nodeVersions],
     );
 
-    const handleUpdatePanel = async () => {
-        if (isUpdatingPanel) return;
-        setIsUpdatingPanel(true);
-        try {
-            const response = await adminSettingsApi.triggerDockerUpdate();
-            if (response.success) {
-                toast.success(t('admin_updates.messages.update_started'));
-            } else {
-                toast.error(getApiErrorMessageFromPayload(response, t, 'admin_updates.messages.update_failed'));
-            }
-        } catch (error) {
-            toast.error(getApiErrorMessage(error, t, 'admin_updates.messages.update_failed'));
-        } finally {
-            setIsUpdatingPanel(false);
-        }
-    };
+    const selectableWebNodeIds = useMemo(
+        () => filteredWebNodes.filter((n) => webNodeVersions[n.id]?.update_available).map((n) => n.id),
+        [filteredWebNodes, webNodeVersions],
+    );
+
+    const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+    const [startedJob, setStartedJob] = useState<{ job: DockerUpdateJob | null; at: number }>({ job: null, at: 0 });
+
+    const handleUpdatePanel = () => setUpdateDialogOpen(true);
 
     const updateOnePlugin = async (identifier: string) => {
         const plugin = plugins.find((p) => p.identifier === identifier);
@@ -362,7 +454,7 @@ export default function AdminUpdatesPage() {
     };
 
     const handleBulkUpdate = async () => {
-        if (selectedNodes.size === 0 && selectedPlugins.size === 0) return;
+        if (selectedNodes.size === 0 && selectedWebNodes.size === 0 && selectedPlugins.size === 0) return;
         setIsBulkUpdating(true);
         const toastId = toast.loading(t('admin_updates.messages.bulk_starting'));
 
@@ -374,6 +466,13 @@ export default function AdminUpdatesPage() {
                 nodeIds.map((id) => axios.post(`/api/admin/nodes/${id}/self-update`, { source: 'github' })),
             );
             fail += nodeResults.filter((r) => r.status === 'rejected').length;
+
+            const webNodeResults = await Promise.allSettled(
+                [...selectedWebNodes].map((id) =>
+                    axios.post(`/api/admin/web-nodes/${id}/self-update`, { source: 'github' }),
+                ),
+            );
+            fail += webNodeResults.filter((r) => r.status === 'rejected').length;
 
             for (const identifier of selectedPlugins) {
                 try {
@@ -403,10 +502,12 @@ export default function AdminUpdatesPage() {
             }
 
             setSelectedNodes(new Set());
+            setSelectedWebNodes(new Set());
             setSelectedPlugins(new Set());
             const refreshed = await fetchPlugins({ silent: true });
             await Promise.all([
                 ...nodes.map((node) => checkNodeVersion(node.id)),
+                ...webNodes.map((node) => checkWebNodeVersion(node.id)),
                 checkPluginUpdatesFromStore(refreshed),
                 refreshDashboard(),
             ]);
@@ -417,7 +518,154 @@ export default function AdminUpdatesPage() {
         }
     };
 
-    const selectionCount = selectedNodes.size + selectedPlugins.size;
+    const selectionCount = selectedNodes.size + selectedWebNodes.size + selectedPlugins.size;
+    const panelUpdate = Boolean(panelVersion?.update_available);
+    const currentVersion = panelVersion?.current?.version || '-';
+    const latestVersion = panelVersion?.latest?.version || panelVersion?.current?.version || '-';
+    const channel = panelVersion?.current?.type || panelVersion?.project?.default_type || 'Stable';
+    const phpLabel = (
+        panelVersion?.current?.php_version ||
+        [panelVersion?.project?.min_supported_php, panelVersion?.project?.max_supported_php]
+            .filter(Boolean)
+            .join(' to ') ||
+        '-'
+    ).replace(/\s*[\u2013\u2014]\s*/g, ' to ');
+
+    const pluginColumns: DataTableColumn<PluginRow>[] = [
+        {
+            key: 'select',
+            header: '',
+            className: 'w-10',
+            cell: (plugin) => (
+                <PluginCheckbox
+                    plugin={plugin}
+                    update={pluginUpdates[plugin.identifier]}
+                    checked={selectedPlugins.has(plugin.identifier)}
+                    disabled={isBulkUpdating || updatingPluginId !== null}
+                    onChange={(value) =>
+                        setSelectedPlugins((prev) => {
+                            const next = new Set(prev);
+                            if (value) next.add(plugin.identifier);
+                            else next.delete(plugin.identifier);
+                            return next;
+                        })
+                    }
+                />
+            ),
+        },
+        {
+            key: 'plugin',
+            header: t('admin_updates.plugins.column_plugin'),
+            cell: (plugin) => (
+                <TableIdentity
+                    title={plugin.name || plugin.identifier}
+                    subtitle={plugin.identifier}
+                    avatarUrl={plugin.icon}
+                    icon={Package}
+                />
+            ),
+        },
+        {
+            key: 'version',
+            header: t('admin_updates.column_version'),
+            cell: (plugin) => <VersionPair from={plugin.version} to={pluginUpdates[plugin.identifier]} />,
+        },
+        {
+            key: 'status',
+            header: t('admin_updates.column_status'),
+            cell: (plugin) => <PluginStatus update={pluginUpdates[plugin.identifier]} t={t} />,
+        },
+    ];
+
+    const nodeColumns: DataTableColumn<NodeRow>[] = [
+        {
+            key: 'select',
+            header: '',
+            className: 'w-10',
+            cell: (node) => {
+                const version = nodeVersions[node.id];
+                return (
+                    <Checkbox
+                        checked={selectedNodes.has(node.id)}
+                        disabled={
+                            !version?.update_available || version?.self_update_supported === false || isBulkUpdating
+                        }
+                        onCheckedChange={(value) =>
+                            setSelectedNodes((prev) => {
+                                const next = new Set(prev);
+                                if (value) next.add(node.id);
+                                else next.delete(node.id);
+                                return next;
+                            })
+                        }
+                    />
+                );
+            },
+        },
+        {
+            key: 'node',
+            header: t('admin_updates.wings.column_node'),
+            cell: (node) => (
+                <TableIdentity title={node.name} subtitle={<Sensitive>{node.fqdn}</Sensitive>} icon={Server} />
+            ),
+        },
+        {
+            key: 'version',
+            header: t('admin_updates.column_version'),
+            cell: (node) => <NodeVersion info={nodeVersions[node.id]} t={t} />,
+        },
+        {
+            key: 'status',
+            header: t('admin_updates.column_status'),
+            cell: (node) => <NodeStatus info={nodeVersions[node.id]} t={t} />,
+        },
+    ];
+
+    const webNodeColumns: DataTableColumn<NodeRow>[] = [
+        {
+            key: 'select',
+            header: '',
+            className: 'w-10',
+            cell: (node) => (
+                <Checkbox
+                    checked={selectedWebNodes.has(node.id)}
+                    disabled={!webNodeVersions[node.id]?.update_available || isBulkUpdating}
+                    onCheckedChange={(value) =>
+                        setSelectedWebNodes((prev) => {
+                            const next = new Set(prev);
+                            if (value) next.add(node.id);
+                            else next.delete(node.id);
+                            return next;
+                        })
+                    }
+                />
+            ),
+        },
+        {
+            key: 'node',
+            header: t('admin_updates.featherquilld.column_node'),
+            cell: (node) => (
+                <TableIdentity title={node.name} subtitle={<Sensitive>{node.fqdn}</Sensitive>} icon={Globe} />
+            ),
+        },
+        {
+            key: 'version',
+            header: t('admin_updates.column_version'),
+            cell: (node) => <NodeVersion info={webNodeVersions[node.id]} t={t} />,
+        },
+        {
+            key: 'status',
+            header: t('admin_updates.column_status'),
+            cell: (node) => <NodeStatus info={webNodeVersions[node.id]} t={t} />,
+        },
+    ];
+
+    const steps = [
+        { icon: DatabaseBackup, key: 'backup' },
+        { icon: FileText, key: 'changelog' },
+        { icon: Download, key: 'update' },
+        { icon: ListChecks, key: 'verify' },
+    ] as const;
 
     return (
         <div className='space-y-6'>
@@ -437,25 +685,125 @@ export default function AdminUpdatesPage() {
                 }
             />
 
-            <div className='grid gap-3 sm:grid-cols-3'>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
-                    <p className='text-muted-foreground text-xs'>{t('admin_updates.overview.panel')}</p>
-                    <p className='mt-1 text-sm font-medium'>
-                        {panelVersion?.update_available
-                            ? t('admin_updates.overview.update_to', {
-                                  version: panelVersion?.latest?.version || '-',
-                              })
-                            : panelVersion?.current?.version
-                              ? t('admin_updates.overview.up_to_date_version', {
-                                    version: panelVersion.current.version,
-                                })
-                              : t('admin_updates.overview.checking')}
-                    </p>
+            <section className='fp-surface relative overflow-hidden rounded-lg border p-5 sm:p-6'>
+                <div className='flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between'>
+                    <div className='flex min-w-0 gap-4'>
+                        <div
+                            className={cn(
+                                'flex h-10 w-10 shrink-0 items-center justify-center rounded-lg',
+                                panelUpdate ? 'fp-icon-tile' : 'fp-icon-tile !text-emerald-500',
+                            )}
+                        >
+                            {panelUpdate ? <ArrowUpCircle className='h-6 w-6' /> : <ShieldCheck className='h-6 w-6' />}
+                        </div>
+                        <div className='min-w-0 space-y-3'>
+                            <div>
+                                <h2 className='text-lg font-semibold tracking-tight'>
+                                    {!panelVersion
+                                        ? t('admin_updates.overview.checking')
+                                        : panelUpdate
+                                          ? t('admin_updates.hero.available_title', { version: latestVersion })
+                                          : t('admin_updates.hero.latest_title')}
+                                </h2>
+                                <p className='text-muted-foreground text-sm'>
+                                    {panelUpdate
+                                        ? t('admin_updates.panel.update_available')
+                                        : t('admin_updates.hero.latest_body')}
+                                </p>
+                            </div>
+                            <div className='flex flex-wrap items-center gap-2'>
+                                <VersionChip label={t('admin_updates.panel.current')} value={currentVersion} />
+                                {panelUpdate ? (
+                                    <>
+                                        <ArrowRight className='text-muted-foreground h-4 w-4' />
+                                        <VersionChip
+                                            label={t('admin_updates.panel.latest')}
+                                            value={latestVersion}
+                                            highlight
+                                        />
+                                    </>
+                                ) : null}
+                                {panelVersion?.latest?.is_security_release ||
+                                panelVersion?.current?.is_security_release ? (
+                                    <span className='inline-flex h-6 items-center rounded-md border border-red-500/25 bg-red-500/[0.06] px-2 text-xs font-medium text-red-500'>
+                                        {t('admin.version.security_release')}
+                                    </span>
+                                ) : null}
+                                {panelVersion?.current_listed_on_update_server === false ? (
+                                    <span className='text-foreground inline-flex h-6 items-center rounded-md border border-amber-500/25 bg-amber-500/[0.06] px-2 text-xs font-medium [&_svg]:text-amber-500'>
+                                        {t('admin.version.unlisted_update_server_badge')}
+                                    </span>
+                                ) : null}
+                            </div>
+                            <dl className='text-muted-foreground flex flex-wrap gap-x-6 gap-y-1 text-xs'>
+                                <div className='flex gap-1.5'>
+                                    <dt>{t('admin_updates.hero.channel')}</dt>
+                                    <dd className='text-foreground font-medium'>{channel}</dd>
+                                </div>
+                                <div className='flex gap-1.5'>
+                                    <dt>{t('admin_updates.hero.php')}</dt>
+                                    <dd className='text-foreground font-medium'>
+                                        {phpLabel}
+                                        {panelVersion?.runtime_php
+                                            ? ` (${t('admin_updates.hero.running', { version: panelVersion.runtime_php })})`
+                                            : ''}
+                                    </dd>
+                                </div>
+                                {panelVersion?.last_checked ? (
+                                    <div className='flex gap-1.5'>
+                                        <dt>{t('admin_updates.hero.checked')}</dt>
+                                        <dd className='text-foreground font-medium'>
+                                            {formatApiDate(panelVersion.last_checked, 'datetime')}
+                                        </dd>
+                                    </div>
+                                ) : null}
+                            </dl>
+                        </div>
+                    </div>
+                    <div className='shrink-0'>
+                        {panelUpdate ? (
+                            <Button size='lg' onClick={handleUpdatePanel}>
+                                <Download className='mr-2 h-4 w-4' />
+                                {t('admin_updates.panel.update_now')}
+                            </Button>
+                        ) : panelVersion ? (
+                            <div className='flex flex-col items-start gap-2 lg:items-end'>
+                                <StatusDot tone='success'>{t('admin_updates.panel.running_latest')}</StatusDot>
+                                <Button variant='outline' size='sm' onClick={handleUpdatePanel}>
+                                    {t('admin_updates.updater.options')}
+                                </Button>
+                            </div>
+                        ) : null}
+                    </div>
                 </div>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
-                    <p className='text-muted-foreground text-xs'>{t('admin_updates.overview.plugins')}</p>
-                    <p className='mt-1 text-sm font-medium'>
-                        {pluginUpdateCount > 0
+            </section>
+
+            <PanelUpdateProgress startedJob={startedJob.job} startedAt={startedJob.at} />
+            <PanelUpdateDialog
+                open={updateDialogOpen}
+                onOpenChange={setUpdateDialogOpen}
+                onStarted={(job) => setStartedJob({ job, at: Date.now() })}
+            />
+
+            <div className={cn('grid gap-3', webEnabled ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3')}>
+                <SummaryTile
+                    icon={ArrowUpCircle}
+                    label={t('admin_updates.overview.panel')}
+                    tone={panelUpdate ? 'warning' : 'success'}
+                    value={
+                        panelUpdate
+                            ? t('admin_updates.overview.update_to', { version: latestVersion })
+                            : panelVersion?.current?.version
+                              ? t('admin_updates.overview.up_to_date_version', { version: currentVersion })
+                              : t('admin_updates.overview.checking')
+                    }
+                />
+                <SummaryTile
+                    icon={Package}
+                    label={t('admin_updates.overview.plugins')}
+                    tone={pluginUpdateCount > 0 ? 'warning' : storeError ? 'muted' : 'success'}
+                    value={
+                        pluginUpdateCount > 0
                             ? t(
                                   pluginUpdateCount === 1
                                       ? 'admin_updates.overview.plugin_update_available_one'
@@ -464,41 +812,92 @@ export default function AdminUpdatesPage() {
                               )
                             : storeError
                               ? t('admin_updates.overview.store_unavailable')
-                              : t('admin_updates.overview.up_to_date')}
-                    </p>
-                </div>
-                <div className='bg-card/60 rounded-2xl px-4 py-3'>
-                    <p className='text-muted-foreground text-xs'>{t('admin_updates.overview.wings')}</p>
-                    <p className='mt-1 text-sm font-medium'>
-                        {nodeUpdateCount > 0
+                              : t('admin_updates.overview.up_to_date')
+                    }
+                />
+                <SummaryTile
+                    icon={Server}
+                    label={t('admin_updates.overview.wings')}
+                    tone={nodeUpdateCount > 0 ? 'warning' : 'success'}
+                    value={
+                        nodeUpdateCount > 0
                             ? t(
                                   nodeUpdateCount === 1
                                       ? 'admin_updates.overview.node_needs_updates_one'
                                       : 'admin_updates.overview.nodes_need_updates',
                                   { count: String(nodeUpdateCount) },
                               )
-                            : t('admin_updates.overview.up_to_date')}
-                    </p>
-                </div>
+                            : t('admin_updates.overview.up_to_date')
+                    }
+                />
+                {webEnabled ? (
+                    <SummaryTile
+                        icon={Globe}
+                        label={t('admin_updates.overview.featherquilld')}
+                        tone={webNodeUpdateCount > 0 ? 'warning' : 'success'}
+                        value={
+                            webNodeUpdateCount > 0
+                                ? t(
+                                      webNodeUpdateCount === 1
+                                          ? 'admin_updates.overview.node_needs_updates_one'
+                                          : 'admin_updates.overview.nodes_need_updates',
+                                      { count: String(webNodeUpdateCount) },
+                                  )
+                                : t('admin_updates.overview.up_to_date')
+                        }
+                    />
+                ) : null}
             </div>
 
-            <div className='flex flex-col gap-3 sm:flex-row sm:items-center'>
+            <div className='grid gap-6 xl:grid-cols-[minmax(0,1fr)_22rem]'>
+                <PageCard title={t('admin_updates.changelog.title')} icon={FileText}>
+                    <ReleaseNotesPanel
+                        current={panelVersion?.current}
+                        latest={panelVersion?.latest}
+                        updateAvailable={panelUpdate}
+                        embedded
+                    />
+                </PageCard>
+                <PageCard title={t('admin_updates.steps.title')} icon={ListChecks}>
+                    <ol className='space-y-4'>
+                        {steps.map((step, index) => (
+                            <li key={step.key} className='flex gap-3'>
+                                <span className='fp-icon-tile flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold'>
+                                    {index + 1}
+                                </span>
+                                <div className='min-w-0'>
+                                    <p className='flex items-center gap-1.5 text-sm font-medium'>
+                                        <step.icon className='text-muted-foreground h-3.5 w-3.5' />
+                                        {t(STEP_TITLES[step.key])}
+                                    </p>
+                                    <p className='text-muted-foreground mt-0.5 text-xs leading-relaxed'>
+                                        {t(STEP_BODIES[step.key])}
+                                    </p>
+                                </div>
+                            </li>
+                        ))}
+                    </ol>
+                </PageCard>
+            </div>
+
+            <div className='fp-surface flex flex-col gap-3 rounded-lg border p-2 sm:flex-row sm:items-center'>
                 <div className='relative min-w-0 flex-1'>
                     <Search className='text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2' />
                     <Input
                         value={search}
                         onChange={(e) => setSearch(e.target.value)}
                         placeholder={t('admin_updates.search_placeholder')}
-                        className='pl-9'
+                        className='border-0 bg-transparent pl-9 shadow-none focus-visible:ring-0'
                     />
                 </div>
                 {selectionCount > 0 ? (
-                    <div className='flex flex-wrap gap-2'>
+                    <div className='flex flex-wrap gap-2 px-1'>
                         <Button
                             size='sm'
-                            variant='outline'
+                            variant='ghost'
                             onClick={() => {
                                 setSelectedNodes(new Set());
+                                setSelectedWebNodes(new Set());
                                 setSelectedPlugins(new Set());
                             }}
                         >
@@ -517,116 +916,6 @@ export default function AdminUpdatesPage() {
             </div>
 
             <PageCard
-                title={t('admin_updates.panel.title')}
-                description={
-                    panelVersion?.update_available
-                        ? t('admin_updates.panel.update_available')
-                        : t('admin_updates.panel.up_to_date')
-                }
-                icon={ArrowUpCircle}
-                action={
-                    panelVersion?.update_available ? (
-                        <Button size='sm' onClick={() => void handleUpdatePanel()} disabled={isUpdatingPanel}>
-                            {isUpdatingPanel ? (
-                                <Loader2 className='mr-2 h-4 w-4 animate-spin' />
-                            ) : (
-                                <Download className='mr-2 h-4 w-4' />
-                            )}
-                            {t('admin_updates.panel.update_now')}
-                        </Button>
-                    ) : null
-                }
-            >
-                <div className='space-y-4'>
-                    <div className='flex flex-wrap items-end gap-8'>
-                        <div>
-                            <p className='text-muted-foreground text-xs'>{t('admin_updates.panel.current')}</p>
-                            <p className='mt-1 text-lg font-medium'>{panelVersion?.current?.version || '-'}</p>
-                            {panelVersion?.current?.release_name ? (
-                                <p className='text-muted-foreground mt-0.5 text-xs'>
-                                    {panelVersion.current.release_name}
-                                </p>
-                            ) : null}
-                        </div>
-                        <div>
-                            <p className='text-muted-foreground text-xs'>{t('admin_updates.panel.latest')}</p>
-                            <p
-                                className={cn(
-                                    'mt-1 text-lg font-medium',
-                                    panelVersion?.update_available && 'text-amber-600 dark:text-amber-400',
-                                )}
-                            >
-                                {panelVersion?.latest?.version || panelVersion?.current?.version || '-'}
-                            </p>
-                            {panelVersion?.latest?.release_name ? (
-                                <p className='text-muted-foreground mt-0.5 text-xs'>
-                                    {panelVersion.latest.release_name}
-                                </p>
-                            ) : null}
-                        </div>
-                        <div>
-                            <p className='text-muted-foreground text-xs'>{t('admin.version.release_type')}</p>
-                            <p className='mt-1 text-lg font-medium'>
-                                {panelVersion?.current?.type || panelVersion?.project?.default_type || 'Stable'}
-                            </p>
-                        </div>
-                        <div>
-                            <p className='text-muted-foreground text-xs'>PHP</p>
-                            <p className='mt-1 text-lg font-medium'>
-                                {panelVersion?.current?.php_version ||
-                                    [panelVersion?.project?.min_supported_php, panelVersion?.project?.max_supported_php]
-                                        .filter(Boolean)
-                                        .join('–') ||
-                                    '-'}
-                            </p>
-                            {panelVersion?.runtime_php ? (
-                                <p className='text-muted-foreground mt-0.5 text-xs'>
-                                    {t('admin.version.running_php')}
-                                    {panelVersion.runtime_php}
-                                </p>
-                            ) : null}
-                        </div>
-                        {!panelVersion?.update_available ? (
-                            <div className='text-muted-foreground ml-auto flex items-center gap-2 text-sm'>
-                                <CheckCircle2 className='h-4 w-4 text-emerald-500' />
-                                {t('admin_updates.panel.running_latest')}
-                            </div>
-                        ) : null}
-                    </div>
-                    {(panelVersion?.latest?.is_security_release ||
-                        panelVersion?.current?.is_security_release ||
-                        panelVersion?.current_listed_on_update_server === false) && (
-                        <div className='flex flex-wrap gap-2'>
-                            {(panelVersion?.latest?.is_security_release ||
-                                panelVersion?.current?.is_security_release) && (
-                                <span className='rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[10px] font-semibold tracking-wide text-rose-500 uppercase'>
-                                    {t('admin.version.security_release')}
-                                </span>
-                            )}
-                            {panelVersion?.current_listed_on_update_server === false && (
-                                <span className='rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[10px] font-semibold tracking-wide text-amber-600 uppercase dark:text-amber-400'>
-                                    {t('admin.version.unlisted_update_server_badge')}
-                                </span>
-                            )}
-                        </div>
-                    )}
-                    {panelVersion?.last_checked ? (
-                        <p className='text-muted-foreground text-xs'>
-                            {t('admin_updates.panel.last_checked', {
-                                date: new Date(panelVersion.last_checked).toLocaleString(),
-                            })}
-                        </p>
-                    ) : null}
-                    <ReleaseNotesPanel
-                        current={panelVersion?.current}
-                        latest={panelVersion?.latest}
-                        updateAvailable={Boolean(panelVersion?.update_available)}
-                        defaultOpen={Boolean(panelVersion?.update_available)}
-                    />
-                </div>
-            </PageCard>
-
-            <PageCard
                 title={t('admin_updates.plugins.title')}
                 description={
                     storeError
@@ -642,7 +931,13 @@ export default function AdminUpdatesPage() {
                 }
                 icon={Package}
                 action={
-                    <div className='flex flex-wrap gap-2'>
+                    <div className='flex flex-wrap items-center gap-2'>
+                        <FilterTabs
+                            value={pluginFilter}
+                            onChange={setPluginFilter}
+                            updatesLabel={t('admin_updates.plugins.filter_needs_update')}
+                            allLabel={t('admin_updates.plugins.filter_all')}
+                        />
                         {storeError ? (
                             <Button size='sm' variant='outline' onClick={() => router.push('/admin/cloud-management')}>
                                 {t('admin_updates.cloud_connections')}
@@ -662,21 +957,6 @@ export default function AdminUpdatesPage() {
                     </div>
                 }
             >
-                <div className='mb-4 flex gap-2'>
-                    {(['updates', 'all'] as const).map((key) => (
-                        <Button
-                            key={key}
-                            size='sm'
-                            variant={pluginFilter === key ? 'default' : 'outline'}
-                            onClick={() => setPluginFilter(key)}
-                        >
-                            {key === 'updates'
-                                ? t('admin_updates.plugins.filter_needs_update')
-                                : t('admin_updates.plugins.filter_all')}
-                        </Button>
-                    ))}
-                </div>
-
                 {pluginsLoading || (isChecking && Object.keys(pluginUpdates).length === 0 && !storeError) ? (
                     <div className='text-muted-foreground flex items-center gap-2 py-10 text-sm'>
                         <Loader2 className='h-4 w-4 animate-spin' /> {t('admin_updates.plugins.checking')}
@@ -694,84 +974,46 @@ export default function AdminUpdatesPage() {
                         icon={Package}
                     />
                 ) : (
-                    <div className='divide-border/60 divide-y'>
-                        {filteredPlugins.map((plugin) => {
+                    <DataTable
+                        rows={filteredPlugins}
+                        columns={pluginColumns}
+                        rowKey={(plugin) => plugin.identifier}
+                        actionsHeader={t('common.actions')}
+                        actions={(plugin) => {
                             const update = pluginUpdates[plugin.identifier];
-                            const needsUpdate = Boolean(update?.update_available);
-                            const checked = selectedPlugins.has(plugin.identifier);
-                            const busy = updatingPluginId === plugin.identifier || isBulkUpdating;
-
+                            if (!update?.update_available) return null;
                             return (
-                                <div
-                                    key={plugin.identifier}
-                                    className='flex flex-wrap items-center gap-3 py-3 first:pt-0 last:pb-0'
+                                <Button
+                                    size='sm'
+                                    disabled={
+                                        isBulkUpdating || updatingPluginId !== null || update.can_download === false
+                                    }
+                                    onClick={() => void updateOnePlugin(plugin.identifier)}
                                 >
-                                    <Checkbox
-                                        checked={checked}
-                                        disabled={!needsUpdate || busy || update?.can_download === false}
-                                        onCheckedChange={(value) => {
-                                            setSelectedPlugins((prev) => {
-                                                const next = new Set(prev);
-                                                if (value) next.add(plugin.identifier);
-                                                else next.delete(plugin.identifier);
-                                                return next;
-                                            });
-                                        }}
-                                    />
-                                    <div className='bg-muted flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg'>
-                                        {plugin.icon ? (
-                                            // eslint-disable-next-line @next/next/no-img-element
-                                            <img src={plugin.icon} alt='' className='h-full w-full object-cover' />
-                                        ) : (
-                                            <Package className='text-muted-foreground h-4 w-4' />
-                                        )}
-                                    </div>
-                                    <div className='min-w-0 flex-1'>
-                                        <p className='truncate text-sm font-medium'>
-                                            {plugin.name || plugin.identifier}
-                                        </p>
-                                        <p className='text-muted-foreground truncate font-mono text-[11px]'>
-                                            {plugin.identifier}
-                                        </p>
-                                    </div>
-                                    <div className='text-muted-foreground text-xs'>
-                                        v{plugin.version}
-                                        {needsUpdate ? (
-                                            <span className='text-amber-600 dark:text-amber-400'>
-                                                {' '}
-                                                → v{update?.latest_version}
-                                            </span>
-                                        ) : update?.latest_version ? (
-                                            <span> · {t('admin_updates.plugins.current_suffix')}</span>
-                                        ) : (
-                                            <span> · {t('admin_updates.plugins.not_in_store')}</span>
-                                        )}
-                                    </div>
-                                    {needsUpdate ? (
-                                        <Button
-                                            size='sm'
-                                            disabled={busy || update?.can_download === false}
-                                            onClick={() => void updateOnePlugin(plugin.identifier)}
-                                        >
-                                            {updatingPluginId === plugin.identifier ? (
-                                                <Loader2 className='mr-2 h-3.5 w-3.5 animate-spin' />
-                                            ) : (
-                                                <Download className='mr-2 h-3.5 w-3.5' />
-                                            )}
-                                            {t('admin_updates.plugins.update')}
-                                        </Button>
+                                    {updatingPluginId === plugin.identifier ? (
+                                        <Loader2 className='mr-2 h-3.5 w-3.5 animate-spin' />
                                     ) : (
-                                        <span className='text-muted-foreground inline-flex items-center gap-1 text-xs'>
-                                            <CheckCircle2 className='h-3.5 w-3.5 text-emerald-500' />
-                                            {update?.latest_version
-                                                ? t('admin_updates.plugins.status_up_to_date')
-                                                : t('admin_updates.plugins.status_no_match')}
-                                        </span>
+                                        <Download className='mr-2 h-3.5 w-3.5' />
                                     )}
-                                </div>
+                                    {t('admin_updates.plugins.update')}
+                                </Button>
                             );
-                        })}
-                    </div>
+                        }}
+                        mobileCard={(plugin) => (
+                            <div className='space-y-2'>
+                                <TableIdentity
+                                    title={plugin.name || plugin.identifier}
+                                    subtitle={plugin.identifier}
+                                    avatarUrl={plugin.icon}
+                                    icon={Package}
+                                />
+                                <div className='flex items-center justify-between gap-2'>
+                                    <VersionPair from={plugin.version} to={pluginUpdates[plugin.identifier]} />
+                                    <PluginStatus update={pluginUpdates[plugin.identifier]} t={t} />
+                                </div>
+                            </div>
+                        )}
+                    />
                 )}
             </PageCard>
 
@@ -780,31 +1022,24 @@ export default function AdminUpdatesPage() {
                 description={t('admin_updates.wings.description')}
                 icon={Server}
                 action={
-                    <Button
-                        size='sm'
-                        variant='outline'
-                        onClick={() => setSelectedNodes(new Set(selectableNodeIds))}
-                        disabled={selectableNodeIds.length === 0}
-                    >
-                        {t('admin_updates.select_updates')}
-                    </Button>
+                    <div className='flex flex-wrap items-center gap-2'>
+                        <FilterTabs
+                            value={nodeFilter}
+                            onChange={setNodeFilter}
+                            updatesLabel={t('admin_updates.wings.filter_needs_update')}
+                            allLabel={t('admin_updates.wings.filter_all')}
+                        />
+                        <Button
+                            size='sm'
+                            variant='outline'
+                            onClick={() => setSelectedNodes(new Set(selectableNodeIds))}
+                            disabled={selectableNodeIds.length === 0}
+                        >
+                            {t('admin_updates.select_updates')}
+                        </Button>
+                    </div>
                 }
             >
-                <div className='mb-4 flex gap-2'>
-                    {(['updates', 'all'] as const).map((key) => (
-                        <Button
-                            key={key}
-                            size='sm'
-                            variant={nodeFilter === key ? 'default' : 'outline'}
-                            onClick={() => setNodeFilter(key)}
-                        >
-                            {key === 'updates'
-                                ? t('admin_updates.wings.filter_needs_update')
-                                : t('admin_updates.wings.filter_all')}
-                        </Button>
-                    ))}
-                </div>
-
                 {nodesLoading ? (
                     <div className='text-muted-foreground flex items-center gap-2 py-10 text-sm'>
                         <Loader2 className='h-4 w-4 animate-spin' /> {t('admin_updates.wings.loading')}
@@ -819,78 +1054,266 @@ export default function AdminUpdatesPage() {
                         icon={Server}
                     />
                 ) : (
-                    <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'>
-                        {filteredNodes.map((node) => {
-                            const version = nodeVersions[node.id];
-                            const needsUpdate = Boolean(version?.update_available);
-                            const selfUpdateSupported = version?.self_update_supported !== false;
-                            const checked = selectedNodes.has(node.id);
-
-                            return (
-                                <div
-                                    key={node.id}
-                                    className={cn('bg-muted/20 rounded-2xl p-4', checked && 'ring-primary/40 ring-1')}
-                                >
-                                    <div className='flex items-start gap-3'>
-                                        <Checkbox
-                                            checked={checked}
-                                            disabled={!needsUpdate || !selfUpdateSupported || isBulkUpdating}
-                                            onCheckedChange={(value) => {
-                                                setSelectedNodes((prev) => {
-                                                    const next = new Set(prev);
-                                                    if (value) next.add(node.id);
-                                                    else next.delete(node.id);
-                                                    return next;
-                                                });
-                                            }}
-                                        />
-                                        <div className='min-w-0 flex-1'>
-                                            <p className='truncate text-sm font-medium'>{node.name}</p>
-                                            <p className='text-muted-foreground truncate text-xs'>{node.fqdn}</p>
-                                            <p className='text-muted-foreground mt-2 text-xs'>
-                                                {version?.loading ? (
-                                                    <span className='inline-flex items-center gap-1'>
-                                                        <Loader2 className='h-3 w-3 animate-spin' />
-                                                        Checking…
-                                                    </span>
-                                                ) : version?.error ? (
-                                                    version.error
-                                                ) : (
-                                                    <>
-                                                        v{version?.current_version || '-'}
-                                                        {needsUpdate ? (
-                                                            <span className='text-amber-600 dark:text-amber-400'>
-                                                                {' '}
-                                                                → v{version?.latest_version}
-                                                            </span>
-                                                        ) : (
-                                                            <span> · current</span>
-                                                        )}
-                                                    </>
-                                                )}
-                                            </p>
-                                        </div>
-                                        {version?.self_update_supported === false &&
-                                        needsUpdate &&
-                                        !version?.loading &&
-                                        !version?.error ? (
-                                            <span className='rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400'>
-                                                {t('admin_updates.wings.manual_update_required')}
-                                            </span>
-                                        ) : needsUpdate ? (
-                                            <span className='rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400'>
-                                                Update
-                                            </span>
-                                        ) : !version?.loading && !version?.error ? (
-                                            <CheckCircle2 className='h-4 w-4 shrink-0 text-emerald-500' />
-                                        ) : null}
-                                    </div>
+                    <DataTable
+                        rows={filteredNodes}
+                        columns={nodeColumns}
+                        rowKey={(node) => node.id}
+                        mobileCard={(node) => (
+                            <div className='space-y-2'>
+                                <TableIdentity
+                                    title={node.name}
+                                    subtitle={<Sensitive>{node.fqdn}</Sensitive>}
+                                    icon={Server}
+                                />
+                                <div className='flex items-center justify-between gap-2'>
+                                    <NodeVersion info={nodeVersions[node.id]} t={t} />
+                                    <NodeStatus info={nodeVersions[node.id]} t={t} />
                                 </div>
-                            );
-                        })}
-                    </div>
+                            </div>
+                        )}
+                    />
                 )}
             </PageCard>
+
+            {webEnabled ? (
+                <PageCard
+                    title={t('admin_updates.featherquilld.title')}
+                    description={t('admin_updates.featherquilld.description')}
+                    icon={Globe}
+                    action={
+                        <div className='flex flex-wrap items-center gap-2'>
+                            <FilterTabs
+                                value={webNodeFilter}
+                                onChange={setWebNodeFilter}
+                                updatesLabel={t('admin_updates.featherquilld.filter_needs_update')}
+                                allLabel={t('admin_updates.featherquilld.filter_all')}
+                            />
+                            <Button
+                                size='sm'
+                                variant='outline'
+                                onClick={() => setSelectedWebNodes(new Set(selectableWebNodeIds))}
+                                disabled={selectableWebNodeIds.length === 0}
+                            >
+                                {t('admin_updates.select_updates')}
+                            </Button>
+                        </div>
+                    }
+                >
+                    {webNodesLoading ? (
+                        <div className='text-muted-foreground flex items-center gap-2 py-10 text-sm'>
+                            <Loader2 className='h-4 w-4 animate-spin' /> {t('admin_updates.featherquilld.loading')}
+                        </div>
+                    ) : filteredWebNodes.length === 0 ? (
+                        <EmptyState
+                            title={
+                                webNodeFilter === 'updates'
+                                    ? t('admin_updates.featherquilld.up_to_date')
+                                    : t('admin_updates.featherquilld.no_nodes')
+                            }
+                            icon={Globe}
+                        />
+                    ) : (
+                        <DataTable
+                            rows={filteredWebNodes}
+                            columns={webNodeColumns}
+                            rowKey={(node) => node.id}
+                            mobileCard={(node) => (
+                                <div className='space-y-2'>
+                                    <TableIdentity
+                                        title={node.name}
+                                        subtitle={<Sensitive>{node.fqdn}</Sensitive>}
+                                        icon={Globe}
+                                    />
+                                    <div className='flex items-center justify-between gap-2'>
+                                        <NodeVersion info={webNodeVersions[node.id]} t={t} />
+                                        <NodeStatus info={webNodeVersions[node.id]} t={t} />
+                                    </div>
+                                </div>
+                            )}
+                        />
+                    )}
+                </PageCard>
+            ) : null}
+
+            <TipGrid>
+                <TipCard title={t('admin_updates.tips.backup_title')} icon={DatabaseBackup} variant='warning'>
+                    <p>{t('admin_updates.tips.backup_body')}</p>
+                </TipCard>
+                <TipCard title={t('admin_updates.tips.plugins_title')} icon={Package}>
+                    <p>{t('admin_updates.tips.plugins_body')}</p>
+                </TipCard>
+                <TipCard title={t('admin_updates.tips.wings_title')} icon={Server}>
+                    <p>{t('admin_updates.tips.wings_body')}</p>
+                </TipCard>
+            </TipGrid>
         </div>
     );
+}
+
+type TFn = (key: string, params?: Record<string, string>) => string;
+
+const STEP_TITLES = {
+    backup: 'admin_updates.steps.backup_title',
+    changelog: 'admin_updates.steps.changelog_title',
+    update: 'admin_updates.steps.update_title',
+    verify: 'admin_updates.steps.verify_title',
+} as const;
+
+const STEP_BODIES = {
+    backup: 'admin_updates.steps.backup_body',
+    changelog: 'admin_updates.steps.changelog_body',
+    update: 'admin_updates.steps.update_body',
+    verify: 'admin_updates.steps.verify_body',
+} as const;
+
+function VersionChip({ label, value, highlight }: { label: string; value: string; highlight?: boolean }) {
+    return (
+        <span
+            className={cn(
+                'inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 text-xs',
+                highlight
+                    ? 'border-primary/30 bg-primary/10 text-primary'
+                    : 'fp-surface-inset border-[var(--fp-surface-border)]',
+            )}
+        >
+            <span className={highlight ? 'text-primary/80' : 'text-muted-foreground'}>{label}</span>
+            <span className='font-mono font-semibold'>v{value}</span>
+        </span>
+    );
+}
+
+function SummaryTile({
+    icon: Icon,
+    label,
+    value,
+    tone,
+}: {
+    icon: ComponentType<{ className?: string }>;
+    label: string;
+    value: string;
+    tone: 'success' | 'warning' | 'muted';
+}) {
+    return (
+        <div className='fp-surface flex items-center gap-3 rounded-lg border px-4 py-3'>
+            <div className='fp-icon-tile flex h-9 w-9 shrink-0 items-center justify-center rounded-lg'>
+                <Icon className='h-4 w-4' />
+            </div>
+            <div className='min-w-0'>
+                <p className='text-muted-foreground text-xs'>{label}</p>
+                <StatusDot tone={tone} className='mt-0.5 text-sm font-medium'>
+                    {value}
+                </StatusDot>
+            </div>
+        </div>
+    );
+}
+
+function FilterTabs({
+    value,
+    onChange,
+    updatesLabel,
+    allLabel,
+}: {
+    value: 'updates' | 'all';
+    onChange: (value: 'updates' | 'all') => void;
+    updatesLabel: string;
+    allLabel: string;
+}) {
+    return (
+        <div className='fp-surface-inset inline-flex rounded-lg border p-0.5'>
+            {(['updates', 'all'] as const).map((key) => (
+                <button
+                    key={key}
+                    type='button'
+                    onClick={() => onChange(key)}
+                    className={cn(
+                        'rounded-md px-3 py-1 text-xs font-medium transition-colors',
+                        value === key ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:text-foreground',
+                    )}
+                >
+                    {key === 'updates' ? updatesLabel : allLabel}
+                </button>
+            ))}
+        </div>
+    );
+}
+
+function VersionPair({ from, to }: { from: string; to?: PluginUpdateInfo }) {
+    return (
+        <span className='inline-flex items-center gap-1.5 font-mono text-xs'>
+            <span className='text-muted-foreground'>v{from}</span>
+            {to?.update_available ? (
+                <>
+                    <ArrowRight className='text-muted-foreground h-3 w-3' />
+                    <span className='text-primary font-semibold'>v{to.latest_version}</span>
+                </>
+            ) : null}
+        </span>
+    );
+}
+
+function PluginStatus({ update, t }: { update?: PluginUpdateInfo; t: TFn }) {
+    if (update?.update_available) {
+        return <StatusDot tone='warning'>{t('admin_updates.status.update_available')}</StatusDot>;
+    }
+    if (update?.latest_version) {
+        return <StatusDot tone='success'>{t('admin_updates.plugins.status_up_to_date')}</StatusDot>;
+    }
+    return <StatusDot tone='muted'>{t('admin_updates.plugins.status_no_match')}</StatusDot>;
+}
+
+function PluginCheckbox({
+    update,
+    checked,
+    disabled,
+    onChange,
+}: {
+    plugin: PluginRow;
+    update?: PluginUpdateInfo;
+    checked: boolean;
+    disabled: boolean;
+    onChange: (value: boolean) => void;
+}) {
+    return (
+        <Checkbox
+            checked={checked}
+            disabled={!update?.update_available || update?.can_download === false || disabled}
+            onCheckedChange={(value) => onChange(Boolean(value))}
+        />
+    );
+}
+
+function NodeVersion({ info, t }: { info?: NodeVersionInfo; t: TFn }) {
+    if (info?.loading) {
+        return (
+            <span className='text-muted-foreground inline-flex items-center gap-1 text-xs'>
+                <Loader2 className='h-3 w-3 animate-spin' />
+                {t('ui.admin.updates.checking')}
+            </span>
+        );
+    }
+    if (info?.error || !info) return <span className='text-muted-foreground text-xs'>-</span>;
+    return (
+        <span className='inline-flex items-center gap-1.5 font-mono text-xs'>
+            <span className='text-muted-foreground'>v{info.current_version || '-'}</span>
+            {info.update_available ? (
+                <>
+                    <ArrowRight className='text-muted-foreground h-3 w-3' />
+                    <span className='text-primary font-semibold'>v{info.latest_version}</span>
+                </>
+            ) : null}
+        </span>
+    );
+}
+
+function NodeStatus({ info, t }: { info?: NodeVersionInfo; t: TFn }) {
+    if (!info || info.loading) return null;
+    if (info.error) return <StatusDot tone='danger'>{t('admin_updates.status.unreachable')}</StatusDot>;
+    if (info.update_available && info.self_update_supported === false) {
+        return <StatusDot tone='warning'>{t('admin_updates.wings.manual_update_required')}</StatusDot>;
+    }
+    if (info.update_available) {
+        return <StatusDot tone='warning'>{t('admin_updates.status.update_available')}</StatusDot>;
+    }
+    return <StatusDot tone='success'>{t('admin_updates.status.up_to_date')}</StatusDot>;
 }

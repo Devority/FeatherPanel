@@ -22,8 +22,67 @@ use App\Controllers\Admin\NodesController;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\RouteCollection;
 use App\Controllers\Admin\NodeStatusController;
+use App\Controllers\Admin\NodeDaemonMetricsController;
+use App\Controllers\Admin\NodeAllocationFirewallController;
 
 return function (RouteCollection $routes): void {
+    // Daemon health checks and live metrics (/health/ready, /metrics on the node).
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-nodes-daemon-health',
+        '/api/admin/nodes/daemon-health',
+        function (Request $request) {
+            return (new NodeDaemonMetricsController())->wingsSummaries($request);
+        },
+        Permissions::ADMIN_NODES_VIEW,
+    );
+
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-nodes-daemon-health-show',
+        '/api/admin/nodes/{id}/daemon-health',
+        function (Request $request, array $args) {
+            $id = $args['id'] ?? null;
+            if (!$id || !is_numeric($id)) {
+                return ApiResponse::error('Missing or invalid ID', 'INVALID_ID', 400);
+            }
+
+            return (new NodeDaemonMetricsController())->wingsReport($request, (int) $id);
+        },
+        Permissions::ADMIN_NODES_VIEW,
+    );
+
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-nodes-daemon-metrics-settings',
+        '/api/admin/nodes/{id}/daemon-metrics-settings',
+        function (Request $request, array $args) {
+            $id = $args['id'] ?? null;
+            if (!$id || !is_numeric($id)) {
+                return ApiResponse::error('Missing or invalid ID', 'INVALID_ID', 400);
+            }
+
+            return (new NodeDaemonMetricsController())->wingsSettings($request, (int) $id);
+        },
+        Permissions::ADMIN_NODES_VIEW,
+    );
+
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-nodes-daemon-metrics-settings-update',
+        '/api/admin/nodes/{id}/daemon-metrics-settings',
+        function (Request $request, array $args) {
+            $id = $args['id'] ?? null;
+            if (!$id || !is_numeric($id)) {
+                return ApiResponse::error('Missing or invalid ID', 'INVALID_ID', 400);
+            }
+
+            return (new NodeDaemonMetricsController())->wingsUpdateSettings($request, (int) $id);
+        },
+        Permissions::ADMIN_NODES_EDIT,
+        ['PATCH']
+    );
+
     // Global node status dashboard
     App::getInstance(true)->registerAdminRoute(
         $routes,
@@ -172,7 +231,7 @@ return function (RouteCollection $routes): void {
 
             return (new NodesController())->getSetupCommand($request, (int) $id);
         },
-        Permissions::ADMIN_NODES_VIEW,
+        Permissions::ADMIN_NODES_EDIT, // reveals the daemon token
     );
     App::getInstance(true)->registerAdminRoute(
         $routes,
@@ -216,7 +275,7 @@ return function (RouteCollection $routes): void {
 
             return (new NodesController())->getConfig($request, (int) $id);
         },
-        Permissions::ADMIN_NODES_VIEW,
+        Permissions::ADMIN_NODES_EDIT, // reveals the daemon token
         ['GET']
     );
     App::getInstance(true)->registerAdminRoute(
@@ -248,6 +307,36 @@ return function (RouteCollection $routes): void {
         },
         Permissions::ADMIN_NODES_EDIT,
         ['PATCH']
+    );
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-nodes-allocation-firewall',
+        '/api/admin/nodes/{id}/allocation-firewall',
+        function (Request $request, array $args) {
+            $id = $args['id'] ?? null;
+            if (!$id || !is_numeric($id)) {
+                return ApiResponse::error('Missing or invalid ID', 'INVALID_ID', 400);
+            }
+
+            return (new NodeAllocationFirewallController())->status($request, (int) $id);
+        },
+        Permissions::ADMIN_NODES_VIEW,
+        ['GET']
+    );
+    App::getInstance(true)->registerAdminRoute(
+        $routes,
+        'admin-nodes-allocation-firewall-reconcile',
+        '/api/admin/nodes/{id}/allocation-firewall/reconcile',
+        function (Request $request, array $args) {
+            $id = $args['id'] ?? null;
+            if (!$id || !is_numeric($id)) {
+                return ApiResponse::error('Missing or invalid ID', 'INVALID_ID', 400);
+            }
+
+            return (new NodeAllocationFirewallController())->reconcile($request, (int) $id);
+        },
+        Permissions::ADMIN_NODES_EDIT,
+        ['POST']
     );
     App::getInstance(true)->registerAdminRoute(
         $routes,
@@ -292,7 +381,7 @@ return function (RouteCollection $routes): void {
 
             return (new NodesController())->getConfig($request, (int) $id);
         },
-        Permissions::ADMIN_NODES_VIEW,
+        Permissions::ADMIN_NODES_EDIT, // reveals the daemon token
         ['GET']
     );
     App::getInstance(true)->registerAdminRoute(

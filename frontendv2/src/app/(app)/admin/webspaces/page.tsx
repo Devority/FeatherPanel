@@ -15,17 +15,21 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { StatusBadge } from '@/components/servers/StatusBadge';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import axios from 'axios';
+import { useLiveRefresh } from '@/hooks/useLiveRefresh';
+import { realtimeTopics } from '@/lib/realtime';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable, type ResourceBadge } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
-import { EmptyState } from '@/components/featherui/EmptyState';
-import { PageCard } from '@/components/featherui/PageCard';
+import { ListEmptyState } from '@/components/featherui/ListEmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { usePersistedListFilters } from '@/hooks/usePersistedListFilters';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
@@ -66,6 +70,8 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Dialog, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { Sensitive } from '@/components/common/Sensitive';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 interface WebSpace {
     uuid: string;
@@ -127,13 +133,14 @@ export default function WebSpacesPage() {
     const { t } = useTranslation();
     const router = useRouter();
 
-    const { filters, patchFilters, resetFilters, hydrated } = usePersistedListFilters(
+    const { filters, patchFilters, resetFilters, hydrated, isFiltered } = usePersistedListFilters(
         WEBSPACES_LIST_FILTERS_KEY,
         WEBSPACES_LIST_FILTERS_DEFAULTS,
     );
     const { searchQuery, ownerFilter, webNodeId, page, pageSize, filterOwner, filterNode } = filters;
 
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [spaces, setSpaces] = useState<WebSpace[]>([]);
     const [debouncedSearch, setDebouncedSearch] = useState('');
     const [confirmDeleteUuid, setConfirmDeleteUuid] = useState<string | null>(null);
@@ -187,6 +194,7 @@ export default function WebSpacesPage() {
                 },
             });
 
+            setLoadError(null);
             setSpaces((data.data?.webspaces ?? []) as WebSpace[]);
             const pag = data.data?.pagination ?? {};
             setPagination({
@@ -199,7 +207,7 @@ export default function WebSpacesPage() {
             });
         } catch (error) {
             console.error('Error fetching WebSpaces:', error);
-            toast.error(getApiErrorMessage(error, t, 'admin.webSpaces.messages.fetch_failed'));
+            setLoadError(getApiErrorMessage(error, t, 'admin.webSpaces.messages.fetch_failed'));
         } finally {
             setLoading(false);
         }
@@ -212,13 +220,15 @@ export default function WebSpacesPage() {
 
     const hasInstalling = spaces.some((s) => s.status === 'installing' || s.status === 'reinstalling');
 
-    useEffect(() => {
-        if (!hasInstalling) return;
-        const id = setInterval(() => {
-            void fetchSpaces();
-        }, 5000);
-        return () => clearInterval(id);
-    }, [hasInstalling, fetchSpaces]);
+    // Live: the daemon reports install / transfer results and the panel pushes an event.
+    // Polling while something installs is the fallback without the hub.
+    useLiveRefresh({
+        topics: [realtimeTopics.adminWebspaces],
+        types: ['webspaces.updated'],
+        refresh: () => void fetchSpaces(),
+        poll: hasInstalling,
+        pollMs: 5000,
+    });
 
     const handleDeleteClick = (e: React.MouseEvent, uuid: string) => {
         e.stopPropagation();
@@ -323,40 +333,6 @@ export default function WebSpacesPage() {
         return translated === key ? state : translated;
     };
 
-    const stateStyles: Record<string, string> = {
-        running: 'bg-green-500/10 text-green-600 border-green-500/20',
-        stopped: 'bg-red-500/10 text-red-600 border-red-500/20',
-        starting: 'bg-blue-500/10 text-blue-600 border-blue-500/20',
-        stopping: 'bg-orange-500/10 text-orange-600 border-orange-500/20',
-        unknown: 'bg-muted text-muted-foreground border-border/50',
-    };
-
-    const stateDotStyles: Record<string, string> = {
-        running: 'bg-green-500',
-        stopped: 'bg-red-500',
-        starting: 'bg-blue-500',
-        stopping: 'bg-orange-500',
-        unknown: 'bg-muted-foreground',
-    };
-
-    const statusStyles: Record<string, string> = {
-        installed: 'bg-green-500/10 text-green-600 border-green-500/20',
-        installing: 'bg-blue-500/10 text-blue-600 border-blue-500/20',
-        reinstalling: 'bg-blue-500/10 text-blue-600 border-blue-500/20',
-        failed: 'bg-red-500/10 text-red-600 border-red-500/20',
-        installation_failed: 'bg-red-500/10 text-red-600 border-red-500/20',
-        daemon_sync_failed: 'bg-red-500/10 text-red-600 border-red-500/20',
-    };
-
-    const statusDotStyles: Record<string, string> = {
-        installed: 'bg-green-500',
-        installing: 'bg-blue-500 animate-pulse',
-        reinstalling: 'bg-blue-500 animate-pulse',
-        failed: 'bg-red-500',
-        installation_failed: 'bg-red-500',
-        daemon_sync_failed: 'bg-red-500',
-    };
-
     const filtersActive = !!(searchQuery || filterOwner || filterNode || ownerFilter || webNodeId);
 
     return (
@@ -377,20 +353,21 @@ export default function WebSpacesPage() {
 
             <WidgetRenderer widgets={getWidgets('admin-webspaces', 'after-header')} />
 
-            <div className='bg-card/50 border-border flex flex-col items-stretch gap-4 rounded-2xl border p-4 shadow-sm backdrop-blur-md'>
+            <div className='flex flex-col items-stretch gap-3'>
                 <div className='group relative w-full flex-1'>
                     <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
                     <Input
                         placeholder={t('admin.webSpaces.search_placeholder')}
+                        aria-label={t('admin.webSpaces.search_placeholder')}
                         value={searchQuery}
                         onChange={(e) => patchFilters({ searchQuery: e.target.value })}
-                        className='h-11 w-full pl-10'
+                        className='w-full pl-9'
                     />
                 </div>
                 <div className='flex flex-col items-stretch justify-between gap-2 sm:flex-row sm:items-center'>
                     <div className='flex flex-wrap items-center gap-2'>
                         <Button
-                            variant={filterOwner ? 'default' : 'outline'}
+                            variant={filterOwner ? 'selected' : 'outline'}
                             size='sm'
                             className='h-9 text-xs'
                             onClick={() => {
@@ -406,7 +383,7 @@ export default function WebSpacesPage() {
                                 : t('admin.webSpaces.filters.user')}
                         </Button>
                         <Button
-                            variant={filterNode ? 'default' : 'outline'}
+                            variant={filterNode ? 'selected' : 'outline'}
                             size='sm'
                             className='h-9 text-xs'
                             onClick={() => {
@@ -440,49 +417,35 @@ export default function WebSpacesPage() {
 
             {loading ? (
                 <TableSkeleton count={5} />
+            ) : loadError && spaces.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void fetchSpaces()} />
             ) : spaces.length === 0 ? (
-                <EmptyState
+                <ListEmptyState
                     icon={AppWindow}
-                    title={t('admin.webSpaces.no_results')}
-                    description={t('admin.webSpaces.empty_desc')}
+                    title={t('emptyStates.webspaces.title')}
+                    description={t('emptyStates.webspaces.description')}
                     action={
                         <Button size='sm' onClick={() => router.push('/admin/webspaces/create')}>
                             <Plus className='mr-2 h-4 w-4' />
                             {t('admin.webSpaces.create')}
                         </Button>
                     }
+                    filtered={isFiltered}
+                    onClearFilters={resetFilters}
                 />
             ) : (
                 <>
                     {pagination.totalPages > 1 && (
-                        <div className='border-border bg-card/50 mb-4 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                            <Button
-                                variant='outline'
-                                size='sm'
-                                disabled={!pagination.hasPrev}
-                                onClick={() => patchFilters({ page: page - 1 })}
-                                className='gap-1.5'
-                            >
-                                <ChevronLeft className='h-4 w-4' />
-                                {t('common.previous')}
-                            </Button>
-                            <span className='text-sm font-medium'>
-                                {page} / {pagination.totalPages}
-                                {pagination.total > 0 && ` (${pagination.total} ${t('common.total')})`}
-                            </span>
-                            <Button
-                                variant='outline'
-                                size='sm'
-                                disabled={!pagination.hasNext}
-                                onClick={() => patchFilters({ page: page + 1 })}
-                                className='gap-1.5'
-                            >
-                                {t('common.next')}
-                                <ChevronRight className='h-4 w-4' />
-                            </Button>
-                        </div>
+                        <ListPagination
+                            page={page}
+                            totalPages={pagination.totalPages}
+                            totalItems={pagination.total}
+                            pageSize={pageSize}
+                            onPageChange={(nextPage) => patchFilters({ page: nextPage })}
+                            className='mb-4'
+                        />
                     )}
-                    <div className='grid grid-cols-1 gap-4'>
+                    <ResourceTable>
                         {spaces.map((space) => {
                             const state = space.state || 'stopped';
                             const busy = powering?.startsWith(space.uuid);
@@ -509,24 +472,10 @@ export default function WebSpacesPage() {
                                     badges={badges}
                                     description={
                                         <div className='mt-2 flex flex-wrap items-center gap-4'>
-                                            <span
-                                                className={cn(
-                                                    'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-sm font-medium',
-                                                    isStatusPill
-                                                        ? (statusStyles[pillKey] ?? stateStyles.unknown)
-                                                        : (stateStyles[pillKey] ?? stateStyles.unknown),
-                                                )}
-                                            >
-                                                <span
-                                                    className={cn(
-                                                        'h-2 w-2 shrink-0 rounded-full',
-                                                        isStatusPill
-                                                            ? (statusDotStyles[pillKey] ?? 'bg-muted-foreground')
-                                                            : (stateDotStyles[pillKey] ?? 'bg-muted-foreground'),
-                                                    )}
-                                                />
-                                                {isStatusPill ? statusLabel(pillKey) : stateLabel(pillKey)}
-                                            </span>
+                                            <StatusBadge
+                                                status={pillKey}
+                                                label={isStatusPill ? statusLabel(pillKey) : stateLabel(pillKey)}
+                                            />
                                             <div className='text-muted-foreground flex items-center gap-1.5 text-xs'>
                                                 <Globe className='h-3.5 w-3.5' />
                                                 <span>
@@ -546,7 +495,7 @@ export default function WebSpacesPage() {
                                             {space.ssl && (
                                                 <div className='text-muted-foreground flex items-center gap-1.5 text-xs'>
                                                     <Shield className='h-3.5 w-3.5' />
-                                                    <span>SSL</span>
+                                                    <span>{t('ui.admin.webspaces.sSL')}</span>
                                                 </div>
                                             )}
                                         </div>
@@ -606,7 +555,7 @@ export default function WebSpacesPage() {
                                             <Button
                                                 size='sm'
                                                 variant='ghost'
-                                                className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                                className='hover:text-destructive hover:bg-destructive/10'
                                                 onClick={(e) => handleDeleteClick(e, space.uuid)}
                                                 title={t('common.delete')}
                                             >
@@ -617,11 +566,12 @@ export default function WebSpacesPage() {
                                 />
                             );
                         })}
-                    </div>
+                    </ResourceTable>
 
                     {pagination.totalPages > 1 && (
                         <div className='mt-8 flex items-center justify-center gap-2'>
                             <Button
+                                aria-label={t('common.previousPage')}
                                 variant='outline'
                                 size='icon'
                                 disabled={!pagination.hasPrev}
@@ -633,6 +583,7 @@ export default function WebSpacesPage() {
                                 {page} / {pagination.totalPages}
                             </span>
                             <Button
+                                aria-label={t('common.nextPage')}
                                 variant='outline'
                                 size='icon'
                                 disabled={!pagination.hasNext}
@@ -645,25 +596,25 @@ export default function WebSpacesPage() {
                 </>
             )}
 
-            <div className='grid grid-cols-1 gap-6 md:grid-cols-2'>
-                <PageCard title={t('admin.webSpaces.help.managing.title')} icon={AppWindow}>
+            <TipGrid>
+                <TipCard title={t('admin.webSpaces.help.managing.title')} icon={AppWindow}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.webSpaces.help.managing.description')}
                     </p>
-                </PageCard>
-                <PageCard title={t('admin.webSpaces.help.resources.title')} icon={Layers}>
+                </TipCard>
+                <TipCard title={t('admin.webSpaces.help.resources.title')} icon={Layers}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.webSpaces.help.resources.description')}
                     </p>
-                </PageCard>
-                <PageCard title={t('admin.webSpaces.help.tips.title')} icon={HelpCircle} className='md:col-span-2'>
+                </TipCard>
+                <TipCard title={t('admin.webSpaces.help.tips.title')} icon={HelpCircle} className='md:col-span-2'>
                     <ul className='text-muted-foreground list-inside list-disc space-y-1 text-sm leading-relaxed'>
                         <li>{t('admin.webSpaces.help.tips.item1')}</li>
                         <li>{t('admin.webSpaces.help.tips.item2')}</li>
                         <li>{t('admin.webSpaces.help.tips.item3')}</li>
                     </ul>
-                </PageCard>
-            </div>
+                </TipCard>
+            </TipGrid>
 
             <AlertDialog open={confirmDeleteUuid !== null} onOpenChange={() => setConfirmDeleteUuid(null)}>
                 <AlertDialogContent>
@@ -733,11 +684,13 @@ export default function WebSpacesPage() {
                                         });
                                         setIsOwnerFilterModalOpen(false);
                                     }}
-                                    className='border-border/50 hover:border-primary hover:bg-primary/5 w-full rounded-xl border p-3 text-left'
+                                    className='border-border/50 hover:border-primary hover:bg-primary/5 w-full rounded-lg border p-3 text-left'
                                 >
                                     <div className='flex flex-col'>
                                         <span className='font-semibold'>{user.username}</span>
-                                        <span className='text-muted-foreground text-xs'>{user.email}</span>
+                                        <span className='text-muted-foreground text-xs'>
+                                            <Sensitive>{user.email}</Sensitive>
+                                        </span>
                                     </div>
                                 </button>
                             ))
@@ -779,12 +732,14 @@ export default function WebSpacesPage() {
                                         });
                                         setIsNodeFilterModalOpen(false);
                                     }}
-                                    className='border-border/50 hover:border-primary hover:bg-primary/5 w-full rounded-xl border p-3 text-left'
+                                    className='border-border/50 hover:border-primary hover:bg-primary/5 w-full rounded-lg border p-3 text-left'
                                 >
                                     <div className='flex flex-col'>
                                         <span className='font-semibold'>{node.name}</span>
                                         {node.fqdn && (
-                                            <span className='text-muted-foreground text-xs'>{node.fqdn}</span>
+                                            <span className='text-muted-foreground text-xs'>
+                                                <Sensitive>{node.fqdn}</Sensitive>
+                                            </span>
                                         )}
                                     </div>
                                 </button>
@@ -813,7 +768,7 @@ export default function WebSpacesPage() {
                                         variant='outline'
                                         size='sm'
                                         onClick={() => router.push(consolePath(selectedSpace))}
-                                        className='rounded-xl border-dashed'
+                                        className='rounded-lg border-dashed'
                                     >
                                         <Eye className='mr-2 h-4 w-4' />
                                         {t('admin.servers.actions.view')}
@@ -822,8 +777,8 @@ export default function WebSpacesPage() {
                             </SheetHeader>
 
                             <div className='mt-8 space-y-6'>
-                                <div className='bg-muted/30 border-border/50 rounded-2xl border p-5'>
-                                    <h4 className='text-primary mb-4 text-xs font-black tracking-widest uppercase'>
+                                <div className='fp-surface-inset rounded-lg border p-5'>
+                                    <h4 className='text-muted-foreground mb-4 text-xs font-medium'>
                                         {t('admin.webSpaces.detail.details')}
                                     </h4>
                                     <div className='space-y-4'>

@@ -15,16 +15,17 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { PageLoading } from '@/components/featherui/PageLoading';
 import * as React from 'react';
 import axios, { AxiosError } from 'axios';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { toast } from 'sonner';
-import { ArrowLeft, Lock, Loader2, Power } from 'lucide-react';
+import { ArrowLeft, Lock, Power } from 'lucide-react';
 
 import { useTranslation } from '@/contexts/TranslationContext';
 import { useServerPermissions } from '@/hooks/useServerPermissions';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
 import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
@@ -200,12 +201,7 @@ export default function NewLifecycleHookStepPage() {
     };
 
     if (permissionsLoading || checking) {
-        return (
-            <div className='flex flex-col items-center justify-center py-24'>
-                <Loader2 className='text-primary h-12 w-12 animate-spin opacity-50' />
-                <p className='text-muted-foreground mt-4 animate-pulse font-medium'>{t('common.loading')}</p>
-            </div>
-        );
+        return <PageLoading />;
     }
 
     if (!canRead) {
@@ -222,8 +218,8 @@ export default function NewLifecycleHookStepPage() {
 
     if (!featureEnabled) {
         return (
-            <div className='space-y-8 pb-12'>
-                <PageHeader
+            <div className='space-y-6 pb-12'>
+                <ServerPageHeader
                     title={t('lifecycleHooks.stepNew.title', { hookType: hookLabels[hookType] })}
                     description={stepDescription}
                     actions={
@@ -243,7 +239,7 @@ export default function NewLifecycleHookStepPage() {
     if (!canUpdate) {
         return (
             <div className='space-y-8 pb-12'>
-                <PageHeader
+                <ServerPageHeader
                     title={t('lifecycleHooks.stepNew.title', { hookType: hookLabels[hookType] })}
                     description={stepDescription}
                     actions={
@@ -264,7 +260,7 @@ export default function NewLifecycleHookStepPage() {
         <>
             <WidgetRenderer widgets={getWidgets('server-lifecycle-step-create', 'top-of-page')} />
             <div className='space-y-8 pb-12'>
-                <PageHeader
+                <ServerPageHeader
                     title={t('lifecycleHooks.stepNew.title', { hookType: hookLabels[hookType] })}
                     description={stepDescription}
                     actions={

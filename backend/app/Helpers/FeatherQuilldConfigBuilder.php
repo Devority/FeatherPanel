@@ -28,7 +28,7 @@ class FeatherQuilldConfigBuilder
 {
     public const DEFAULT_PORT = 8989;
 
-    /** Panel route for runtime config (FeatherQuilld only — not /api/remote/config). */
+    /** Panel route for runtime config (FeatherQuilld only - not /api/remote/config). */
     public const REMOTE_CONFIG_PATH = '/api/quilld-remote/config';
 
     /** Panel route for panel health checks from FeatherQuilld. */
@@ -391,10 +391,10 @@ class FeatherQuilldConfigBuilder
             if ($keyAlgorithm !== '') {
                 $sftp['key_algorithm'] = $keyAlgorithm;
             }
-        }
 
-        if ($disablePassword) {
-            $sftp['disable_password_auth'] = true;
+            // Always emit so toggling the node setting off propagates to the
+            // daemon's merged runtime config (deep-merge keeps stale true).
+            $sftp['disable_password_auth'] = $disablePassword;
         }
 
         return $sftp;

@@ -100,6 +100,11 @@ class VmSubuser
             }
         }
 
+        // System VDS never get subusers.
+        if (VmInstance::isSystem(VmInstance::getById((int) $data['vm_instance_id']))) {
+            return null;
+        }
+
         $pdo = Database::getPdoConnection();
         $stmt = $pdo->prepare('
             INSERT INTO ' . self::$table . ' (user_id, vm_instance_id, permissions)
@@ -152,7 +157,7 @@ class VmSubuser
 
         foreach ($allowed as $field) {
             if (array_key_exists($field, $data)) {
-                $updates[] = "$field = :$field";
+                $updates[] = "`$field` = :$field";
                 $params[$field] = $field === 'permissions' && is_array($data[$field])
                     ? json_encode($data[$field])
                     : $data[$field];
@@ -182,6 +187,22 @@ class VmSubuser
         $pdo = Database::getPdoConnection();
         $stmt = $pdo->prepare('DELETE FROM ' . self::$table . ' WHERE id = :id');
         $stmt->execute(['id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Delete a subuser only if it belongs to the given VM instance.
+     */
+    public static function deleteForVmInstance(int $id, int $vmInstanceId): bool
+    {
+        if ($id <= 0 || $vmInstanceId <= 0) {
+            return false;
+        }
+
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare('DELETE FROM ' . self::$table . ' WHERE id = :id AND vm_instance_id = :vm_instance_id');
+        $stmt->execute(['id' => $id, 'vm_instance_id' => $vmInstanceId]);
 
         return $stmt->rowCount() > 0;
     }

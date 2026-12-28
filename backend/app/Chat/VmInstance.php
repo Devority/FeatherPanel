@@ -28,23 +28,44 @@ class VmInstance
      *
      * @return array<int, mixed>
      */
-    public static function getAll(int $page = 1, int $limit = 25, ?string $search = null): array
+    /**
+     * Whether an instance row is a system (infrastructure) VDS: owned by the panel, not by a user.
+     */
+    public static function isSystem(?array $instance): bool
+    {
+        return $instance !== null && (int) ($instance['is_system'] ?? 0) === 1;
+    }
+
+    public static function getAll(int $page = 1, int $limit = 25, ?string $search = null, ?array $allowedVmNodeIds = null, ?bool $isSystem = null): array
     {
         $pdo = Database::getPdoConnection();
         $offset = ($page - 1) * $limit;
 
-        $where = '';
+        $whereParts = [];
         $params = [];
 
         if (!empty($search)) {
-            $where = 'WHERE i.hostname LIKE :search
-                   OR i.ip_address LIKE :search
-                   OR i.pve_node LIKE :search
-                   OR CAST(i.vmid AS CHAR) LIKE :search
-                   OR u.username LIKE :search
-                   OR u.email LIKE :search';
+            $whereParts[] = '(i.hostname LIKE :search OR i.ip_address LIKE :search OR i.pve_node LIKE :search OR CAST(i.vmid AS CHAR) LIKE :search OR u.username LIKE :search OR u.email LIKE :search)';
             $params['search'] = '%' . $search . '%';
         }
+        if ($isSystem !== null) {
+            $whereParts[] = $isSystem ? 'i.is_system = 1' : 'i.is_system = 0';
+        }
+        if ($allowedVmNodeIds !== null) {
+            $allowedVmNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedVmNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedVmNodeIds === []) {
+                $whereParts[] = '1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedVmNodeIds as $index => $nodeId) {
+                    $key = 'allowed_vm_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $whereParts[] = 'i.vm_node_id IN (' . implode(',', $holders) . ')';
+            }
+        }
+        $where = $whereParts === [] ? '' : 'WHERE ' . implode(' AND ', $whereParts);
 
         $stmt = $pdo->prepare("
             SELECT
@@ -117,6 +138,38 @@ class VmInstance
         return $stmt->fetch(\PDO::FETCH_ASSOC) ?: null;
     }
 
+    /**
+     * Find an instance by the ID a billing system gave it (WHMCS service ID and the like).
+     */
+    public static function getByExternalId(string $externalId): ?array
+    {
+        $externalId = trim($externalId);
+        if ($externalId === '') {
+            return null;
+        }
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare('SELECT id FROM featherpanel_vm_instances WHERE external_id = :external_id LIMIT 1');
+        $stmt->execute(['external_id' => $externalId]);
+        $id = $stmt->fetchColumn();
+
+        return $id === false ? null : self::getById((int) $id, $pdo);
+    }
+
+    /**
+     * Set or clear the external ID. Kept out of update() so only admin callers can change it.
+     */
+    public static function setExternalId(int $id, ?string $externalId): bool
+    {
+        $externalId = $externalId === null ? null : trim($externalId);
+        if ($externalId === '') {
+            $externalId = null;
+        }
+        $pdo = Database::getPdoConnection();
+        $stmt = $pdo->prepare('UPDATE featherpanel_vm_instances SET external_id = :external_id WHERE id = :id');
+
+        return $stmt->execute(['external_id' => $externalId, 'id' => $id]);
+    }
+
     public static function getByVmidAndNode(int $vmid, int $nodeId): ?array
     {
         $pdo = Database::getPdoConnection();
@@ -135,22 +188,35 @@ class VmInstance
         return $stmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
     }
 
-    public static function countAll(?string $search = null): int
+    public static function countAll(?string $search = null, ?array $allowedVmNodeIds = null, ?bool $isSystem = null): int
     {
         $pdo = Database::getPdoConnection();
 
-        $where = '';
+        $whereParts = [];
         $params = [];
 
         if (!empty($search)) {
-            $where = 'WHERE i.hostname LIKE :search
-                   OR i.ip_address LIKE :search
-                   OR i.pve_node LIKE :search
-                   OR CAST(i.vmid AS CHAR) LIKE :search
-                   OR u.username LIKE :search
-                   OR u.email LIKE :search';
+            $whereParts[] = '(i.hostname LIKE :search OR i.ip_address LIKE :search OR i.pve_node LIKE :search OR CAST(i.vmid AS CHAR) LIKE :search OR u.username LIKE :search OR u.email LIKE :search)';
             $params['search'] = '%' . $search . '%';
         }
+        if ($isSystem !== null) {
+            $whereParts[] = $isSystem ? 'i.is_system = 1' : 'i.is_system = 0';
+        }
+        if ($allowedVmNodeIds !== null) {
+            $allowedVmNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedVmNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedVmNodeIds === []) {
+                $whereParts[] = '1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedVmNodeIds as $index => $nodeId) {
+                    $key = 'allowed_vm_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $whereParts[] = 'i.vm_node_id IN (' . implode(',', $holders) . ')';
+            }
+        }
+        $where = $whereParts === [] ? '' : 'WHERE ' . implode(' AND ', $whereParts);
 
         $stmt = $pdo->prepare("
             SELECT COUNT(*)
@@ -168,13 +234,27 @@ class VmInstance
      *
      * @return array<int, mixed>
      */
-    public static function getByUserUuid(string $userUuid, int $page = 1, int $limit = 25, ?string $search = null): array
+    public static function getByUserUuid(string $userUuid, int $page = 1, int $limit = 25, ?string $search = null, ?array $allowedVmNodeIds = null): array
     {
         $pdo = Database::getPdoConnection();
         $offset = ($page - 1) * $limit;
 
         $where = 'WHERE i.user_uuid = :user_uuid';
         $params = ['user_uuid' => $userUuid];
+        if ($allowedVmNodeIds !== null) {
+            $allowedVmNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedVmNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedVmNodeIds === []) {
+                $where .= ' AND 1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedVmNodeIds as $index => $nodeId) {
+                    $key = 'allowed_vm_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $where .= ' AND i.vm_node_id IN (' . implode(',', $holders) . ')';
+            }
+        }
 
         if (!empty($search)) {
             $where .= ' AND (
@@ -218,12 +298,26 @@ class VmInstance
         return $stmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
     }
 
-    public static function countByUserUuid(string $userUuid, ?string $search = null): int
+    public static function countByUserUuid(string $userUuid, ?string $search = null, ?array $allowedVmNodeIds = null): int
     {
         $pdo = Database::getPdoConnection();
 
         $where = 'WHERE i.user_uuid = :user_uuid';
         $params = ['user_uuid' => $userUuid];
+        if ($allowedVmNodeIds !== null) {
+            $allowedVmNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedVmNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedVmNodeIds === []) {
+                $where .= ' AND 1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedVmNodeIds as $index => $nodeId) {
+                    $key = 'allowed_vm_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $where .= ' AND i.vm_node_id IN (' . implode(',', $holders) . ')';
+            }
+        }
 
         if (!empty($search)) {
             $where .= ' AND (
@@ -246,11 +340,28 @@ class VmInstance
     }
 
     /** Returns ['running' => N, 'stopped' => N, ...] */
-    public static function countByStatus(): array
+    public static function countByStatus(?array $allowedVmNodeIds = null): array
     {
         $pdo = Database::getPdoConnection();
-        $stmt = $pdo->prepare('SELECT status, COUNT(*) AS cnt FROM featherpanel_vm_instances GROUP BY status');
-        $stmt->execute();
+        $sql = 'SELECT status, COUNT(*) AS cnt FROM featherpanel_vm_instances';
+        $params = [];
+        if ($allowedVmNodeIds !== null) {
+            $allowedVmNodeIds = array_values(array_unique(array_filter(array_map('intval', $allowedVmNodeIds), static fn (int $id): bool => $id > 0)));
+            if ($allowedVmNodeIds === []) {
+                $sql .= ' WHERE 1=0';
+            } else {
+                $holders = [];
+                foreach ($allowedVmNodeIds as $index => $nodeId) {
+                    $key = 'allowed_vm_node_' . $index;
+                    $holders[] = ':' . $key;
+                    $params[$key] = $nodeId;
+                }
+                $sql .= ' WHERE vm_node_id IN (' . implode(',', $holders) . ')';
+            }
+        }
+        $sql .= ' GROUP BY status';
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
         $result = [];
         foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
             $result[$row['status']] = (int) $row['cnt'];
@@ -283,13 +394,13 @@ class VmInstance
         $pdo = $pdo ?? Database::getPdoConnection();
         $stmt = $pdo->prepare('
             INSERT INTO featherpanel_vm_instances
-                (vmid, vm_node_id, user_uuid, pve_node, plan_id, template_id, vm_type,
+                (vmid, vm_node_id, user_uuid, is_system, pve_node, plan_id, template_id, vm_type,
                  hostname, status, ip_address, ip6_prefix, subnet_mask, gateway, vm_ip_id, notes, backup_limit, backup_retention_mode,
-                 memory, cpus, cores, disk_gb, on_boot)
+                 memory, cpus, cores, disk_gb, on_boot, external_id)
             VALUES
-                (:vmid, :vm_node_id, :user_uuid, :pve_node, :plan_id, :template_id, :vm_type,
+                (:vmid, :vm_node_id, :user_uuid, :is_system, :pve_node, :plan_id, :template_id, :vm_type,
                  :hostname, :status, :ip_address, :ip6_prefix, :subnet_mask, :gateway, :vm_ip_id, :notes, :backup_limit, :backup_retention_mode,
-                 :memory, :cpus, :cores, :disk_gb, :on_boot)
+                 :memory, :cpus, :cores, :disk_gb, :on_boot, :external_id)
         ');
         $brm = null;
         if (isset($data['backup_retention_mode']) && is_string($data['backup_retention_mode'])) {
@@ -301,7 +412,9 @@ class VmInstance
         $stmt->execute([
             'vmid' => (int) $data['vmid'],
             'vm_node_id' => (int) $data['vm_node_id'],
-            'user_uuid' => $data['user_uuid'] ?? null,
+            // A system VDS belongs to the panel: it never has a user.
+            'user_uuid' => !empty($data['is_system']) ? null : ($data['user_uuid'] ?? null),
+            'is_system' => !empty($data['is_system']) ? 1 : 0,
             'pve_node' => $data['pve_node'] ?? null,
             'plan_id' => isset($data['plan_id']) ? (int) $data['plan_id'] : null,
             'template_id' => isset($data['template_id']) ? (int) $data['template_id'] : null,
@@ -321,6 +434,7 @@ class VmInstance
             'cores' => isset($data['cores']) ? (int) $data['cores'] : 1,
             'disk_gb' => isset($data['disk_gb']) ? (int) $data['disk_gb'] : 10,
             'on_boot' => isset($data['on_boot']) ? (int) (bool) $data['on_boot'] : 1,
+            'external_id' => isset($data['external_id']) && is_string($data['external_id']) && trim($data['external_id']) !== '' ? trim($data['external_id']) : null,
         ]);
 
         return self::getById((int) $pdo->lastInsertId(), $pdo);
@@ -335,7 +449,7 @@ class VmInstance
      */
     public static function update(int $id, array $data): bool
     {
-        $allowed = ['hostname', 'notes', 'user_uuid', 'vm_ip_id', 'memory', 'cpus', 'cores', 'disk_gb', 'on_boot', 'suspended', 'suspension_reason', 'suspended_at', 'suspended_by_uuid', 'backup_limit', 'backup_retention_mode'];
+        $allowed = ['hostname', 'notes', 'user_uuid', 'is_system', 'vm_ip_id', 'memory', 'cpus', 'cores', 'disk_gb', 'on_boot', 'suspended', 'suspension_reason', 'suspended_at', 'suspended_by_uuid', 'backup_limit', 'backup_retention_mode', 'snapshot_limit', 'iso_mode', 'bandwidth_limit_gb', 'expires_at'];
         $updates = [];
         $params = ['id' => $id];
 
@@ -350,6 +464,60 @@ class VmInstance
                 }
                 $updates[] = 'backup_limit = :backup_limit';
                 $params['backup_limit'] = $val;
+
+                continue;
+            }
+            if ($key === 'iso_mode') {
+                $raw = $data[$key];
+                if ($raw === null || $raw === '' || $raw === 'inherit') {
+                    $updates[] = 'iso_mode = NULL';
+                } elseif (in_array($raw, ['provider', 'provider_user', 'disabled'], true)) {
+                    $updates[] = 'iso_mode = :iso_mode';
+                    $params['iso_mode'] = $raw;
+                }
+
+                continue;
+            }
+            if ($key === 'expires_at') {
+                // A new expiry date re-arms the "expires soon" warning.
+                $raw = $data[$key];
+                if ($raw === null || $raw === '') {
+                    $updates[] = 'expires_at = NULL';
+                } elseif (is_string($raw) && strtotime($raw) !== false) {
+                    $updates[] = 'expires_at = :expires_at';
+                    $params['expires_at'] = date('Y-m-d H:i:s', (int) strtotime($raw));
+                } else {
+                    continue;
+                }
+                $updates[] = 'expiry_warned_at = NULL';
+
+                continue;
+            }
+            if ($key === 'bandwidth_limit_gb') {
+                $raw = $data[$key];
+                if ($raw === null || $raw === '') {
+                    $updates[] = 'bandwidth_limit_gb = NULL';
+                } elseif (is_numeric($raw) && (int) $raw >= 0 && (int) $raw <= 10000000) {
+                    $updates[] = 'bandwidth_limit_gb = :bandwidth_limit_gb';
+                    $params['bandwidth_limit_gb'] = (int) $raw;
+                }
+
+                continue;
+            }
+            if ($key === 'is_system') {
+                $updates[] = 'is_system = :is_system';
+                $params['is_system'] = !empty($data[$key]) ? 1 : 0;
+
+                continue;
+            }
+            if ($key === 'snapshot_limit') {
+                $raw = $data[$key];
+                if ($raw === null || $raw === '') {
+                    $updates[] = 'snapshot_limit = NULL';
+                } elseif (is_numeric($raw) && (int) $raw >= 0 && (int) $raw <= 100) {
+                    $updates[] = 'snapshot_limit = :snapshot_limit';
+                    $params['snapshot_limit'] = (int) $raw;
+                }
 
                 continue;
             }
@@ -398,7 +566,7 @@ class VmInstance
                 continue;
             }
             if ($key === 'hostname' || $key === 'notes') {
-                $updates[] = $key . ' = :' . $key;
+                $updates[] = '`' . $key . '` = :' . $key;
                 $params[$key] = $data[$key] === null ? null : (is_string($data[$key]) ? trim($data[$key]) : $data[$key]);
                 continue;
             }
@@ -407,7 +575,7 @@ class VmInstance
                 if ($val <= 0) {
                     continue;
                 }
-                $updates[] = $key . ' = :' . $key;
+                $updates[] = '`' . $key . '` = :' . $key;
                 $params[$key] = $val;
                 continue;
             }
@@ -422,7 +590,7 @@ class VmInstance
                 continue;
             }
             if ($key === 'suspension_reason' || $key === 'suspended_by_uuid') {
-                $updates[] = $key . ' = :' . $key;
+                $updates[] = '`' . $key . '` = :' . $key;
                 $params[$key] = $data[$key] === null ? null : (is_string($data[$key]) ? trim($data[$key]) : $data[$key]);
 
                 continue;

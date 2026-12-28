@@ -19,17 +19,18 @@ import { use, useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import type { OnMount } from '@monaco-editor/react';
 import { toast } from 'sonner';
-import { FileCode, Loader2, Lock, Monitor, Save, Smartphone } from 'lucide-react';
+import { Loader2, Lock, Monitor, Save, Smartphone } from 'lucide-react';
 import { FileManagerApiProvider, useFileManagerApi } from '@/contexts/FileManagerApiContext';
 import { isFileNotFoundError } from '@/lib/files-api';
 import { webspaceFilesApi } from '@/lib/webspace-files-api';
 import { useWebSpacePermissions } from '@/hooks/useWebSpacePermissions';
 import { WebSpaceSubuserPermissions } from '@/lib/webspace-permissions';
 import { useFileEditorEngine } from '@/hooks/useFileEditorEngine';
-import { useSaveShortcut } from '@/hooks/useSaveShortcut';
+import { getSaveShortcutLabel, useSaveShortcut } from '@/hooks/useSaveShortcut';
+import { EditorFileInfo } from '@/components/server/files/EditorFileInfo';
 import { useTheme } from '@/contexts/ThemeContext';
 import { Button } from '@/components/featherui/Button';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { WebSpacePageHeader as PageHeader } from '@/components/webspace/WebSpacePageHeader';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { FileTextEditor } from '@/components/server/files/FileTextEditor';
 import { WebSpacePageWidgets } from '@/components/webspace/WebSpacePageWidgets';
@@ -140,10 +141,10 @@ function WebSpaceFileEditorInner({
     if (permissionsLoading) {
         return (
             <div className='relative flex min-h-screen flex-col gap-6 overflow-hidden pb-20'>
-                <div className='border-border/50 bg-card/50 relative flex min-h-[600px] flex-1 items-center justify-center overflow-hidden rounded-4xl border p-1 backdrop-blur-3xl'>
+                <div className='fp-surface relative flex min-h-[600px] flex-1 items-center justify-center overflow-hidden rounded-lg border p-1'>
                     <div className='relative z-10 flex flex-col items-center gap-6'>
                         <Loader2 className='text-primary h-10 w-10 animate-spin' />
-                        <p className='text-muted-foreground text-xs font-medium tracking-[0.3em] uppercase'>
+                        <p className='text-muted-foreground text-xs font-medium'>
                             {t('files.editor.loading_description')}
                         </p>
                     </div>
@@ -164,13 +165,13 @@ function WebSpaceFileEditorInner({
         return (
             <div className='relative flex min-h-screen flex-col gap-6 overflow-hidden pb-20'>
                 <div className='animate-pulse'>
-                    <div className='mb-2 h-8 w-48 rounded-lg bg-white/5' />
-                    <div className='h-4 w-96 rounded-lg bg-white/5' />
+                    <div className='bg-muted/40 mb-2 h-8 w-48 rounded-lg' />
+                    <div className='bg-muted/40 h-4 w-96 rounded-lg' />
                 </div>
-                <div className='border-border/50 bg-card/50 relative flex min-h-[600px] flex-1 items-center justify-center overflow-hidden rounded-4xl border p-1 backdrop-blur-3xl'>
+                <div className='fp-surface relative flex min-h-[600px] flex-1 items-center justify-center overflow-hidden rounded-lg border p-1'>
                     <div className='relative z-10 flex flex-col items-center gap-6'>
                         <Loader2 className='text-primary h-10 w-10 animate-spin' />
-                        <p className='text-muted-foreground text-xs font-medium tracking-[0.3em] uppercase'>
+                        <p className='text-muted-foreground text-xs font-medium'>
                             {t('files.editor.loading_description')}
                         </p>
                     </div>
@@ -186,22 +187,16 @@ function WebSpaceFileEditorInner({
                 description={t('files.editor.description', { path: fullPath })}
             />
 
-            <div className='border-border/50 bg-card/50 group hover:border-border/80 relative flex min-h-[70vh] flex-1 flex-col overflow-hidden rounded-4xl border p-1 backdrop-blur-3xl transition-all'>
-                <div className='border-border/10 bg-muted/30 flex shrink-0 items-center justify-between border-b p-3'>
-                    <div className='flex items-center gap-3'>
-                        <div className='bg-primary/10 text-primary border-primary/20 flex h-9 w-9 items-center justify-center rounded-xl border'>
-                            <FileCode className='h-5 w-5' />
-                        </div>
-                        <div className='flex flex-col'>
-                            <span className='text-foreground/80 text-xs font-bold tracking-widest uppercase'>
-                                {fileName}
-                            </span>
-                            <span className='text-muted-foreground text-[10px] font-medium tracking-tighter uppercase'>
-                                {editorEngineLabel}
-                            </span>
-                        </div>
-                    </div>
-                    <div className='flex flex-wrap items-center justify-end gap-2 sm:gap-3'>
+            <div className='fp-surface group hover:border-border/80 relative flex min-h-[70vh] flex-1 flex-col overflow-hidden rounded-lg border p-1 transition-all'>
+                <div className='border-border/40 bg-muted/30 flex shrink-0 flex-col gap-3 border-b p-3 sm:flex-row sm:items-center sm:justify-between'>
+                    <EditorFileInfo
+                        fileName={fileName}
+                        directory={directory}
+                        engineLabel={editorEngineLabel}
+                        dirty={content !== originalContent}
+                        saving={saving}
+                    />
+                    <div className='flex flex-wrap items-center gap-2 sm:justify-end sm:gap-3'>
                         <Button
                             size='sm'
                             variant='outline'
@@ -221,7 +216,7 @@ function WebSpaceFileEditorInner({
                             </span>
                         </Button>
                         {!canEdit && (
-                            <div className='flex items-center gap-2 rounded-lg border border-yellow-500/20 bg-yellow-500/10 px-3 py-1 text-xs font-bold tracking-wider text-yellow-600 uppercase dark:text-yellow-400'>
+                            <div className='text-foreground flex items-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.04] px-3 py-1 text-xs font-medium [&_svg]:text-amber-500'>
                                 <Lock className='h-3 w-3' />
                                 {t('files.editor.read_only')}
                             </div>
@@ -251,6 +246,9 @@ function WebSpaceFileEditorInner({
                                 <Save className='mr-2 h-4 w-4' />
                             )}
                             {t('files.editor.save_changes')}
+                            <kbd className='ml-2 hidden rounded border border-current/25 px-1 font-mono text-xs leading-4 opacity-75 sm:inline'>
+                                {getSaveShortcutLabel()}
+                            </kbd>
                         </Button>
                     </div>
                 </div>

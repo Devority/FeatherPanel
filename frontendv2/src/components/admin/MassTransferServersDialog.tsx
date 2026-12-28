@@ -23,6 +23,7 @@ import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Dialog, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Checkbox } from '@/components/ui/checkbox';
+import { RestorePowerStateOption } from '@/components/admin/RestorePowerStateOption';
 import { toast } from 'sonner';
 import { ArrowLeftRight, ChevronRight, Loader2, Search } from 'lucide-react';
 import {
@@ -34,6 +35,7 @@ import {
     AlertDialogHeader,
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Sensitive } from '@/components/common/Sensitive';
 
 interface ApiNode {
     id: number;
@@ -86,6 +88,7 @@ export function MassTransferServersDialog({
     const [moveAll, setMoveAll] = useState(false);
     const [confirmOpen, setConfirmOpen] = useState(false);
     const [submitting, setSubmitting] = useState(false);
+    const [restorePowerState, setRestorePowerState] = useState(true);
 
     const resetState = useCallback(() => {
         setSelectedNode(null);
@@ -193,6 +196,7 @@ export function MassTransferServersDialog({
                 destination_node_id: selectedNode.id,
                 move_all: moveAll,
                 server_ids: moveAll ? undefined : Array.from(selectedIds),
+                restore_power_state: restorePowerState,
             });
             const initiated = data?.data?.initiated_count ?? 0;
             const failed = data?.data?.failed_count ?? 0;
@@ -234,19 +238,25 @@ export function MassTransferServersDialog({
                 </DialogHeader>
                 <div className='space-y-6'>
                     <div className='space-y-2'>
-                        <label className='text-sm font-bold'>{t('admin.node.mass_transfer.destination_node')}</label>
+                        <label className='text-sm font-semibold'>
+                            {t('admin.node.mass_transfer.destination_node')}
+                        </label>
                         <Button
                             variant='outline'
-                            className='border-border bg-background/50 h-12 w-full justify-between rounded-xl border px-4'
+                            className='fp-surface-inset h-9 w-full justify-between rounded-md border px-4'
                             onClick={() => {
                                 fetchNodes();
                                 setNodeModalOpen(true);
                             }}
                         >
                             <span className={selectedNode ? 'text-foreground font-medium' : 'text-muted-foreground'}>
-                                {selectedNode
-                                    ? `${selectedNode.name} (${selectedNode.fqdn})`
-                                    : t('admin.node.mass_transfer.select_destination')}
+                                {selectedNode ? (
+                                    <>
+                                        {selectedNode.name} (<Sensitive>{selectedNode.fqdn}</Sensitive>)
+                                    </>
+                                ) : (
+                                    t('admin.node.mass_transfer.select_destination')
+                                )}
                             </span>
                             <ChevronRight className='text-muted-foreground h-4 w-4' />
                         </Button>
@@ -260,35 +270,35 @@ export function MassTransferServersDialog({
 
                     {preview && !loadingPreview && (
                         <>
-                            <div className='bg-muted/30 grid grid-cols-2 gap-3 rounded-xl border p-4 text-sm sm:grid-cols-4'>
+                            <div className='fp-surface-inset grid grid-cols-2 gap-3 rounded-lg border p-4 text-sm sm:grid-cols-4'>
                                 <div>
                                     <p className='text-muted-foreground text-xs'>
                                         {t('admin.node.mass_transfer.transferable')}
                                     </p>
-                                    <p className='font-bold'>{transferable.length}</p>
+                                    <p className='font-semibold'>{transferable.length}</p>
                                 </div>
                                 <div>
                                     <p className='text-muted-foreground text-xs'>
                                         {t('admin.node.mass_transfer.allocations_needed')}
                                     </p>
-                                    <p className='font-bold'>{selectedAllocNeeded}</p>
+                                    <p className='font-semibold'>{selectedAllocNeeded}</p>
                                 </div>
                                 <div>
                                     <p className='text-muted-foreground text-xs'>
                                         {t('admin.node.mass_transfer.free_on_destination')}
                                     </p>
-                                    <p className='font-bold'>{preview.free_allocations_on_destination}</p>
+                                    <p className='font-semibold'>{preview.free_allocations_on_destination}</p>
                                 </div>
                                 <div>
                                     <p className='text-muted-foreground text-xs'>
                                         {t('admin.node.mass_transfer.batch_limit')}
                                     </p>
-                                    <p className='font-bold'>{preview.max_per_request}</p>
+                                    <p className='font-semibold'>{preview.max_per_request}</p>
                                 </div>
                             </div>
 
                             {!hasEnoughAllocations && selectedCount > 0 && (
-                                <p className='rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-600'>
+                                <p className='rounded-lg border border-red-500/25 bg-red-500/[0.06] p-3 text-sm text-red-600'>
                                     {t('admin.node.mass_transfer.insufficient_allocations')}
                                 </p>
                             )}
@@ -323,7 +333,7 @@ export function MassTransferServersDialog({
                                     transferable.map((server) => (
                                         <label
                                             key={server.id}
-                                            className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition-colors ${
+                                            className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors ${
                                                 moveAll || selectedIds.has(server.id)
                                                     ? 'border-primary/40 bg-primary/5'
                                                     : 'border-border/50 hover:bg-muted/40'
@@ -335,7 +345,7 @@ export function MassTransferServersDialog({
                                                 onCheckedChange={() => toggleServer(server.id)}
                                             />
                                             <div className='min-w-0 flex-1'>
-                                                <p className='truncate text-sm font-bold'>{server.name}</p>
+                                                <p className='truncate text-sm font-semibold'>{server.name}</p>
                                                 <p className='text-muted-foreground text-xs'>
                                                     {t('admin.node.mass_transfer.allocations_per_server', {
                                                         count: String(server.allocations_needed),
@@ -355,6 +365,14 @@ export function MassTransferServersDialog({
                                 </p>
                             )}
                         </>
+                    )}
+
+                    {preview && (
+                        <RestorePowerStateOption
+                            checked={restorePowerState}
+                            onChange={setRestorePowerState}
+                            disabled={submitting}
+                        />
                     )}
 
                     <div className='flex justify-end gap-2 border-t pt-4'>
@@ -397,7 +415,7 @@ export function MassTransferServersDialog({
                                 setNodeSearch(e.target.value);
                                 fetchNodes(e.target.value);
                             }}
-                            className='h-11 pl-10'
+                            className='pl-9'
                         />
                     </div>
                     <div className='custom-scrollbar max-h-87.5 space-y-2 overflow-y-auto pr-1'>
@@ -413,10 +431,12 @@ export function MassTransferServersDialog({
                                     key={node.id}
                                     type='button'
                                     onClick={() => handleSelectNode(node)}
-                                    className='border-border/50 hover:bg-muted/50 w-full rounded-xl border p-4 text-left transition-all'
+                                    className='border-border/50 hover:bg-muted/50 w-full rounded-lg border p-4 text-left transition-all'
                                 >
-                                    <p className='text-sm font-bold'>{node.name}</p>
-                                    <p className='text-muted-foreground text-xs'>{node.fqdn}</p>
+                                    <p className='text-sm font-semibold'>{node.name}</p>
+                                    <p className='text-muted-foreground text-xs'>
+                                        <Sensitive>{node.fqdn}</Sensitive>
+                                    </p>
                                 </button>
                             ))
                         )}

@@ -50,7 +50,7 @@ class PhpPgAdmin
             return;
         }
 
-        App::getInstance(true)->getLogger()->info('phpPgAdmin marker present but files missing — reinstalling');
+        App::getInstance(true)->getLogger()->info('phpPgAdmin marker present but files missing - reinstalling');
         self::download();
     }
 
@@ -130,6 +130,16 @@ class PhpPgAdmin
     public static function targetPath(): string
     {
         return dirname(__DIR__, 2) . '/public/ppa';
+    }
+
+    public static function getInstalledMarkerPath(): string
+    {
+        return dirname(__DIR__, 2) . '/storage/config/' . self::INSTALLED_MARKER;
+    }
+
+    public static function hasInstalledMarker(): bool
+    {
+        return is_file(self::getInstalledMarkerPath());
     }
 
     private static function writeConfig(string $targetPath): void
@@ -250,16 +260,6 @@ PHP;
                 );
             }
         }
-    }
-
-    private static function getInstalledMarkerPath(): string
-    {
-        return dirname(__DIR__, 2) . '/storage/config/' . self::INSTALLED_MARKER;
-    }
-
-    private static function hasInstalledMarker(): bool
-    {
-        return is_file(self::getInstalledMarkerPath());
     }
 
     private static function writeInstalledMarker(): void

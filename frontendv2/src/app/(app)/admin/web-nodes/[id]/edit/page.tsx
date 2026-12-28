@@ -15,14 +15,19 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { cn } from '@/lib/utils';
+import { SIDE_TAB_TRIGGER, SIDE_TABS_LIST_MD } from '@/components/ui/side-tabs';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter, useParams, useSearchParams } from 'next/navigation';
 import axios from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
+import { useSettings } from '@/contexts/SettingsContext';
+import { isEnabledUnlessExplicitlyFalse } from '@/lib/utils';
 import { getApiErrorMessage } from '@/lib/api-errors';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
-import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Tabs, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetContent } from '@/components/ui/sheet';
 import { Input } from '@/components/featherui/Input';
 import { toast } from 'sonner';
@@ -39,9 +44,8 @@ import {
     Loader2,
     Search as SearchIcon,
     MapPin,
-    ChevronLeft,
-    ChevronRight,
     HeartPulse,
+    Activity,
     Stethoscope,
     Package,
     ArrowUpCircle,
@@ -61,6 +65,7 @@ import { DiagnosticsTab } from './DiagnosticsTab';
 import { PackageManagerTab } from './PackageManagerTab';
 import { SelfUpdateTab } from './SelfUpdateTab';
 import { HostingSetupTab } from './HostingSetupTab';
+import { DaemonHealthPanel } from '@/components/admin/daemon-health';
 import {
     type WebNodeForm,
     defaultWebNodeForm,
@@ -70,9 +75,14 @@ import {
     getFirstWebNodeErrorTab,
     getWebNodeTabLabelKey,
 } from '../../types';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
+import { useIpMask } from '@/hooks/useIpMask';
+import { ListPagination } from '@/components/featherui/ListPagination';
 
 const WEB_NODE_EDIT_TABS = new Set([
     'status',
+    'metrics',
     'diagnostics',
     'packages',
     'self-update',
@@ -98,6 +108,11 @@ interface Location {
 
 export default function EditWebNodePage() {
     const { t } = useTranslation();
+    const { settings } = useSettings();
+    const daemonHealthEnabled = isEnabledUnlessExplicitlyFalse(settings?.node_daemon_health_enabled);
+    const diagnosticsEnabled = isEnabledUnlessExplicitlyFalse(settings?.node_diagnostics_enabled);
+    const systemLogsEnabled = isEnabledUnlessExplicitlyFalse(settings?.node_system_logs_enabled);
+    const privacyMask = useIpMask();
     const router = useRouter();
     const params = useParams();
     const searchParams = useSearchParams();
@@ -124,6 +139,7 @@ export default function EditWebNodePage() {
     const [debouncedLocationSearch, setDebouncedLocationSearch] = useState('');
 
     const [form, setForm] = useState<WebNodeForm>(defaultWebNodeForm());
+    const { dirty: unsaved, markClean, restore: restoreForm } = useFormBaseline(form);
     const [errors, setErrors] = useState<Record<string, string>>({});
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('admin-web-node-edit');
@@ -254,6 +270,7 @@ export default function EditWebNodePage() {
                 proxyBackendHost: node.proxyBackendHost || '127.0.0.1',
                 proxyBackendBindHost: node.proxyBackendBindHost || '127.0.0.1',
             });
+            markClean();
         } catch (error) {
             console.error('Error loading web node:', error);
             toast.error(getApiErrorMessage(error, t, 'admin.webNodes.messages.fetch_failed'));
@@ -261,7 +278,7 @@ export default function EditWebNodePage() {
         } finally {
             setLoading(false);
         }
-    }, [id, router, t]);
+    }, [id, router, t, markClean]);
 
     useEffect(() => {
         if (id) void fetchInitialData();
@@ -286,7 +303,12 @@ export default function EditWebNodePage() {
     const tabs = useMemo(
         () => [
             { id: 'status', label: t('admin.webNodes.status.tab'), icon: HeartPulse },
-            { id: 'diagnostics', label: t('admin.webNodes.diagnostics.tab'), icon: Stethoscope },
+            ...(daemonHealthEnabled
+                ? [{ id: 'metrics', label: t('admin.webNodes.daemonHealth.tab'), icon: Activity }]
+                : []),
+            ...(diagnosticsEnabled
+                ? [{ id: 'diagnostics', label: t('admin.webNodes.diagnostics.tab'), icon: Stethoscope }]
+                : []),
             { id: 'packages', label: t('admin.webNodes.packages.tab'), icon: Package },
             { id: 'self-update', label: t('admin.webNodes.selfUpdate.tab'), icon: ArrowUpCircle },
             { id: 'hosting', label: t('admin.webNodes.hostingSetup.tab'), icon: Globe },
@@ -297,7 +319,7 @@ export default function EditWebNodePage() {
             { id: 'advanced', label: t('admin.webNodes.form.advanced'), icon: Shield },
             { id: 'quilld', label: t('admin.webNodes.form.quilld_config'), icon: Terminal },
         ],
-        [t],
+        [t, daemonHealthEnabled, diagnosticsEnabled],
     );
 
     useEffect(() => {
@@ -372,7 +394,7 @@ export default function EditWebNodePage() {
                 title={form.name || t('admin.webNodes.form.edit_title')}
                 description={
                     form.fqdn
-                        ? `${t('admin.webNodes.form.edit_description')} · ${form.fqdn}`
+                        ? `${t('admin.webNodes.form.edit_description')} · ${privacyMask.text(form.fqdn)}`
                         : t('admin.webNodes.form.edit_description')
                 }
                 icon={Server}
@@ -382,10 +404,12 @@ export default function EditWebNodePage() {
                             <ArrowLeft className='mr-2 h-4 w-4' />
                             {t('common.back')}
                         </Button>
-                        <Button variant='outline' onClick={() => handleTabChange('diagnostics')}>
-                            <Stethoscope className='mr-2 h-4 w-4' />
-                            {t('admin.webNodes.diagnostics.tab')}
-                        </Button>
+                        {diagnosticsEnabled && (
+                            <Button variant='outline' onClick={() => handleTabChange('diagnostics')}>
+                                <Stethoscope className='mr-2 h-4 w-4' />
+                                {t('admin.webNodes.diagnostics.tab')}
+                            </Button>
+                        )}
                         <Button variant='outline' onClick={() => handleTabChange('packages')}>
                             <Package className='mr-2 h-4 w-4' />
                             {t('admin.webNodes.packages.tab')}
@@ -411,22 +435,18 @@ export default function EditWebNodePage() {
                     orientation='vertical'
                     className='flex w-full flex-col gap-6 md:flex-row'
                 >
-                    <aside className='w-full shrink-0 overflow-x-auto pb-2 md:w-64 md:overflow-visible md:pb-0'>
-                        <TabsList className='bg-card/30 border-border/50 flex h-auto w-max flex-row gap-2 rounded-2xl border p-2 md:w-full md:flex-col md:gap-1'>
+                    <aside className='w-full shrink-0 md:sticky md:top-24 md:w-64 md:self-start'>
+                        <ScrollableTabsList className={cn(SIDE_TABS_LIST_MD)}>
                             {tabs.map((tab) => {
                                 const Icon = tab.icon;
                                 return (
-                                    <TabsTrigger
-                                        key={tab.id}
-                                        value={tab.id}
-                                        className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 h-auto w-auto justify-start rounded-xl border border-transparent px-4 py-3 text-sm font-normal whitespace-nowrap transition-all data-[state=active]:font-medium md:w-full md:text-base'
-                                    >
-                                        <Icon className='mr-3 h-4 w-4 shrink-0' />
+                                    <TabsTrigger key={tab.id} value={tab.id} className={cn(SIDE_TAB_TRIGGER)}>
+                                        <Icon className='h-4 w-4 shrink-0' />
                                         {tab.label}
                                     </TabsTrigger>
                                 );
                             })}
-                        </TabsList>
+                        </ScrollableTabsList>
                     </aside>
 
                     <div className='min-w-0 flex-1 space-y-6'>
@@ -434,11 +454,19 @@ export default function EditWebNodePage() {
                             <StatusTab nodeId={id} />
                         </TabsContent>
 
+                        <TabsContent value='metrics' className='mt-0 focus-visible:ring-0 focus-visible:outline-none'>
+                            {activeTab === 'metrics' ? <DaemonHealthPanel kind='web' nodeId={id} /> : null}
+                        </TabsContent>
+
                         <TabsContent
                             value='diagnostics'
                             className='mt-0 focus-visible:ring-0 focus-visible:outline-none'
                         >
-                            <DiagnosticsTab nodeId={id} onOpenQuilldTab={() => handleTabChange('quilld')} />
+                            <DiagnosticsTab
+                                nodeId={id}
+                                onOpenQuilldTab={() => handleTabChange('quilld')}
+                                systemLogsEnabled={systemLogsEnabled}
+                            />
                         </TabsContent>
 
                         <TabsContent value='packages' className='mt-0 focus-visible:ring-0 focus-visible:outline-none'>
@@ -497,7 +525,8 @@ export default function EditWebNodePage() {
                             activeTab !== 'status' &&
                             activeTab !== 'diagnostics' &&
                             activeTab !== 'packages' &&
-                            activeTab !== 'hosting' && (
+                            activeTab !== 'hosting' &&
+                            activeTab !== 'metrics' && (
                                 <div className='flex justify-end'>
                                     <Button onClick={() => handleSave()} loading={saving} data-fp-save-shortcut>
                                         <Save className='mr-2 h-4 w-4' />
@@ -527,46 +556,21 @@ export default function EditWebNodePage() {
                                 placeholder={t('admin.webNodes.form.search_locations')}
                                 value={locationSearch}
                                 onChange={(e) => setLocationSearch(e.target.value)}
-                                className='pl-10'
+                                className='pl-9'
                             />
                         </div>
 
                         {locationPagination.total_pages > 1 && (
-                            <div className='border-border bg-muted/30 flex items-center justify-between gap-2 rounded-lg border px-3 py-2'>
-                                <Button
-                                    variant='outline'
-                                    size='sm'
-                                    disabled={!locationPagination.has_prev}
-                                    onClick={() =>
-                                        setLocationPagination((prev) => ({
-                                            ...prev,
-                                            current_page: prev.current_page - 1,
-                                        }))
-                                    }
-                                    className='h-8 gap-1'
-                                >
-                                    <ChevronLeft className='h-3 w-3' />
-                                    {t('common.previous')}
-                                </Button>
-                                <span className='text-xs font-medium'>
-                                    {locationPagination.current_page} / {locationPagination.total_pages}
-                                </span>
-                                <Button
-                                    variant='outline'
-                                    size='sm'
-                                    disabled={!locationPagination.has_next}
-                                    onClick={() =>
-                                        setLocationPagination((prev) => ({
-                                            ...prev,
-                                            current_page: prev.current_page + 1,
-                                        }))
-                                    }
-                                    className='h-8 gap-1'
-                                >
-                                    {t('common.next')}
-                                    <ChevronRight className='h-3 w-3' />
-                                </Button>
-                            </div>
+                            <ListPagination
+                                page={locationPagination.current_page}
+                                totalPages={locationPagination.total_pages}
+                                onPageChange={(nextPage) =>
+                                    setLocationPagination((prev) => ({
+                                        ...prev,
+                                        current_page: nextPage,
+                                    }))
+                                }
+                            />
                         )}
 
                         <div className='max-h-[calc(100vh-300px)] space-y-2 overflow-y-auto'>
@@ -608,6 +612,16 @@ export default function EditWebNodePage() {
             </Sheet>
 
             <WidgetRenderer widgets={getWidgets('admin-web-node-edit', 'bottom-of-page')} context={{ id }} />
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={saving}
+                onSave={() => void handleSave()}
+                onDiscard={() => {
+                    const saved = restoreForm();
+                    if (saved) setForm(saved);
+                }}
+            />
         </div>
     );
 }

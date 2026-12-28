@@ -19,6 +19,7 @@ import { fileURLToPath } from 'url';
 import {
     DOCS_BASE,
     escapeHtml,
+    escapeMarkdownTableCell,
     ensureDir,
     hero,
     renderDocsPage,
@@ -190,7 +191,7 @@ if (PermissionHelper::hasPermission($userUuid, Permissions::${escapeHtml(example
 
 function categoryMarkdown(category, permissions) {
     const rows = permissions
-        .map((p) => `| \`${p.node}\` | \`${p.constant}\` | ${p.description.replace(/\|/g, '\\|')} |`)
+        .map((p) => `| \`${p.node}\` | \`${p.constant}\` | ${escapeMarkdownTableCell(p.description)} |`)
         .join('\n');
 
     return `# Permissions: ${category}
@@ -208,7 +209,7 @@ function indexMarkdown(categories, grouped, permissions) {
         .map((category) => {
             const sanitized = sanitizeCategory(category);
             const count = grouped[category]?.length || 0;
-            return `- [${category}](./${sanitized}.md) (${count}) — also [\`${sanitized}.json\`](./${sanitized}.json)`;
+            return `- [${category}](./${sanitized}.md) (${count}) - also [\`${sanitized}.json\`](./${sanitized}.json)`;
         })
         .join('\n');
 
@@ -218,8 +219,8 @@ Total: **${permissions.length}** permissions across **${categories.length}** cat
 
 Machine-readable dumps:
 
-- [index.json](./index.json) — catalog of categories
-- [all.json](./all.json) — flat list of every permission
+- [index.json](./index.json) - catalog of categories
+- [all.json](./all.json) - flat list of every permission
 
 ## Categories
 

@@ -15,20 +15,22 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
-import { useState, useEffect } from 'react';
-import Image from 'next/image';
+import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { useSession } from '@/contexts/SessionContext';
 import { useSettings } from '@/contexts/SettingsContext';
 import { Description, Field, Fieldset, Label } from '@headlessui/react';
 import { Button } from '@/components/featherui/Button';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
 import { Input } from '@/components/featherui/Input';
 import { Textarea } from '@/components/featherui/Textarea';
 import axios from 'axios';
 import { toast } from 'sonner';
 import { Captcha } from '@/components/Captcha';
-import { cn, isEnabled } from '@/lib/utils';
+import { isEnabled, isEnabledUnlessExplicitlyFalse } from '@/lib/utils';
 import { getApiErrorMessage, getApiErrorMessageFromPayload } from '@/lib/api-errors';
+import { FallbackImg } from '@/components/ui/fallback-img';
+import { AnalyticsConsentToggle } from '@/components/account/AnalyticsConsentToggle';
 
 interface FormData {
     username: string;
@@ -62,11 +64,11 @@ export default function ProfileTab() {
     const [turnstileToken, setTurnstileToken] = useState('');
     const [turnstileKey, setTurnstileKey] = useState(0);
 
-    const allowAvatarChange = settings?.user_allow_avatar_change ?? true;
-    const allowUsernameChange = settings?.user_allow_username_change ?? true;
-    const allowEmailChange = settings?.user_allow_email_change ?? true;
-    const allowFirstNameChange = settings?.user_allow_first_name_change ?? true;
-    const allowLastNameChange = settings?.user_allow_last_name_change ?? true;
+    const allowAvatarChange = isEnabledUnlessExplicitlyFalse(settings?.user_allow_avatar_change);
+    const allowUsernameChange = isEnabledUnlessExplicitlyFalse(settings?.user_allow_username_change);
+    const allowEmailChange = isEnabledUnlessExplicitlyFalse(settings?.user_allow_email_change);
+    const allowFirstNameChange = isEnabledUnlessExplicitlyFalse(settings?.user_allow_first_name_change);
+    const allowLastNameChange = isEnabledUnlessExplicitlyFalse(settings?.user_allow_last_name_change);
 
     useEffect(() => {
         if (user) {
@@ -82,6 +84,19 @@ export default function ProfileTab() {
             setLoading(false);
         }
     }, [user]);
+
+    const formRef = useRef<HTMLFormElement>(null);
+    const avatarInputRef = useRef<HTMLInputElement>(null);
+    const unsaved =
+        Boolean(user) &&
+        !loading &&
+        (Boolean(avatarFile) ||
+            formData.password !== '' ||
+            formData.username !== (user?.username || '') ||
+            formData.email !== (user?.email || '') ||
+            formData.first_name !== (user?.first_name || '') ||
+            formData.last_name !== (user?.last_name || '') ||
+            formData.ticket_signature !== (user?.ticket_signature || ''));
 
     const resetForm = () => {
         if (user) {
@@ -223,12 +238,12 @@ export default function ProfileTab() {
 
     return (
         <div className='space-y-6'>
-            <div className='border-border/50 bg-muted/20 rounded-xl border p-4'>
-                <h3 className='text-foreground text-lg font-semibold'>{t('account.editProfile')}</h3>
+            <div className='border-border border-b pb-4'>
+                <h3 className='text-foreground text-base font-semibold'>{t('account.editProfile')}</h3>
                 <p className='text-muted-foreground mt-1 text-sm'>{t('account.editProfileDescription')}</p>
             </div>
 
-            <form onSubmit={handleSubmit} className='space-y-6' data-fp-save-shortcut>
+            <form ref={formRef} onSubmit={handleSubmit} className='space-y-6' data-fp-save-shortcut>
                 <Fieldset className='space-y-6'>
                     <div className='grid grid-cols-1 gap-6 md:grid-cols-2'>
                         {allowUsernameChange && (
@@ -249,6 +264,7 @@ export default function ProfileTab() {
                                 <Label className='text-foreground text-sm font-medium'>{t('account.email')}</Label>
                                 <Input
                                     type='email'
+                                    data-fp-sensitive=''
                                     value={formData.email}
                                     onChange={(e) => setFormData((prev) => ({ ...prev, email: e.target.value }))}
                                     disabled={isSubmitting}
@@ -287,34 +303,37 @@ export default function ProfileTab() {
                         {allowAvatarChange && (
                             <Field>
                                 <Label className='text-foreground text-sm font-medium'>{t('account.avatar')}</Label>
-                                <input
-                                    type='file'
-                                    accept='image/*'
-                                    onChange={handleAvatarChange}
-                                    disabled={isSubmitting || isUploadingAvatar}
-                                    className={cn(
-                                        'text-foreground mt-2 block w-full text-sm',
-                                        'file:mr-4 file:px-4 file:py-2',
-                                        'file:rounded-lg file:border-0',
-                                        'file:text-sm file:font-semibold',
-                                        'file:bg-primary file:text-primary-foreground',
-                                        'hover:file:bg-primary/90',
-                                        'cursor-pointer file:cursor-pointer',
-                                        'disabled:cursor-not-allowed disabled:opacity-50',
-                                    )}
-                                />
-                                {formData.avatar && (
-                                    <div className='mt-3'>
-                                        <Image
-                                            src={formData.avatar}
-                                            alt='Avatar preview'
-                                            width={80}
-                                            height={80}
-                                            className='border-primary/20 h-20 w-20 rounded-full border-2 object-cover'
-                                            unoptimized
-                                        />
-                                    </div>
-                                )}
+                                <div className='mt-2 flex items-center gap-3'>
+                                    <FallbackImg
+                                        src={formData.avatar}
+                                        alt={t('ui.components.account.profileTab.avatarPreview')}
+                                        width={40}
+                                        height={40}
+                                        className='border-border h-10 w-10 shrink-0 rounded-full border object-cover'
+                                        fallback={
+                                            <span className='bg-muted border-border h-10 w-10 shrink-0 rounded-full border' />
+                                        }
+                                    />
+                                    <Button
+                                        type='button'
+                                        variant='outline'
+                                        size='sm'
+                                        onClick={() => avatarInputRef.current?.click()}
+                                        disabled={isSubmitting || isUploadingAvatar}
+                                    >
+                                        {t('account.avatarUpload')}
+                                    </Button>
+                                    <input
+                                        ref={avatarInputRef}
+                                        type='file'
+                                        accept='image/*'
+                                        onChange={handleAvatarChange}
+                                        disabled={isSubmitting || isUploadingAvatar}
+                                        className='sr-only'
+                                        tabIndex={-1}
+                                        aria-label={t('account.avatar')}
+                                    />
+                                </div>
                             </Field>
                         )}
 
@@ -351,11 +370,12 @@ export default function ProfileTab() {
                         </Description>
                     </Field>
 
-                    <div className='border-border/50 bg-muted/30 space-y-3 rounded-xl border p-4'>
+                    <div className='fp-surface-inset space-y-3 rounded-lg border p-4'>
                         <div>
                             <Label className='text-foreground text-sm font-medium'>{t('account.analytics')}</Label>
                             <p className='text-muted-foreground mt-0.5 text-xs'>{t('account.analyticsDescription')}</p>
                         </div>
+                        <AnalyticsConsentToggle />
                     </div>
                 </Fieldset>
 
@@ -378,6 +398,13 @@ export default function ProfileTab() {
                     </div>
                 </div>
             </form>
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                onSave={() => formRef.current?.requestSubmit()}
+                onDiscard={resetForm}
+                saving={isSubmitting || isUploadingAvatar}
+            />
         </div>
     );
 }

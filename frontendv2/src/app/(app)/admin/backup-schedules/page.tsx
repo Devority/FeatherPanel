@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { TipCard, TipGrid } from '@/components/featherui/TipCard';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import axios from 'axios';
@@ -22,28 +24,26 @@ import { useTranslation } from '@/contexts/TranslationContext';
 import { getApiErrorMessage } from '@/lib/api-errors';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
-import { Input } from '@/components/featherui/Input';
-import { PageCard } from '@/components/featherui/PageCard';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable, type ResourceBadge } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { usePersistedListFilters } from '@/hooks/usePersistedListFilters';
 import { toast } from 'sonner';
 import {
     Archive,
     Plus,
-    Search,
     Pencil,
     Trash2,
     Play,
     History,
-    ChevronLeft,
-    ChevronRight,
     RefreshCw,
     HelpCircle,
     CalendarClock,
     Shield,
 } from 'lucide-react';
+import { ListPagination } from '@/components/featherui/ListPagination';
+import { BackupScheduleCalendar } from '@/components/admin/backups/BackupScheduleCalendar';
 
 type Policy = {
     id: number;
@@ -66,12 +66,14 @@ export default function AdminBackupSchedulesPage() {
     const { filters, patchFilters } = usePersistedListFilters(FILTERS_KEY, FILTERS_DEFAULTS);
     const [policies, setPolicies] = useState<Policy[]>([]);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [totalPages, setTotalPages] = useState(1);
     const [runningId, setRunningId] = useState<number | null>(null);
 
     const load = async () => {
         setLoading(true);
         try {
+            setLoadError(null);
             const { data } = await axios.get('/api/admin/backup-schedules', {
                 params: {
                     page: filters.page,
@@ -82,7 +84,7 @@ export default function AdminBackupSchedulesPage() {
             setPolicies(data?.data?.policies ?? []);
             setTotalPages(data?.data?.pagination?.total_pages ?? 1);
         } catch (error) {
-            toast.error(getApiErrorMessage(error, t, 'adminBackupSchedules.loadFailed'));
+            setLoadError(getApiErrorMessage(error, t, 'adminBackupSchedules.loadFailed'));
         } finally {
             setLoading(false);
         }
@@ -147,48 +149,24 @@ export default function AdminBackupSchedulesPage() {
                 }
             />
 
-            <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                <div className='group relative w-full flex-1'>
-                    <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                    <Input
-                        placeholder={t('adminBackupSchedules.searchPlaceholder')}
-                        value={filters.searchQuery}
-                        onChange={(e) => patchFilters({ searchQuery: e.target.value, page: 1 })}
-                        className='h-11 w-full pl-10'
-                    />
-                </div>
-            </div>
+            <AdminListToolbar
+                searchPlaceholder={t('adminBackupSchedules.searchPlaceholder')}
+                searchValue={filters.searchQuery}
+                onSearchChange={(value) => patchFilters({ searchQuery: value, page: 1 })}
+            />
 
             {totalPages > 1 && !loading && (
-                <div className='border-border bg-card/50 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={filters.page <= 1}
-                        onClick={() => patchFilters({ page: filters.page - 1 })}
-                        className='gap-1.5'
-                    >
-                        <ChevronLeft className='h-4 w-4' />
-                        {t('common.previous')}
-                    </Button>
-                    <span className='text-sm font-medium'>
-                        {filters.page} / {totalPages}
-                    </span>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={filters.page >= totalPages}
-                        onClick={() => patchFilters({ page: filters.page + 1 })}
-                        className='gap-1.5'
-                    >
-                        {t('common.next')}
-                        <ChevronRight className='h-4 w-4' />
-                    </Button>
-                </div>
+                <ListPagination
+                    page={filters.page}
+                    totalPages={totalPages}
+                    onPageChange={(nextPage) => patchFilters({ page: nextPage })}
+                />
             )}
 
             {loading ? (
                 <TableSkeleton count={5} />
+            ) : loadError && policies.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void load()} />
             ) : policies.length === 0 ? (
                 <EmptyState
                     icon={Archive}
@@ -202,7 +180,7 @@ export default function AdminBackupSchedulesPage() {
                     }
                 />
             ) : (
-                <div className='grid grid-cols-1 gap-4'>
+                <ResourceTable>
                     {policies.map((policy) => {
                         const badges: ResourceBadge[] = [
                             {
@@ -214,7 +192,7 @@ export default function AdminBackupSchedulesPage() {
                                 className: policy.is_processing
                                     ? 'bg-primary/15 text-primary'
                                     : policy.is_active
-                                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                                       : 'bg-muted text-muted-foreground',
                             },
                             { label: scopeLabel(policy.scope_type) },
@@ -231,8 +209,8 @@ export default function AdminBackupSchedulesPage() {
                                     policy.latest_run.status === 'failed'
                                         ? 'bg-destructive/15 text-destructive'
                                         : policy.latest_run.status === 'partial'
-                                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300',
+                                          ? 'bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                                          : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
                             });
                         }
                         return (
@@ -291,26 +269,30 @@ export default function AdminBackupSchedulesPage() {
                             />
                         );
                     })}
-                </div>
+                </ResourceTable>
             )}
 
-            <div className='grid gap-4 md:grid-cols-3'>
-                <PageCard title={t('adminBackupSchedules.help.schedules.title')} icon={CalendarClock}>
+            {policies.length > 0 && (
+                <BackupScheduleCalendar onOpen={(id) => router.push(`/admin/backup-schedules/${id}`)} />
+            )}
+
+            <TipGrid>
+                <TipCard title={t('adminBackupSchedules.help.schedules.title')} icon={CalendarClock}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('adminBackupSchedules.help.schedules.body')}
                     </p>
-                </PageCard>
-                <PageCard title={t('adminBackupSchedules.help.retention.title')} icon={Shield}>
+                </TipCard>
+                <TipCard title={t('adminBackupSchedules.help.retention.title')} icon={Shield}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('adminBackupSchedules.help.retention.body')}
                     </p>
-                </PageCard>
-                <PageCard title={t('adminBackupSchedules.help.tips.title')} icon={HelpCircle}>
+                </TipCard>
+                <TipCard title={t('adminBackupSchedules.help.tips.title')} icon={HelpCircle}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('adminBackupSchedules.help.tips.body')}
                     </p>
-                </PageCard>
-            </div>
+                </TipCard>
+            </TipGrid>
         </div>
     );
 }

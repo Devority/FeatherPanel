@@ -16,7 +16,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 'use client';
 
 import { reportPanelInteraction } from '@/lib/panel-analytics';
-import { createContext, useContext, useEffect, useState, useRef, ReactNode, useCallback } from 'react';
+import { createContext, useContext, useEffect, useState, useRef, ReactNode, useCallback, useMemo } from 'react';
+import { isDateFnsLocaleReady, preloadDateFnsLocale } from '@/lib/dateUtils';
 import { isCloudflareChallengeText } from '@/lib/cloudflare-challenge';
 import { useSettings } from '@/contexts/SettingsContext';
 import { writeLocaleCookie } from '@/lib/locale-cookie';
@@ -57,6 +58,7 @@ function translationCacheKey(lang: string): string {
 }
 
 function readCachedTranslations(lang: string): Record<string, unknown> | null {
+    if (process.env.NODE_ENV === 'development') return null;
     if (typeof window === 'undefined') return null;
     try {
         const cached = localStorage.getItem(translationCacheKey(lang));
@@ -99,12 +101,21 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
 }
 
 function seedClientTranslationCache(lang: string, translations: Record<string, unknown>) {
+    if (process.env.NODE_ENV === 'development') return;
     if (typeof window === 'undefined') return;
     if (Object.keys(translations).length === 0) return;
-    try {
-        localStorage.setItem(translationCacheKey(lang), JSON.stringify(translations));
-    } catch {
-        // ignore quota / private mode
+    // Stringifying the full catalog (over 1 MB) blocks the main thread: keep it off the hydration path.
+    const write = () => {
+        try {
+            localStorage.setItem(translationCacheKey(lang), JSON.stringify(translations));
+        } catch {
+            // ignore quota / private mode
+        }
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(write, { timeout: 5000 });
+    } else {
+        setTimeout(write, 1000);
     }
 }
 
@@ -112,9 +123,21 @@ type TranslationProviderProps = {
     children: ReactNode;
     initialLocale?: string;
     initialTranslations?: Record<string, unknown>;
+    /**
+     * True when the SSR catalog was trimmed to the public-route subset (login/status/...
+     * pages): hydrate renders correct strings for anonymous chrome, and the full catalog
+     * is fetched in the background right after mount so later authenticated routes are
+     * complete. The partial catalog must NOT be written into the localStorage cache.
+     */
+    initialTranslationsPartial?: boolean;
 };
 
-export function TranslationProvider({ children, initialLocale, initialTranslations }: TranslationProviderProps) {
+export function TranslationProvider({
+    children,
+    initialLocale,
+    initialTranslations,
+    initialTranslationsPartial,
+}: TranslationProviderProps) {
     const { settings, loading: settingsLoading } = useSettings();
     const isLocaleLocked = settings?.app_locale_lock === 'true';
     const adminLocaleDefault = normalizeLocaleCode(settings?.app_locale_default || '') || DEFAULT_LOCALE;
@@ -124,6 +147,8 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
         initialTranslations && Object.keys(initialTranslations).length > 0 ? initialTranslations : null;
 
     const [locale, setLocaleState] = useState(ssrLocale);
+    // SSR already sent the merged catalog for this locale: no need to download and merge it again on mount.
+    const ssrCoveredLocaleRef = useRef<string | null>(ssrTranslations ? ssrLocale : null);
     const hasStoredLocaleRef = useRef(
         typeof window !== 'undefined' ? !!localStorage.getItem('locale') : Boolean(initialLocale),
     );
@@ -133,9 +158,25 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
     ]);
     const [loading, setLoading] = useState(false);
     const [ready, setReady] = useState(() => Boolean(ssrTranslations));
+    // Bumped when a lazily loaded date-fns locale arrives, so date labels re-render in it.
+    const [dateLocaleRevision, setDateLocaleRevision] = useState(0);
+
+    useEffect(() => {
+        if (isDateFnsLocaleReady(locale)) return;
+        let alive = true;
+        void preloadDateFnsLocale(locale).then(() => {
+            if (alive) setDateLocaleRevision((r) => r + 1);
+        });
+        return () => {
+            alive = false;
+        };
+    }, [locale]);
 
     const fetchJsonObject = useCallback(async (url: string): Promise<Record<string, unknown> | null> => {
-        const response = await fetch(url, { credentials: 'same-origin' });
+        const response = await fetch(url, {
+            credentials: 'same-origin',
+            ...(process.env.NODE_ENV === 'development' ? { cache: 'no-store' as const } : {}),
+        });
         if (!response.ok) return null;
 
         const contentType = String(response.headers.get('content-type') || '').toLowerCase();
@@ -222,7 +263,8 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
 
             if (Object.keys(mergedTranslations).length > 0) {
                 setTranslations(mergedTranslations);
-                localStorage.setItem(cacheKey, JSON.stringify(mergedTranslations));
+                if (process.env.NODE_ENV !== 'development')
+                    localStorage.setItem(cacheKey, JSON.stringify(mergedTranslations));
                 setReady(true);
             } else if (cached) {
                 setTranslations(cached);
@@ -236,7 +278,10 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
 
     const loadAvailableLanguages = useCallback(async () => {
         try {
-            const response = await fetch('/api/system/translations/languages');
+            const response = await fetch(
+                '/api/system/translations/languages',
+                process.env.NODE_ENV === 'development' ? { cache: 'no-store' } : undefined,
+            );
             if (response.ok) {
                 const data = await response.json();
 
@@ -264,7 +309,8 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
 
     // Seed client caches from SSR so soft navigations / later boots stay warm.
     useEffect(() => {
-        if (ssrTranslations) {
+        // A trimmed public-route catalog must never replace the full cached catalog.
+        if (ssrTranslations && !initialTranslationsPartial) {
             seedClientTranslationCache(ssrLocale, ssrTranslations);
         }
 
@@ -294,6 +340,16 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
             ssrTranslations || readCachedTranslations(locale) || readCachedTranslations(PRIMARY_LOCALE),
         );
         if (!hasStoredLocaleRef.current && settingsLoading && !hasCache) return;
+        if (ssrCoveredLocaleRef.current !== null && ssrCoveredLocaleRef.current === locale) {
+            // SSR sent only the public-route subset: silently backfill the full catalog
+            // so authenticated screens reached later have every key available.
+            if (initialTranslationsPartial) {
+                void loadFullTranslations(locale);
+            }
+            loadAvailableLanguages();
+            return;
+        }
+        ssrCoveredLocaleRef.current = null;
         loadFullTranslations(locale);
         loadAvailableLanguages();
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -313,31 +369,44 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
         writeLocaleCookie(adminLocaleDefault);
     }, [settings, isLocaleLocked, adminLocaleDefault, locale]);
 
-    const setLocale = async (newLocale: string) => {
-        if (isLocaleLocked) return;
+    const setLocale = useCallback(
+        async (newLocale: string) => {
+            if (isLocaleLocked) return;
 
-        const normalized = normalizeLocaleCode(newLocale) || DEFAULT_LOCALE;
-        if (normalized !== locale) reportPanelInteraction('panel.preference.change', 'language');
-        setLoading(true);
-        setLocaleState(normalized);
-        localStorage.setItem('locale', normalized);
-        localStorage.setItem(LOCALE_USER_OVERRIDE_KEY, 'true');
-        writeLocaleCookie(normalized);
-        await loadFullTranslations(normalized);
-        setLoading(false);
-    };
+            const normalized = normalizeLocaleCode(newLocale) || DEFAULT_LOCALE;
+            if (normalized !== locale) reportPanelInteraction('panel.preference.change', 'language');
+            setLoading(true);
+            setLocaleState(normalized);
+            localStorage.setItem('locale', normalized);
+            localStorage.setItem(LOCALE_USER_OVERRIDE_KEY, 'true');
+            writeLocaleCookie(normalized);
+            await loadFullTranslations(normalized);
+            setLoading(false);
+        },
+        [isLocaleLocked, locale, loadFullTranslations],
+    );
 
     const t = useCallback(
         (key: string, params?: Record<string, string>): string => {
             const keys = key.split('.');
             let value: unknown = translations;
+            let parent: Record<string, unknown> | null = null;
 
             for (const k of keys) {
                 if (value && typeof value === 'object' && k in value) {
-                    value = (value as Record<string, unknown>)[k];
+                    parent = value as Record<string, unknown>;
+                    value = parent[k];
                 } else {
                     return params?.defaultValue || key;
                 }
+            }
+
+            // English singular: `foo_one` next to `foo` is used when count is 1. Other locales merge the
+            // English catalog underneath, so only English picks this up to avoid mixing languages.
+            const count = (params as Record<string, unknown> | undefined)?.count;
+            if (parent && (count === 1 || count === '1') && locale.split('-')[0] === 'en') {
+                const singular = parent[`${keys[keys.length - 1]}_one`];
+                if (typeof singular === 'string') value = singular;
             }
 
             if (typeof value !== 'string') {
@@ -345,32 +414,27 @@ export function TranslationProvider({ children, initialLocale, initialTranslatio
             }
 
             if (params) {
-                return value.replace(/\{(\w+)\}/g, (match, paramKey) => {
-                    return params[paramKey] || match;
+                // Accept both `{name}` (panel convention) and `{{name}}` placeholders. Zero and empty
+                // strings are real values, so only fall back to the placeholder when a param is missing.
+                return value.replace(/\{\{\s*(\w+)\s*\}\}|\{(\w+)\}/g, (match, doubleKey, singleKey) => {
+                    const param = (params as Record<string, unknown>)[doubleKey ?? singleKey];
+                    return param === undefined || param === null ? match : String(param);
                 });
             }
 
             return value;
         },
-        [translations],
+        [translations, locale],
     );
 
-    return (
-        <TranslationContext.Provider
-            value={{
-                locale,
-                translations,
-                availableLanguages,
-                setLocale,
-                t,
-                loading,
-                ready,
-                isLocaleLocked,
-            }}
-        >
-            {children}
-        </TranslationContext.Provider>
+    const contextValue = useMemo(
+        () => ({ locale, translations, availableLanguages, setLocale, t, loading, ready, isLocaleLocked }),
+        // dateLocaleRevision: re-render consumers once a lazy date-fns locale has loaded.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [locale, translations, availableLanguages, setLocale, t, loading, ready, isLocaleLocked, dateLocaleRevision],
     );
+
+    return <TranslationContext.Provider value={contextValue}>{children}</TranslationContext.Provider>;
 }
 
 export function useTranslation() {

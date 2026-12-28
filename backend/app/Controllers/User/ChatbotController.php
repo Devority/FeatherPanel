@@ -159,7 +159,7 @@ class ChatbotController
         }
 
         try {
-            $conversations = ChatConversation::getConversationsByUser($currentUser['uuid'], 50);
+            $conversations = ChatConversation::getConversationsByUserScopes($currentUser['uuid'], ['server', 'dashboard'], 50);
 
             return ApiResponse::success(['conversations' => $conversations], 'Conversations retrieved successfully');
         } catch (\Exception $e) {
@@ -214,8 +214,8 @@ class ChatbotController
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
-            // Verify conversation belongs to user
-            if ($conversation['user_uuid'] !== $currentUser['uuid']) {
+            // Verify conversation belongs to user and server/dashboard scope
+            if ($conversation['user_uuid'] !== $currentUser['uuid'] || !ChatConversation::matchesAnyScope($conversation, ['server', 'dashboard'])) {
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
@@ -267,8 +267,8 @@ class ChatbotController
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
-            // Verify conversation belongs to user
-            if ($conversation['user_uuid'] !== $currentUser['uuid']) {
+            // Verify conversation belongs to user and server/dashboard scope
+            if ($conversation['user_uuid'] !== $currentUser['uuid'] || !ChatConversation::matchesAnyScope($conversation, ['server', 'dashboard'])) {
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
@@ -336,12 +336,15 @@ class ChatbotController
             }
 
             // Verify conversation belongs to user
-            if ($conversation['user_uuid'] !== $currentUser['uuid']) {
+            if ($conversation['user_uuid'] !== $currentUser['uuid'] || !ChatConversation::matchesAnyScope($conversation, ['server', 'dashboard'])) {
                 return ApiResponse::error('Conversation not found', 'NOT_FOUND', 404);
             }
 
             $data = json_decode($request->getContent(), true);
             $memory = $data['memory'] ?? '';
+            if (!is_string($memory)) {
+                return ApiResponse::error('Memory must be a string', 'INVALID_DATA_TYPE', 400);
+            }
 
             $updated = ChatConversation::updateConversation($id, [
                 'memory' => $memory,
@@ -381,28 +384,46 @@ class ChatbotController
         }
 
         $data = json_decode($request->getContent(), true) ?: [];
-        if (!isset($data['message']) || empty(trim($data['message']))) {
+        if (!isset($data['message']) || !is_scalar($data['message']) || empty(trim((string) $data['message']))) {
             throw new \InvalidArgumentException('Message is required');
         }
 
-        $message = trim($data['message']);
+        $message = trim((string) $data['message']);
         $history = $data['history'] ?? [];
         $pageContext = $data['pageContext'] ?? [];
+        if (!is_array($history) || !is_array($pageContext)) {
+            throw new \InvalidArgumentException('history and pageContext must be arrays');
+        }
         $conversationId = $data['conversation_id'] ?? null;
 
         $conversation = null;
         if ($conversationId) {
             $conversation = ChatConversation::getConversationById((int) $conversationId);
-            if ($conversation && $conversation['user_uuid'] !== $currentUser['uuid']) {
+            if (
+                $conversation
+                && (
+                    $conversation['user_uuid'] !== $currentUser['uuid']
+                    || !ChatConversation::matchesAnyScope($conversation, ['server', 'dashboard'])
+                )
+            ) {
                 throw new \RuntimeException('Conversation not found');
             }
         }
 
         if (!$conversation) {
-            $conversationId = ChatConversation::createConversation([
+            $scope = 'server';
+            $mode = $pageContext['mode'] ?? null;
+            if (is_string($mode) && in_array($mode, ['server', 'dashboard'], true)) {
+                $scope = $mode;
+            }
+            $createData = [
                 'user_uuid' => $currentUser['uuid'],
                 'title' => substr($message, 0, 255),
-            ]);
+            ];
+            if (ChatConversation::hasColumn('scope')) {
+                $createData['scope'] = $scope;
+            }
+            $conversationId = ChatConversation::createConversation($createData);
             if (!$conversationId) {
                 throw new \RuntimeException('Failed to create conversation');
             }

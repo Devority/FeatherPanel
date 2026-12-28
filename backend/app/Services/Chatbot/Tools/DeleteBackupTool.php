@@ -21,9 +21,9 @@ use App\App;
 use App\Chat\Node;
 use App\Chat\Backup;
 use App\Chat\Server;
+use App\SubuserPermissions;
 use App\Chat\ServerActivity;
 use App\Services\Wings\Wings;
-use App\Helpers\ServerGateway;
 use App\Helpers\WingsUrlHelper;
 use App\Plugins\Events\Events\ServerBackupEvent;
 
@@ -85,7 +85,7 @@ class DeleteBackupTool implements ToolInterface
         }
 
         // Verify user has access
-        if (!ServerGateway::canUserAccessServer($user['uuid'], $server['uuid'])) {
+        if (!ToolServerAccess::allowed($user, $server, SubuserPermissions::BACKUP_DELETE)) {
             return [
                 'success' => false,
                 'error' => 'Access denied to server',
@@ -158,10 +158,14 @@ class DeleteBackupTool implements ToolInterface
                 WingsUrlHelper::isBehindProxy($node)
             );
 
+            if (\App\Services\Storage\BackupStorageService::isRemote($backup)) {
+                \App\Services\Storage\BackupStorageService::deleteObject($backup, $server);
+            }
             $response = $wings->getServer()->deleteBackup($server['uuid'], $backup['uuid'], $this->pbsSnapshotForBackup($backup));
 
-            if (!$response->isSuccessful()) {
+            if (!$response->isSuccessful() && $response->getStatusCode() !== 404) {
                 $error = $response->getError();
+                \App\Services\Backup\BackupDeletionFailures::record((int) $backup['id'], 'Wings returned ' . $response->getStatusCode() . ': ' . $error);
 
                 return [
                     'success' => false,
@@ -171,6 +175,7 @@ class DeleteBackupTool implements ToolInterface
             }
         } catch (\Exception $e) {
             $this->app->getLogger()->error('DeleteBackupTool error: ' . $e->getMessage());
+            \App\Services\Backup\BackupDeletionFailures::record((int) $backup['id'], $e->getMessage());
 
             return [
                 'success' => false,

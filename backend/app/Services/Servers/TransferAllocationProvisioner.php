@@ -216,7 +216,7 @@ class TransferAllocationProvisioner
 
         $wingsIps = $this->extractWingsIpAddresses($ipsResponse);
         if (empty($wingsIps)) {
-            // Calagopus has no /api/system/ips — use node public IPs when configured.
+            // Calagopus has no /api/system/ips - use node public IPs when configured.
             foreach (['public_ip_v4', 'public_ip_v6'] as $key) {
                 $value = trim((string) ($destinationNode[$key] ?? ''));
                 if ($value !== '') {
@@ -235,6 +235,51 @@ class TransferAllocationProvisioner
         }
 
         return ['success' => true, 'ips' => $wingsIps];
+    }
+
+    /**
+     * @param array<string, mixed> $ipsResponse
+     *
+     * @return array<int, string>
+     */
+    public function extractWingsIpAddresses(array $ipsResponse): array
+    {
+        $raw = $ipsResponse['ip_addresses'] ?? $ipsResponse['data']['ip_addresses'] ?? [];
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $ips = [];
+        foreach ($raw as $ip) {
+            if (!is_string($ip) || trim($ip) === '') {
+                continue;
+            }
+            $ips[] = trim($ip);
+        }
+
+        return array_values(array_unique($ips));
+    }
+
+    /**
+     * @param array<int, string> $wingsIps
+     * @param array<string, mixed> $destinationNode
+     */
+    public function resolveTargetIp(string $sourceIp, array $wingsIps, array $destinationNode): string
+    {
+        if ($sourceIp !== '' && in_array($sourceIp, $wingsIps, true)) {
+            return $sourceIp;
+        }
+
+        $publicIp = trim((string) ($destinationNode['public_ip_v4'] ?? ''));
+        if ($publicIp !== '' && in_array($publicIp, $wingsIps, true)) {
+            return $publicIp;
+        }
+
+        if (in_array('0.0.0.0', $wingsIps, true)) {
+            return '0.0.0.0';
+        }
+
+        return $wingsIps[0];
     }
 
     /**
@@ -266,50 +311,5 @@ class TransferAllocationProvisioner
         }
 
         return array_merge($slots, $additional);
-    }
-
-    /**
-     * @param array<string, mixed> $ipsResponse
-     *
-     * @return array<int, string>
-     */
-    private function extractWingsIpAddresses(array $ipsResponse): array
-    {
-        $raw = $ipsResponse['ip_addresses'] ?? $ipsResponse['data']['ip_addresses'] ?? [];
-        if (!is_array($raw)) {
-            return [];
-        }
-
-        $ips = [];
-        foreach ($raw as $ip) {
-            if (!is_string($ip) || trim($ip) === '') {
-                continue;
-            }
-            $ips[] = trim($ip);
-        }
-
-        return array_values(array_unique($ips));
-    }
-
-    /**
-     * @param array<int, string> $wingsIps
-     * @param array<string, mixed> $destinationNode
-     */
-    private function resolveTargetIp(string $sourceIp, array $wingsIps, array $destinationNode): string
-    {
-        if ($sourceIp !== '' && in_array($sourceIp, $wingsIps, true)) {
-            return $sourceIp;
-        }
-
-        $publicIp = trim((string) ($destinationNode['public_ip_v4'] ?? ''));
-        if ($publicIp !== '' && in_array($publicIp, $wingsIps, true)) {
-            return $publicIp;
-        }
-
-        if (in_array('0.0.0.0', $wingsIps, true)) {
-            return '0.0.0.0';
-        }
-
-        return $wingsIps[0];
     }
 }

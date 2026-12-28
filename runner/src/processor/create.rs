@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::proxmox::{ProxmoxClient, VmType};
+use crate::processor::cidr;
 
 /// Handle the create task with state machine
 pub async fn handle_create_task(
@@ -13,6 +14,8 @@ pub async fn handle_create_task(
     task: &sqlx::mysql::MySqlRow,
     meta: &Value,
     client: &ProxmoxClient,
+    node: &sqlx::mysql::MySqlRow,
+    encryption_key: &str,
 ) -> Result<()> {
     let upid: String = task.try_get("upid").unwrap_or_default();
     
@@ -38,7 +41,19 @@ pub async fn handle_create_task(
         }
         "config" => {
             info!("🔧 CREATE: Applying VM configuration...");
-            apply_create_config(pool, task_id, task, &target_node, vmid as u32, vm_type, meta, client).await?;
+            apply_create_config(
+                pool,
+                task_id,
+                task,
+                &target_node,
+                vmid as u32,
+                vm_type,
+                meta,
+                client,
+                node,
+                encryption_key,
+            )
+            .await?;
         }
         "start" => {
             info!("🔧 CREATE: Starting VM...");
@@ -59,12 +74,12 @@ pub async fn handle_create_task(
                 info!("✅ Start initiated with UPID: {}, advancing to finalize step", start_upid);
             } else {
                 // Start succeeded without UPID
-                finalize_create(pool, task_id, meta).await?;
+                finalize_create(pool, task_id, meta, node, encryption_key, vmid as u32, vm_type_str).await?;
             }
         }
         "finalize" => {
             info!("🔧 CREATE: Finalizing...");
-            finalize_create(pool, task_id, meta).await?;
+            finalize_create(pool, task_id, meta, node, encryption_key, vmid as u32, vm_type_str).await?;
         }
         _ => {
             warn!("Unknown create step: {}", step);
@@ -355,6 +370,8 @@ async fn apply_create_config(
     vm_type: VmType,
     meta: &Value,
     client: &ProxmoxClient,
+    vm_node_row: &sqlx::mysql::MySqlRow,
+    encryption_key: &str,
 ) -> Result<()> {
     let user_uuid: String = task.try_get("user_uuid").unwrap_or_default();
     let default_hostname = format!("vm-{}", vmid);
@@ -362,15 +379,23 @@ async fn apply_create_config(
     
     // Get IP info
     let ip_id = meta["vm_ip_id"].as_i64().unwrap_or(0);
-    let ip_row = sqlx::query("SELECT * FROM featherpanel_vm_ips WHERE id = ?")
+    // CAST cidr to SIGNED so sqlx can also decode the tinyint UNSIGNED column as i64.
+    // cidr_from_mysql_row still accepts the native tinyint type if CAST is stripped.
+    let ip_row = sqlx::query(
+        "SELECT ip, CAST(cidr AS SIGNED) AS cidr, gateway, assignment_mode FROM featherpanel_vm_ips WHERE id = ?",
+    )
         .bind(ip_id)
         .fetch_optional(pool)
         .await?;
     
     let ip_row = ip_row.ok_or_else(|| anyhow::anyhow!("IP not found"))?;
     let ip: String = ip_row.try_get("ip")?;
-    let cidr: i32 = ip_row.try_get("cidr").unwrap_or(24);
+    let cidr: i32 = cidr::cidr_from_mysql_row(&ip_row);
     let gateway: String = ip_row.try_get("gateway").unwrap_or_default();
+    let assignment_mode: String = ip_row
+        .try_get("assignment_mode")
+        .unwrap_or_else(|_| "static".to_string());
+    let use_dhcp = assignment_mode == "dhcp" || crate::feathertail::meta_uses_dhcp(meta);
     
     let memory = meta["memory"].as_i64().unwrap_or(512);
     let cpus = meta["cpus"].as_i64().unwrap_or(1);
@@ -381,10 +406,10 @@ async fn apply_create_config(
     let config = if vm_type.as_str() == "qemu" {
         let ci_user = meta["ci_user"].as_str().unwrap_or("debian");
         let ci_password = meta["ci_password"].as_str().unwrap_or("changeme");
-        let ipconfig = if gateway.is_empty() {
-            format!("ip={}/{}", ip, cidr)
+        let ipconfig = if use_dhcp {
+            "ip=dhcp".to_string()
         } else {
-            format!("ip={}/{},gw={}", ip, cidr, gateway)
+            cidr::format_qemu_ipconfig(&ip, cidr, &gateway)
         };
         
         json!({
@@ -402,11 +427,8 @@ async fn apply_create_config(
                 ip, hostname, user_uuid, chrono::Utc::now().format("%Y-%m-%d %H:%M:%S"))
         })
     } else {
-        let net0 = if gateway.is_empty() {
-            format!("name=eth0,bridge={},ip={}/{}", bridge, ip, cidr)
-        } else {
-            format!("name=eth0,bridge={},ip={}/{},gw={}", bridge, ip, cidr, gateway)
-        };
+        // LXC: DHCP assignment is unsupported (FeatherTail MAC resolve is QEMU-only).
+        let net0 = cidr::format_lxc_net(bridge, &ip, cidr, &gateway);
         
         json!({
             "memory": memory,
@@ -422,11 +444,98 @@ async fn apply_create_config(
     
     client.set_vm_config(node, vmid, vm_type, &config).await?;
     
-    // Create database record
-    create_vm_instance_record(pool, task, meta, vmid, node, &ip, &gateway, hostname).await?;
+    // Create database record + multi-NIC junction rows
+    let instance_id =
+        create_vm_instance_record(pool, task, meta, vmid, node, &ip, &gateway, hostname).await?;
+    sync_instance_networks(pool, instance_id, meta, bridge).await?;
+
+    // Register FeatherTail static DHCP lease(s) now that the QEMU MAC exists.
+    if use_dhcp && vm_type.as_str() == "qemu" {
+        match crate::feathertail::load_creds_from_node(vm_node_row, encryption_key) {
+            Ok(Some(creds)) => {
+                crate::feathertail::assign_lease(&creds, vmid, hostname, &ip, &gateway, cidr)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("FeatherTail DHCP lease assign failed: {e}"))?;
+            }
+            Ok(None) => {
+                return Err(anyhow::anyhow!(
+                    "DHCP IP selected but FeatherTail is not enabled on this VDS node"
+                ));
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!("FeatherTail credentials: {e}"));
+            }
+        }
+    }
     
     // Move to start step
     advance_step(pool, task_id, "start").await?;
+    Ok(())
+}
+
+async fn sync_instance_networks(
+    pool: &MySqlPool,
+    instance_id: i64,
+    meta: &Value,
+    default_bridge: &str,
+) -> Result<()> {
+    let Some(networks) = meta["networks"].as_array() else {
+        // Primary-only create: still record net0 if we have vm_ip_id.
+        let vm_ip_id = meta["vm_ip_id"].as_i64().unwrap_or(0);
+        if vm_ip_id > 0 {
+            let _ = sqlx::query("DELETE FROM featherpanel_vm_instance_ips WHERE vm_instance_id = ?")
+                .bind(instance_id)
+                .execute(pool)
+                .await;
+            sqlx::query(
+                "INSERT INTO featherpanel_vm_instance_ips
+                 (vm_instance_id, vm_ip_id, network_key, bridge, interface_name, is_primary, sort_order)
+                 VALUES (?, ?, 'net0', ?, 'eth0', 1, 0)",
+            )
+            .bind(instance_id)
+            .bind(vm_ip_id)
+            .bind(default_bridge)
+            .execute(pool)
+            .await?;
+        }
+        return Ok(());
+    };
+
+    let _ = sqlx::query("DELETE FROM featherpanel_vm_instance_ips WHERE vm_instance_id = ?")
+        .bind(instance_id)
+        .execute(pool)
+        .await;
+
+    for (index, network) in networks.iter().enumerate() {
+        let vm_ip_id = network["vm_ip_id"].as_i64().unwrap_or(0);
+        if vm_ip_id <= 0 {
+            continue;
+        }
+        let key = network["key"].as_str().unwrap_or("net0");
+        let bridge = network["bridge"].as_str().unwrap_or(default_bridge);
+        let iface = network["interface_name"]
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("eth{}", index));
+        let is_primary = network["is_primary"].as_bool().unwrap_or(index == 0);
+        let sort_order = network["sort_order"].as_i64().unwrap_or(index as i64);
+
+        sqlx::query(
+            "INSERT INTO featherpanel_vm_instance_ips
+             (vm_instance_id, vm_ip_id, network_key, bridge, interface_name, is_primary, sort_order)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(instance_id)
+        .bind(vm_ip_id)
+        .bind(key)
+        .bind(bridge)
+        .bind(iface)
+        .bind(if is_primary { 1 } else { 0 })
+        .bind(sort_order)
+        .execute(pool)
+        .await?;
+    }
+
     Ok(())
 }
 
@@ -453,12 +562,17 @@ async fn create_vm_instance_record(
     let backup_limit = meta["backup_limit"].as_i64().unwrap_or(5);
     let on_boot = meta["on_boot"].as_bool().unwrap_or(false);
     let notes = meta["notes"].as_str();
+    // Set by billing systems so they can find the VM they ordered.
+    let external_id = meta["external_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     
     let result = sqlx::query(
         "INSERT INTO featherpanel_vm_instances 
         (vmid, vm_node_id, user_uuid, pve_node, plan_id, template_id, vm_type, hostname, status, 
-         ip_address, gateway, vm_ip_id, notes, backup_limit, memory, cpus, cores, disk_gb, on_boot)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+         ip_address, gateway, vm_ip_id, notes, backup_limit, memory, cpus, cores, disk_gb, on_boot, external_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(vmid)
     .bind(vm_node_id)
@@ -478,6 +592,7 @@ async fn create_vm_instance_record(
     .bind(cores)
     .bind(disk_gb)
     .bind(if on_boot { 1 } else { 0 })
+    .bind(external_id)
     .execute(pool)
     .await?;
     
@@ -498,7 +613,15 @@ async fn create_vm_instance_record(
     Ok(instance_id)
 }
 
-async fn finalize_create(pool: &MySqlPool, task_id: &str, meta: &Value) -> Result<()> {
+async fn finalize_create(
+    pool: &MySqlPool,
+    task_id: &str,
+    meta: &Value,
+    vm_node_row: &sqlx::mysql::MySqlRow,
+    encryption_key: &str,
+    vmid: u32,
+    vm_type: &str,
+) -> Result<()> {
     if let Some(instance_id) = meta["instance_id"].as_i64() {
         sqlx::query("UPDATE featherpanel_vm_instances SET status = 'running' WHERE id = ?")
             .bind(instance_id)
@@ -508,6 +631,28 @@ async fn finalize_create(pool: &MySqlPool, task_id: &str, meta: &Value) -> Resul
         // Queue email notification for VM creation
         if let Err(e) = queue_vm_created_email(pool, instance_id, meta).await {
             tracing::warn!("⚠️ Failed to queue VM created email: {}", e);
+        }
+    }
+
+    // Optional LXC root password via FeatherTail (container must be running).
+    if vm_type == "lxc" && meta["feathertail_enabled"].as_bool().unwrap_or(false) {
+        let password = meta["ci_password"]
+            .as_str()
+            .or_else(|| meta["lxc_root_password"].as_str())
+            .unwrap_or("")
+            .trim();
+        if !password.is_empty() && vmid > 0 {
+            match crate::feathertail::load_creds_from_node(vm_node_row, encryption_key) {
+                Ok(Some(creds)) => {
+                    if let Err(e) =
+                        crate::feathertail::set_lxc_root_password(&creds, vmid, password).await
+                    {
+                        crate::feathertail::warn_lease_err("set LXC root password", e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => crate::feathertail::warn_lease_err("load creds for LXC password", e),
+            }
         }
     }
     
@@ -660,6 +805,54 @@ pub async fn handle_reinstall_task(
     Ok(())
 }
 
+/// Bridges the reinstalled VM must keep, per network interface (netN => bridge).
+///
+/// Taken from the task meta; tasks queued before bridges were recorded fall back to the VM being
+/// replaced, which still exists until the cleanup step.
+async fn saved_reinstall_bridges(
+    meta: &Value,
+    client: &ProxmoxClient,
+    node: &str,
+    vm_type: VmType,
+) -> Vec<(String, String)> {
+    let saved = cidr::bridges_from_meta(meta);
+    if !saved.is_empty() {
+        return saved;
+    }
+    let old_vmid = meta["old_vmid"].as_u64().unwrap_or(0) as u32;
+    if old_vmid == 0 {
+        return saved;
+    }
+    match client.get_vm_config(node, old_vmid, vm_type).await {
+        Ok(config) => cidr::bridges_from_vm_config(&config),
+        Err(e) => {
+            warn!("Could not read the bridges of VM {} before reinstall: {}", old_vmid, e);
+            saved
+        }
+    }
+}
+
+/// Store the bridges a reinstall resolved in the task meta ("bridges": netN => bridge).
+async fn remember_reinstall_bridges(
+    pool: &MySqlPool,
+    task_id: &str,
+    bridges: &[(String, String)],
+) -> Result<()> {
+    let task = sqlx::query("SELECT data FROM featherpanel_vm_tasks WHERE task_id = ?")
+        .bind(task_id)
+        .fetch_one(pool)
+        .await?;
+    let data_str: String = task.try_get("data").unwrap_or_else(|_| "{}".to_string());
+    let mut meta: Value = serde_json::from_str(&data_str)?;
+    meta["bridges"] = cidr::bridges_to_json(bridges);
+    sqlx::query("UPDATE featherpanel_vm_tasks SET data = ? WHERE task_id = ?")
+        .bind(serde_json::to_string(&meta)?)
+        .bind(task_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 async fn apply_reinstall_config(
     pool: &MySqlPool,
     task_id: &str,
@@ -675,21 +868,26 @@ async fn apply_reinstall_config(
     let hostname = meta["hostname"].as_str().unwrap_or(&default_hostname);
     
     let ip_address = meta["ip_address"].as_str().unwrap_or("");
-    let ip_cidr = meta["ip_cidr"].as_i64().unwrap_or(24);
+    let ip_cidr = cidr::cidr_from_json(&meta["ip_cidr"]);
     let gateway = meta["gateway"].as_str().unwrap_or("");
     let memory = meta["memory"].as_i64().unwrap_or(512);
     let cpus = meta["cpus"].as_i64().unwrap_or(1);
     let cores = meta["cores"].as_i64().unwrap_or(1);
     
-    let config = if vm_type.as_str() == "qemu" {
+    let bridges = saved_reinstall_bridges(meta, client, node, vm_type).await;
+    let cloned_config = match client.get_vm_config(node, vmid, vm_type).await {
+        Ok(config) => config,
+        Err(e) => {
+            warn!("Could not read the cloned VM {} config: {}", vmid, e);
+            Value::Null
+        }
+    };
+
+    let mut config = if vm_type.as_str() == "qemu" {
         let ci_user = meta["ci_user"].as_str().unwrap_or("debian");
         let ci_password = meta["ci_password"].as_str().unwrap_or("changeme");
         let root_disk = meta["root_disk"].as_str().unwrap_or("scsi0");
-        let ipconfig = if gateway.is_empty() {
-            format!("ip={}/{}", ip_address, ip_cidr)
-        } else {
-            format!("ip={}/{},gw={}", ip_address, ip_cidr, gateway)
-        };
+        let ipconfig = cidr::format_qemu_ipconfig(ip_address, ip_cidr, gateway);
         
         json!({
             "memory": memory,
@@ -705,12 +903,18 @@ async fn apply_reinstall_config(
                 ip_address, hostname, user_uuid, chrono::Utc::now().format("%Y-%m-%d %H:%M:%S"))
         })
     } else {
-        let bridge = meta["bridge"].as_str().unwrap_or("vmbr0");
-        let net0 = if gateway.is_empty() {
-            format!("name=eth0,bridge={},ip={}/{}", bridge, ip_address, ip_cidr)
-        } else {
-            format!("name=eth0,bridge={},ip={}/{},gw={}", bridge, ip_address, ip_cidr, gateway)
-        };
+        // Keep the bridge of the VM being replaced; the cloned container's own bridge and vmbr0 are fallbacks.
+        let bridge = bridges
+            .iter()
+            .find(|(key, _)| key == "net0")
+            .map(|(_, bridge)| bridge.clone())
+            .or_else(|| {
+                cloned_config["net0"]
+                    .as_str()
+                    .and_then(cidr::bridge_from_net_config)
+            })
+            .unwrap_or_else(|| "vmbr0".to_string());
+        let net0 = cidr::format_lxc_net(&bridge, ip_address, ip_cidr, gateway);
         
         json!({
             "memory": memory,
@@ -724,7 +928,23 @@ async fn apply_reinstall_config(
         })
     };
     
+    if vm_type.as_str() == "qemu" {
+        // Point each cloned interface at the bridge the replaced VM used; the interface itself
+        // (model, MAC) stays as cloned.
+        for (key, bridge) in &bridges {
+            if let Some(current) = cloned_config[key.as_str()].as_str() {
+                config[key.as_str()] = json!(cidr::replace_net_bridge(current, bridge));
+            }
+        }
+    }
+
     client.set_vm_config(node, vmid, vm_type, &config).await?;
+
+    // Bridges read from the old VM (older tasks) are written to the task meta, so the
+    // update_db step records the same bridges the VM now uses.
+    if cidr::bridges_from_meta(meta).is_empty() && !bridges.is_empty() {
+        remember_reinstall_bridges(pool, task_id, &bridges).await?;
+    }
     
     // Move to backups step
     advance_step(pool, task_id, "backups").await?;
@@ -1068,6 +1288,17 @@ async fn update_reinstall_db(
             .await?;
         
         info!("✅ Updated VM instance {} with new vmid {}", instance_id, vmid);
+
+        for (network_key, bridge) in cidr::bridges_from_meta(meta) {
+            sqlx::query(
+                "UPDATE featherpanel_vm_instance_ips SET bridge = ? WHERE vm_instance_id = ? AND network_key = ?",
+            )
+            .bind(bridge)
+            .bind(instance_id)
+            .bind(network_key)
+            .execute(pool)
+            .await?;
+        }
     }
     
     advance_step(pool, task_id, "start").await?;

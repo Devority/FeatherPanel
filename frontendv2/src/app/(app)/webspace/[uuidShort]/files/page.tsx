@@ -18,11 +18,17 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 import { use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { toast } from 'sonner';
-import { AlertCircle, CheckCircle2, Download, Loader2, Upload, X } from 'lucide-react';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { AlertCircle, CheckCircle2, Download, Loader2, Pause, Play, Upload, X } from 'lucide-react';
+import { WebSpacePageHeader as PageHeader } from '@/components/webspace/WebSpacePageHeader';
+import { WebSpacePageTips } from '@/components/webspace/WebSpacePageTips';
 import { Button } from '@/components/featherui/Button';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { FileManagerApiProvider, useFileManagerApi } from '@/contexts/FileManagerApiContext';
+import { useFileManager } from '@/hooks/useFileManager';
+import { useFilesViewPrefs, useFilesQuickAccess, sortAndFilterFiles } from '@/lib/files-view-prefs';
+import { FileInfoSheet } from '@/app/(app)/server/[uuidShort]/files/components/FileInfoSheet';
+import { FileViewOptions, nextSort } from '@/app/(app)/server/[uuidShort]/files/components/FileListControls';
+import { FileQuickAccess, FileQuickAccessPanel } from '@/app/(app)/server/[uuidShort]/files/components/FileQuickAccess';
 import { WebSpacePageWidgets } from '@/components/webspace/WebSpacePageWidgets';
 import { useWebSpacePermissions } from '@/hooks/useWebSpacePermissions';
 import { WebSpaceSubuserPermissions } from '@/lib/webspace-permissions';
@@ -46,7 +52,10 @@ import { useSettings } from '@/contexts/SettingsContext';
 import { isEnabled } from '@/lib/utils';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { FileObject } from '@/types/server';
-import { FileActionToolbar } from '@/app/(app)/server/[uuidShort]/files/components/FileActionToolbar';
+import {
+    FileSelectionBar,
+    FileToolbarActions,
+} from '@/app/(app)/server/[uuidShort]/files/components/FileActionToolbar';
 import { FileBreadcrumbs } from '@/app/(app)/server/[uuidShort]/files/components/FileBreadcrumbs';
 import { FileList } from '@/app/(app)/server/[uuidShort]/files/components/FileList';
 import { getApiErrorMessage } from '@/lib/api-errors';
@@ -73,8 +82,14 @@ type UploadQueueItem = {
     id: string;
     file: File;
     progress: number;
-    status: 'pending' | 'uploading' | 'done' | 'error';
+    status: 'pending' | 'uploading' | 'paused' | 'done' | 'error';
     error?: string;
+    /** Bytes per second while uploading. */
+    speed?: number;
+    /** Seconds remaining while uploading. */
+    eta?: number | null;
+    /** Continued from parts the panel already had. */
+    resumed?: boolean;
     targetDirectory: string;
     batchId?: string;
 };
@@ -95,13 +110,6 @@ function resolveDirectoryTarget(currentDirectory: string, nameOrPath: string): s
     if (!nameOrPath) return normalizePath(currentDirectory || '/');
     if (nameOrPath.startsWith('/')) return normalizePath(nameOrPath);
     return joinPath(currentDirectory || '/', nameOrPath);
-}
-
-function sortFiles(files: FileObject[]): FileObject[] {
-    return [...files].sort((a, b) => {
-        if (a.isFile !== b.isFile) return a.isFile ? 1 : -1;
-        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-    });
 }
 
 async function collectFilesFromDataTransfer(dt: DataTransfer): Promise<FileWithPath[]> {
@@ -148,6 +156,28 @@ async function collectFilesFromDataTransfer(dt: DataTransfer): Promise<FileWithP
 }
 
 let uploadIdCounter = 0;
+
+const formatUploadSpeed = (bytesPerSecond: number): string => {
+    if (!bytesPerSecond || bytesPerSecond < 1) return '0 B/s';
+    const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+    let v = bytesPerSecond;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+        v /= 1024;
+        i += 1;
+    }
+    return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+};
+
+const formatUploadEta = (seconds: number): string => {
+    const s = Math.max(0, Math.round(seconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${sec}s`;
+    return `${sec}s`;
+};
 const generateUploadId = (): string => {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
         return crypto.randomUUID();
@@ -190,11 +220,22 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
     const currentDirectory = normalizePath(searchParams?.get('path') || '/');
     const filesBasePath = `/webspace/${uuidShort}/files`;
 
-    const [files, setFiles] = useState<FileObject[]>([]);
-    const [loading, setLoading] = useState(true);
-    const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
-    const [searchQuery, setSearchQuery] = useState('');
-    const [debouncedSearch, setDebouncedSearch] = useState('');
+    const {
+        files,
+        loading,
+        selectedFiles,
+        setSelectedFiles,
+        searchQuery,
+        setSearchQuery,
+        activePulls,
+        refresh,
+        navigate,
+        cancelPull,
+        refreshPulls,
+    } = useFileManager(uuidShort, { enabled: canRead, pullProgress: pullProgressEnabled });
+    const { prefs: viewPrefs, update: updateViewPrefs } = useFilesViewPrefs();
+    const quickAccess = useFilesQuickAccess(`webspace:${uuidShort}`);
+    const [infoFile, setInfoFile] = useState<FileObject | null>(null);
     const [actionFile, setActionFile] = useState<FileObject | null>(null);
     const [anchorName, setAnchorName] = useState<string | null>(null);
     const [isDragging, setIsDragging] = useState(false);
@@ -219,7 +260,6 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
     const [trashStats, setTrashStats] = useState<TrashFolderStats | null>(null);
     const [emptyTrashOpen, setEmptyTrashOpen] = useState(false);
     const [emptyTrashBusy, setEmptyTrashBusy] = useState(false);
-    const [activePulls, setActivePulls] = useState<{ Identifier: string; Progress: number }[]>([]);
     const [includePattern, setIncludePattern] = useState('');
     const [excludePattern, setExcludePattern] = useState('');
     const [searchCaseInsensitive] = useState(true);
@@ -235,55 +275,9 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
     const fileInputRef = useRef<HTMLInputElement>(null);
     const folderInputRef = useRef<HTMLInputElement>(null);
     const uploadProcessingRef = useRef(false);
+    const uploadAbortRef = useRef<Map<string, AbortController>>(new Map());
     const createdDirectoriesRef = useRef<Set<string>>(new Set());
-    const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const shiftPivotRef = useRef<string | null>(null);
-
-    const navigate = useCallback(
-        (path: string) => {
-            const params = new URLSearchParams(searchParams?.toString() ?? '');
-            const sanitized = normalizePath(path || '/');
-            if (sanitized === '/') {
-                params.delete('path');
-            } else {
-                params.set('path', sanitized);
-            }
-            const qs = params.toString();
-            router.push(qs ? `${filesBasePath}?${qs}` : filesBasePath);
-            setSelectedFiles([]);
-            setSearchQuery('');
-            setDebouncedSearch('');
-        },
-        [filesBasePath, router, searchParams],
-    );
-
-    useEffect(() => {
-        if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
-        searchDebounceRef.current = setTimeout(() => {
-            setDebouncedSearch(searchQuery.trim());
-        }, 250);
-        return () => {
-            if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
-        };
-    }, [searchQuery]);
-
-    const refresh = useCallback(async () => {
-        if (!uuidShort || !canRead) return;
-        setLoading(true);
-        try {
-            const data = await filesApi.getFiles(uuidShort, currentDirectory, debouncedSearch || undefined);
-            setFiles(sortFiles(data.contents));
-            setSelectedFiles([]);
-        } catch (error) {
-            toast.error(getApiErrorMessage(error, t, 'files.messages.load_error'));
-        } finally {
-            setLoading(false);
-        }
-    }, [uuidShort, canRead, filesApi, currentDirectory, debouncedSearch, t]);
-
-    useEffect(() => {
-        void refresh();
-    }, [refresh]);
 
     const activeAdvancedFiltersCount = useMemo(() => {
         let count = 0;
@@ -323,39 +317,6 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
     useEffect(() => {
         void refreshTrashStats();
     }, [refreshTrashStats]);
-
-    const refreshPulls = useCallback(async () => {
-        if (!pullProgressEnabled || !uuidShort) return;
-        try {
-            const pulls = await filesApi.getPullFiles(uuidShort);
-            setActivePulls(pulls.filter((p) => p.Progress < 100));
-        } catch {
-            setActivePulls([]);
-        }
-    }, [filesApi, pullProgressEnabled, uuidShort]);
-
-    useEffect(() => {
-        void refreshPulls();
-    }, [refreshPulls]);
-
-    useEffect(() => {
-        if (!pullProgressEnabled || activePulls.length === 0) return;
-        const interval = setInterval(() => void refreshPulls(), 5000);
-        return () => clearInterval(interval);
-    }, [activePulls.length, pullProgressEnabled, refreshPulls]);
-
-    const cancelPull = useCallback(
-        async (id: string) => {
-            try {
-                await filesApi.deletePullFile(uuidShort, id);
-                toast.success(t('files.messages.download_cancelled'));
-                void refreshPulls();
-            } catch (error) {
-                toast.error(getApiErrorMessage(error, t, 'files.messages.cancel_download_failed'));
-            }
-        },
-        [filesApi, refreshPulls, t, uuidShort],
-    );
 
     useEffect(() => {
         let cancelled = false;
@@ -458,7 +419,10 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
         }
     };
 
-    const baseFiles = searchResults ?? files;
+    const baseFiles = useMemo(
+        () => sortAndFilterFiles(searchResults ?? files, viewPrefs),
+        [searchResults, files, viewPrefs],
+    );
     const selectableFiles = useMemo(() => filterSelectableFiles(baseFiles), [baseFiles]);
     const visibleFiles = useMemo(() => {
         if (!trashEnabled || searchResults !== null) return baseFiles;
@@ -537,19 +501,53 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
             );
             try {
                 await ensureDirectoryExists(next.targetDirectory);
-                await filesApi.uploadFile(uuidShort, next.targetDirectory, next.file, (percent) => {
-                    setUploadQueue((p) => p.map((u) => (u.id === next.id ? { ...u, progress: percent } : u)));
-                });
+                const controller = new AbortController();
+                uploadAbortRef.current.set(next.id, controller);
+                await filesApi.uploadFile(
+                    uuidShort,
+                    next.targetDirectory,
+                    next.file,
+                    (percent) => {
+                        setUploadQueue((p) => p.map((u) => (u.id === next.id ? { ...u, progress: percent } : u)));
+                    },
+                    {
+                        signal: controller.signal,
+                        onStats: (st) => {
+                            setUploadQueue((p) =>
+                                p.map((u) =>
+                                    u.id === next.id
+                                        ? { ...u, speed: st.speed, eta: st.eta, resumed: st.resumed || u.resumed }
+                                        : u,
+                                ),
+                            );
+                        },
+                    },
+                );
                 setUploadQueue((prev) =>
                     prev.map((u) => (u.id === next.id ? { ...u, status: 'done' as const, progress: 100 } : u)),
                 );
                 void refresh();
             } catch (error) {
+                const reason = uploadAbortRef.current.get(next.id)?.signal.reason;
+                if (reason === 'pause') {
+                    setUploadQueue((prev) =>
+                        prev.map((u) =>
+                            u.id === next.id ? { ...u, status: 'paused' as const, speed: 0, eta: null } : u,
+                        ),
+                    );
+                    return;
+                }
+                if (reason === 'cancel') {
+                    void filesApi.discardUpload(uuidShort, next.targetDirectory, next.file);
+                    setUploadQueue((prev) => prev.filter((u) => u.id !== next.id));
+                    return;
+                }
                 const message = getApiErrorMessage(error, t, 'files.messages.upload_failed');
                 setUploadQueue((prev) =>
                     prev.map((u) => (u.id === next.id ? { ...u, status: 'error' as const, error: message } : u)),
                 );
             } finally {
+                uploadAbortRef.current.delete(next.id);
                 uploadProcessingRef.current = false;
                 setTimeout(() => {
                     setUploadQueue((prev) => {
@@ -562,6 +560,41 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
             }
         },
         [ensureDirectoryExists, filesApi, uuidShort, refresh, t],
+    );
+
+    const removeUploadFromQueue = useCallback(
+        (id: string) => {
+            const running = uploadAbortRef.current.get(id);
+            setUploadQueue((prev) => {
+                const item = prev.find((u) => u.id === id);
+                if (item && !running && (item.status === 'paused' || item.status === 'error')) {
+                    // Drop the parts the panel kept for resuming.
+                    void filesApi.discardUpload(uuidShort, item.targetDirectory, item.file);
+                }
+                return prev.filter((u) => u.id !== id);
+            });
+            if (running) running.abort('cancel');
+        },
+        [filesApi, uuidShort],
+    );
+
+    const pauseUpload = useCallback((id: string) => {
+        uploadAbortRef.current.get(id)?.abort('pause');
+    }, []);
+
+    const resumeUpload = useCallback(
+        (id: string) => {
+            setUploadQueue((prev) => {
+                const next = prev.map((u) =>
+                    u.id === id && (u.status === 'paused' || u.status === 'error')
+                        ? { ...u, status: 'pending' as const, error: undefined }
+                        : u,
+                );
+                setTimeout(() => void processUploadQueue(next), 0);
+                return next;
+            });
+        },
+        [processUploadQueue],
     );
 
     const addToUploadQueue = useCallback(
@@ -725,6 +758,14 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                     return;
             }
             return;
+        }
+
+        if (action === 'info') {
+            setInfoFile(file);
+            return;
+        }
+        if (file.isFile && (action === 'edit' || action === 'preview')) {
+            quickAccess.addRecent(joinPath(currentDirectory || '/', file.name));
         }
 
         setActionFile(file);
@@ -901,61 +942,51 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
 
     return (
         <div className='relative flex min-h-screen flex-col gap-6 pb-20'>
-            <PageHeader
-                title={t('files.title')}
-                description={t('files.manage_description', { directory: currentDirectory || '/' })}
-            />
+            <PageHeader title={t('files.title')} />
 
             <div className='flex flex-col gap-4'>
-                <div className='flex flex-col gap-4 rounded-xl border border-black/5 bg-white/80 p-4 backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between dark:border-white/10 dark:bg-white/5'>
-                    <FileBreadcrumbs
-                        currentDirectory={currentDirectory || '/'}
-                        onNavigate={navigate}
-                        searchQuery={searchQuery}
-                        onSearchChange={setSearchQuery}
-                        onDropFilesToPath={canUpdate || canArchive ? handleDropOnPath : undefined}
-                        onToggleFilters={fileSearchEnabled ? () => setSearchFiltersOpen(true) : undefined}
-                        activeFiltersCount={activeAdvancedFiltersCount}
-                    />
+                <div className='sticky top-0 z-20'>
+                    <div className='fp-surface rounded-lg border p-1.5'>
+                        <FileBreadcrumbs
+                            currentDirectory={currentDirectory || '/'}
+                            onNavigate={navigate}
+                            searchQuery={searchQuery}
+                            onSearchChange={setSearchQuery}
+                            onDropFilesToPath={canUpdate || canArchive ? handleDropOnPath : undefined}
+                            onToggleFilters={fileSearchEnabled ? () => setSearchFiltersOpen(true) : undefined}
+                            activeFiltersCount={activeAdvancedFiltersCount}
+                            pinned={quickAccess.pins.includes(currentDirectory || '/')}
+                            onTogglePin={() => quickAccess.togglePin(currentDirectory || '/')}
+                            trailing={
+                                <FileToolbarActions
+                                    loading={loading}
+                                    onRefresh={() => void refresh()}
+                                    onCreateFile={() => setCreateFileOpen(true)}
+                                    onCreateFolder={() => setCreateFolderOpen(true)}
+                                    onUploadFiles={() => fileInputRef.current?.click()}
+                                    onUploadFolders={() => folderInputRef.current?.click()}
+                                    onPullFile={() => setPullFileOpen(true)}
+                                    onWipeAll={wipeAllEnabled ? () => setWipeAllOpen(true) : undefined}
+                                    canCreate={canCreate}
+                                    canDelete={canDelete}
+                                    currentDirectory={currentDirectory || '/'}
+                                />
+                            }
+                        />
+                    </div>
                 </div>
 
-                <FileActionToolbar
-                    loading={loading}
-                    selectedCount={selectedFiles.length}
-                    onRefresh={() => void refresh()}
-                    onCreateFile={() => setCreateFileOpen(true)}
-                    onCreateFolder={() => setCreateFolderOpen(true)}
-                    onUploadFiles={() => fileInputRef.current?.click()}
-                    onUploadFolders={() => folderInputRef.current?.click()}
-                    onDeleteSelected={() => {
-                        setActionFile(null);
-                        setDeleteOpen(true);
-                    }}
-                    onArchiveSelected={() => {
-                        setFilesToCompress(selectedFiles);
-                        setCompressOpen(true);
-                    }}
-                    onClearSelection={() => setSelectedFiles([])}
-                    onPullFile={() => setPullFileOpen(true)}
-                    onWipeAll={wipeAllEnabled ? () => setWipeAllOpen(true) : undefined}
-                    onCopySelected={() => {
-                        setActionFile(null);
-                        setMoveCopyAction('copy');
-                        setMoveCopyOpen(true);
-                    }}
-                    onMoveSelected={() => {
-                        setActionFile(null);
-                        setMoveCopyAction('move');
-                        setMoveCopyOpen(true);
-                    }}
-                    onPermissionsSelected={() => {
-                        setActionFile(null);
-                        setPermissionsOpen(true);
-                    }}
-                    canCreate={canCreate}
-                    canDelete={canDelete}
-                    currentDirectory={currentDirectory || '/'}
-                />
+                {(quickAccess.pins.length > 0 || quickAccess.recent.length > 0) && (
+                    <div className='lg:hidden'>
+                        <FileQuickAccess
+                            currentDirectory={currentDirectory || '/'}
+                            pins={quickAccess.pins}
+                            recent={quickAccess.recent}
+                            onClearRecent={quickAccess.clearRecent}
+                            onNavigate={navigate}
+                        />
+                    </div>
+                )}
 
                 <input
                     ref={fileInputRef}
@@ -984,14 +1015,11 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                     <div className='mb-2 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3'>
                         {uploadBatches.flatMap(({ items }) =>
                             items.map((item) => (
-                                <div
-                                    key={item.id}
-                                    className='rounded-2xl border border-black/5 bg-white/80 p-4 backdrop-blur-xl dark:border-white/10 dark:bg-white/5'
-                                >
+                                <div key={item.id} className='fp-surface rounded-lg border p-4'>
                                     <div className='mb-2 flex items-center justify-between gap-2'>
                                         <div className='flex min-w-0 items-center gap-2'>
                                             {item.status === 'done' && (
-                                                <CheckCircle2 className='h-4 w-4 text-green-500' />
+                                                <CheckCircle2 className='h-4 w-4 text-emerald-500' />
                                             )}
                                             {item.status === 'error' && (
                                                 <AlertCircle className='text-destructive h-4 w-4' />
@@ -1002,37 +1030,93 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                                             {item.status === 'pending' && (
                                                 <Upload className='text-muted-foreground h-4 w-4' />
                                             )}
+                                            {item.status === 'paused' && (
+                                                <Pause className='text-muted-foreground h-4 w-4' />
+                                            )}
                                             <span className='truncate text-sm font-medium' title={item.file.name}>
                                                 {item.file.name}
                                             </span>
                                         </div>
-                                        <Button
-                                            variant='ghost'
-                                            size='icon'
-                                            onClick={() =>
-                                                setUploadQueue((prev) => prev.filter((u) => u.id !== item.id))
-                                            }
-                                            className='text-muted-foreground h-7 w-7 shrink-0 hover:text-red-500'
-                                        >
-                                            <X className='h-4 w-4' />
-                                        </Button>
+                                        <div className='flex shrink-0 items-center gap-1'>
+                                            {item.status === 'uploading' && (
+                                                <Button
+                                                    variant='ghost'
+                                                    size='icon'
+                                                    onClick={() => pauseUpload(item.id)}
+                                                    title={t('files.upload.pause')}
+                                                    aria-label={t('files.upload.pause')}
+                                                    className='text-muted-foreground hover:text-foreground h-7 w-7'
+                                                >
+                                                    <Pause className='h-4 w-4' />
+                                                </Button>
+                                            )}
+                                            {(item.status === 'paused' || item.status === 'error') && (
+                                                <Button
+                                                    variant='ghost'
+                                                    size='icon'
+                                                    onClick={() => resumeUpload(item.id)}
+                                                    title={
+                                                        item.status === 'paused'
+                                                            ? t('files.upload.resume')
+                                                            : t('files.upload.retry')
+                                                    }
+                                                    aria-label={
+                                                        item.status === 'paused'
+                                                            ? t('files.upload.resume')
+                                                            : t('files.upload.retry')
+                                                    }
+                                                    className='text-muted-foreground hover:text-foreground h-7 w-7'
+                                                >
+                                                    <Play className='h-4 w-4' />
+                                                </Button>
+                                            )}
+                                            <Button
+                                                variant='ghost'
+                                                size='icon'
+                                                onClick={() => removeUploadFromQueue(item.id)}
+                                                title={t('files.upload.cancel')}
+                                                aria-label={t('files.upload.cancel')}
+                                                className='text-muted-foreground h-7 w-7 hover:text-red-500'
+                                            >
+                                                <X className='h-4 w-4' />
+                                            </Button>
+                                        </div>
                                     </div>
-                                    {(item.status === 'uploading' || item.status === 'pending') && (
+                                    {(item.status === 'uploading' ||
+                                        item.status === 'pending' ||
+                                        item.status === 'paused') && (
                                         <div className='space-y-1.5'>
-                                            <div className='flex justify-between text-[10px] font-bold tracking-tighter text-white/40 uppercase'>
-                                                <span>{t('files.toolbar.upload')}</span>
+                                            <div className='text-muted-foreground flex justify-between text-xs font-medium'>
+                                                <span>
+                                                    {item.status === 'paused'
+                                                        ? t('files.upload.paused')
+                                                        : t('files.toolbar.upload')}
+                                                </span>
                                                 <span className='text-primary'>{item.progress}%</span>
                                             </div>
-                                            <div className='h-1.5 w-full overflow-hidden rounded-full border border-white/5 bg-white/5'>
+                                            <div className='border-border/50 bg-muted/40 h-1.5 w-full overflow-hidden rounded-full border'>
                                                 <div
-                                                    className='from-primary to-primary-foreground h-full bg-linear-to-r transition-all duration-300'
+                                                    className='bg-primary h-full transition-all duration-300'
                                                     style={{ width: `${item.progress}%` }}
                                                 />
                                             </div>
+                                            {item.status === 'uploading' && (item.speed ?? 0) > 0 && (
+                                                <div className='text-muted-foreground flex justify-between text-xs tabular-nums'>
+                                                    <span>
+                                                        {formatUploadSpeed(item.speed ?? 0)}
+                                                        {item.resumed ? ` · ${t('files.upload.resumed')}` : ''}
+                                                    </span>
+                                                    {item.eta != null && (
+                                                        <span>
+                                                            {t('files.upload.eta', { time: formatUploadEta(item.eta) })}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            )}
                                         </div>
                                     )}
                                     {item.status === 'done' && (
-                                        <p className='text-xs text-green-600 dark:text-green-400'>
+                                        <p className='text-xs text-emerald-600 dark:text-emerald-400'>
                                             {t('files.messages.upload_complete')}
                                         </p>
                                     )}
@@ -1050,10 +1134,7 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                 {pullProgressEnabled && activePulls.length > 0 && (
                     <div className='mb-2 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3'>
                         {activePulls.map((pull) => (
-                            <div
-                                key={pull.Identifier}
-                                className='rounded-2xl border border-black/5 bg-white/80 p-4 backdrop-blur-xl dark:border-white/10 dark:bg-white/5'
-                            >
+                            <div key={pull.Identifier} className='fp-surface rounded-lg border p-4'>
                                 <div className='mb-2 flex items-center justify-between gap-2'>
                                     <span className='truncate text-sm font-medium'>
                                         {t('files.messages.task_id', { id: pull.Identifier.slice(0, 8) })}...
@@ -1068,13 +1149,13 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                                     </Button>
                                 </div>
                                 <div className='space-y-1.5'>
-                                    <div className='flex justify-between text-[10px] font-bold tracking-tighter text-white/40 uppercase'>
+                                    <div className='text-muted-foreground flex justify-between text-xs font-medium'>
                                         <span>{t('files.toolbar.pull')}</span>
                                         <span className='text-primary'>{pull.Progress}%</span>
                                     </div>
-                                    <div className='h-1.5 w-full overflow-hidden rounded-full border border-white/5 bg-white/5'>
+                                    <div className='border-border/50 bg-muted/40 h-1.5 w-full overflow-hidden rounded-full border'>
                                         <div
-                                            className='from-primary to-primary-foreground h-full bg-linear-to-r transition-all duration-500'
+                                            className='bg-primary h-full transition-all duration-500'
                                             style={{ width: `${pull.Progress}%` }}
                                         />
                                     </div>
@@ -1108,33 +1189,114 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                     onExtractComplete={() => void refresh()}
                 />
 
-                <FileList
-                    files={visibleFiles}
-                    loading={loading || searchLoading}
-                    selectedFiles={selectedFiles}
-                    onSelect={toggleSelect}
-                    onSelectAll={handleSelectAll}
-                    onModifierClick={handleModifierClick}
-                    onNavigate={handleNavigate}
-                    onAction={handleAction}
-                    onRowDragStart={handleRowDragStart}
-                    onRowDragEnd={handleRowDragEnd}
-                    onDropFiles={canUpdate || canArchive ? handleDropOnFolder : undefined}
-                    draggingFileNames={draggingFileNames}
-                    canEdit={canUpdate || canReadContent}
+                <div className='flex items-start gap-4'>
+                    <div className='min-w-0 flex-1'>
+                        <FileList
+                            files={visibleFiles}
+                            loading={loading || searchLoading}
+                            selectedFiles={selectedFiles}
+                            onSelect={toggleSelect}
+                            onSelectAll={handleSelectAll}
+                            onModifierClick={handleModifierClick}
+                            onNavigate={handleNavigate}
+                            onAction={handleAction}
+                            onRowDragStart={handleRowDragStart}
+                            onRowDragEnd={handleRowDragEnd}
+                            onDropFiles={canUpdate || canArchive ? handleDropOnFolder : undefined}
+                            draggingFileNames={draggingFileNames}
+                            canEdit={canUpdate || canReadContent}
+                            canDelete={canDelete}
+                            canDownload={canRead}
+                            canShare={shareEnabled && canUpdate}
+                            canBrowseArchiveFeature={archiveBrowseEnabled}
+                            canDownloadDirectory={directoryDownloadEnabled}
+                            acceptArchiveExtract={canArchive && archiveBrowseEnabled}
+                            serverUuid={uuidShort}
+                            filesBasePath={filesBasePath}
+                            currentDirectory={currentDirectory || '/'}
+                            anchorName={anchorName}
+                            isSearching={Boolean(searchQuery.trim()) || searchResults !== null}
+                            view={viewPrefs.view}
+                            emptyActions={
+                                canCreate ? (
+                                    <>
+                                        <Button onClick={() => fileInputRef.current?.click()} className='gap-2'>
+                                            <Upload className='h-4 w-4' />
+                                            {t('files.list.empty_upload')}
+                                        </Button>
+                                        <Button variant='outline' onClick={() => setCreateFileOpen(true)}>
+                                            {t('files.toolbar.new_file')}
+                                        </Button>
+                                        <Button variant='outline' onClick={() => setCreateFolderOpen(true)}>
+                                            {t('files.toolbar.new_folder')}
+                                        </Button>
+                                    </>
+                                ) : undefined
+                            }
+                            sortKey={viewPrefs.sortKey}
+                            sortDir={viewPrefs.sortDir}
+                            onSort={(key) => updateViewPrefs(nextSort(viewPrefs, key))}
+                            headerEnd={
+                                <FileViewOptions prefs={viewPrefs} onChange={updateViewPrefs} showQuickPanelToggle />
+                            }
+                        />
+                    </div>
+                    {viewPrefs.sidePanel && (quickAccess.pins.length > 0 || quickAccess.recent.length > 0) && (
+                        <div className='hidden lg:block'>
+                            <FileQuickAccessPanel
+                                currentDirectory={currentDirectory || '/'}
+                                pins={quickAccess.pins}
+                                recent={quickAccess.recent}
+                                onTogglePin={quickAccess.togglePin}
+                                onClearRecent={quickAccess.clearRecent}
+                                onNavigate={navigate}
+                                onCollapse={() => updateViewPrefs({ sidePanel: false })}
+                            />
+                        </div>
+                    )}
+                </div>
+
+                <FileSelectionBar
+                    selectedCount={selectedFiles.length}
+                    onClearSelection={() => setSelectedFiles([])}
+                    onDeleteSelected={() => {
+                        setActionFile(null);
+                        setDeleteOpen(true);
+                    }}
+                    onArchiveSelected={() => {
+                        setFilesToCompress(selectedFiles);
+                        setCompressOpen(true);
+                    }}
+                    onCopySelected={() => {
+                        setActionFile(null);
+                        setMoveCopyAction('copy');
+                        setMoveCopyOpen(true);
+                    }}
+                    onMoveSelected={() => {
+                        setActionFile(null);
+                        setMoveCopyAction('move');
+                        setMoveCopyOpen(true);
+                    }}
+                    onPermissionsSelected={() => {
+                        setActionFile(null);
+                        setPermissionsOpen(true);
+                    }}
                     canDelete={canDelete}
-                    canDownload={canRead}
-                    canShare={shareEnabled}
-                    canBrowseArchiveFeature={archiveBrowseEnabled}
-                    canDownloadDirectory={directoryDownloadEnabled}
-                    acceptArchiveExtract={canArchive && archiveBrowseEnabled}
-                    serverUuid={uuidShort}
-                    filesBasePath={filesBasePath}
-                    currentDirectory={currentDirectory || '/'}
-                    anchorName={anchorName}
-                    isSearching={Boolean(searchQuery.trim()) || searchResults !== null}
                 />
             </div>
+
+            <WebSpacePageTips page='files' />
+
+            <FileInfoSheet
+                file={infoFile}
+                directory={currentDirectory || '/'}
+                open={infoFile !== null}
+                onOpenChange={(open) => !open && setInfoFile(null)}
+                onChecksum={(file) => {
+                    setInfoFile(null);
+                    handleAction('hash', file);
+                }}
+            />
 
             <CreateFolderDialog
                 open={createFolderOpen}
@@ -1259,7 +1421,7 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                     </DialogHeader>
                     <div className='grid grid-cols-1 gap-4 md:grid-cols-2'>
                         <div className='space-y-1'>
-                            <label className='text-sm font-semibold'>{t('files.search.advanced.include_label')}</label>
+                            <label className='text-sm font-medium'>{t('files.search.advanced.include_label')}</label>
                             <input
                                 className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
                                 placeholder={t('files.search.advanced.include_placeholder')}
@@ -1268,7 +1430,7 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                             />
                         </div>
                         <div className='space-y-1'>
-                            <label className='text-sm font-semibold'>{t('files.search.advanced.exclude_label')}</label>
+                            <label className='text-sm font-medium'>{t('files.search.advanced.exclude_label')}</label>
                             <input
                                 className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
                                 placeholder={t('files.search.advanced.exclude_placeholder')}
@@ -1277,7 +1439,7 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                             />
                         </div>
                         <div className='space-y-1 md:col-span-2'>
-                            <label className='text-sm font-semibold'>
+                            <label className='text-sm font-medium'>
                                 {t('files.search.advanced.search_text_label')}
                             </label>
                             <input
@@ -1288,9 +1450,7 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
                             />
                         </div>
                         <div className='space-y-1'>
-                            <label className='text-sm font-semibold'>
-                                {t('files.search.advanced.file_size_label')}
-                            </label>
+                            <label className='text-sm font-medium'>{t('files.search.advanced.file_size_label')}</label>
                             <div className='grid grid-cols-2 gap-2'>
                                 <input
                                     className='w-full rounded-md border border-white/10 bg-black/10 px-3 py-2 text-sm'
@@ -1320,9 +1480,9 @@ function WebSpaceFilesPageInner({ uuidShort }: { uuidShort: string }) {
             </Dialog>
 
             {isDragging && canCreate && (
-                <div className='pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm'>
-                    <div className='rounded-2xl border border-dashed border-white/30 bg-white/10 px-10 py-8 text-center shadow-2xl'>
-                        <Download className='text-primary mx-auto mb-3 h-10 w-10' />
+                <div className='pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/40'>
+                    <div className='bg-muted/60 rounded-lg border border-dashed border-white/30 px-10 py-8 text-center shadow-sm'>
+                        <Download className='mx-auto mb-3 h-8 w-8 text-white' />
                         <p className='text-lg font-semibold text-white'>{t('files.messages.drop_to_upload')}</p>
                     </div>
                 </div>

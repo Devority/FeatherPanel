@@ -15,6 +15,7 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminPageTips } from '@/components/admin/AdminPageTips';
 import { useCallback, useEffect, useState } from 'react';
 import axios from 'axios';
 import { toast } from 'sonner';
@@ -24,9 +25,10 @@ import { PageHeader } from '@/components/featherui/PageHeader';
 import { PageCard } from '@/components/featherui/PageCard';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { ResourceCard, type ResourceBadge } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable, type ResourceBadge } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Select } from '@/components/ui/select-native';
 import { Label } from '@/components/ui/label';
 import { getApiErrorMessage } from '@/lib/api-errors';
@@ -57,6 +59,7 @@ const emptyForm = {
 export default function AdminDnsHostsPage() {
     const { t } = useTranslation();
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [rows, setRows] = useState<DnsHostRow[]>([]);
     const [webNodes, setWebNodes] = useState<WebNodeOption[]>([]);
     const [form, setForm] = useState(emptyForm);
@@ -77,6 +80,7 @@ export default function AdminDnsHostsPage() {
     const load = useCallback(async () => {
         setLoading(true);
         try {
+            setLoadError(null);
             const [hostsRes, nodesRes] = await Promise.all([
                 axios.get('/api/admin/dns-hosts'),
                 axios.get('/api/admin/web-nodes'),
@@ -88,7 +92,7 @@ export default function AdminDnsHostsPage() {
             }>;
             setWebNodes(nodes.map((n) => ({ id: n.id, name: n.name })));
         } catch (err) {
-            toast.error(getApiErrorMessage(err, t, 'admin.dnsHosts.loadFailed'));
+            setLoadError(getApiErrorMessage(err, t, 'admin.dnsHosts.loadFailed'));
         } finally {
             setLoading(false);
         }
@@ -232,6 +236,8 @@ export default function AdminDnsHostsPage() {
 
             {loading ? (
                 <TableSkeleton count={3} />
+            ) : loadError && rows.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void load()} />
             ) : rows.length === 0 ? (
                 <EmptyState
                     icon={Cloud}
@@ -239,7 +245,7 @@ export default function AdminDnsHostsPage() {
                     description={t('admin.dnsHosts.emptyHint')}
                 />
             ) : (
-                <div className='space-y-3'>
+                <ResourceTable>
                     <p className='text-muted-foreground text-sm'>
                         {t('admin.dnsHosts.listSummary', { total: String(rows.length) })}
                     </p>
@@ -265,7 +271,7 @@ export default function AdminDnsHostsPage() {
                                 layout='stacked'
                                 description={
                                     zones || delegation ? (
-                                        <div className='bg-muted/30 space-y-2 rounded-xl p-3 text-xs'>
+                                        <div className='bg-muted/30 space-y-2 rounded-lg p-3 text-xs'>
                                             {zones ? (
                                                 <p className='text-muted-foreground'>
                                                     {t('admin.dnsHosts.discoveredZones', {
@@ -323,7 +329,7 @@ export default function AdminDnsHostsPage() {
                                             type='button'
                                             variant='ghost'
                                             size='sm'
-                                            className='text-destructive hover:bg-destructive/10 hover:text-destructive'
+                                            className='hover:bg-destructive/10 hover:text-destructive'
                                             title={t('common.delete')}
                                             onClick={() => void removeHost(row.id)}
                                         >
@@ -334,8 +340,9 @@ export default function AdminDnsHostsPage() {
                             />
                         );
                     })}
-                </div>
+                </ResourceTable>
             )}
+            <AdminPageTips page='dns-hosts' />
         </div>
     );
 }

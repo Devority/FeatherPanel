@@ -27,11 +27,7 @@ export interface PluginPublicPage {
     fallbackPath: string;
     nav: PluginPublicPageNav | null;
     enabled: boolean;
-}
-
-export interface PluginPublicPagesResponse {
-    success: boolean;
-    data: {
-        pages: PluginPublicPage[];
-    };
+    render?: 'native' | 'iframe';
+    blocks?: unknown[];
+    routes?: Record<string, { area?: string; method?: string; path?: string; handler?: string }>;
 }

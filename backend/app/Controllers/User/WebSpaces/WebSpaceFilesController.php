@@ -24,6 +24,7 @@ use OpenApi\Attributes as OA;
 use App\Config\ConfigInterface;
 use App\Helpers\WebSpaceGateway;
 use App\Helpers\WebSpaceFileShare;
+use App\Helpers\ChunkedUploadStore;
 use App\WebSpaceSubuserPermissions;
 use App\Helpers\FeatherQuilldClient;
 use App\Helpers\WebSpacePluginEvents;
@@ -32,6 +33,7 @@ use App\Helpers\CheckWebSpacePermission;
 use App\Plugins\Events\Events\WebSpaceEvent;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpFoundation\JsonResponse;
 
 /**
  * User WebSpace file browser (proxied to FeatherQuilld).
@@ -752,6 +754,107 @@ class WebSpaceFilesController
         ]);
     }
 
+    /**
+     * Resumable chunked upload (status / append / cancel). Speaks the same
+     * protocol as FeatherWings' /upload/chunk so the frontend reuses
+     * lib/chunked-upload.ts. Parts are staged on the panel and the finished
+     * file is forwarded to FeatherQuilld, which keeps every upload under
+     * Cloudflare's 100 MB request limit.
+     */
+    public function uploadChunk(Request $request, string $uuidShort): Response
+    {
+        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::FILE_CREATE);
+        if ($resolved instanceof Response) {
+            return $resolved;
+        }
+        $uploadId = (string) $request->query->get('upload_id', '');
+        if (!ChunkedUploadStore::isValidId($uploadId)) {
+            return new JsonResponse(['error' => 'Invalid upload_id.'], 400);
+        }
+        $store = new ChunkedUploadStore(ChunkedUploadStore::defaultBaseDir());
+        if (random_int(1, 20) === 1) {
+            $store->cleanupStale();
+        }
+        $dir = $store->dirFor((string) $resolved['uuid'], (string) ($resolved['user']['uuid'] ?? ''), $uploadId);
+        $maxChunk = self::chunkSizeBytes();
+
+        if ($request->isMethod('GET')) {
+            [$status, $body] = $store->status($dir, $maxChunk);
+
+            return new JsonResponse($body, $status);
+        }
+        if ($request->isMethod('DELETE')) {
+            [$status] = $store->cancel($dir);
+
+            return new Response('', $status);
+        }
+
+        $directory = (string) $request->query->get('directory', '/');
+        if ($directory === '') {
+            $directory = '/';
+        }
+        if (WebSpacePathValidator::reject($directory, 'directory') !== null) {
+            return new JsonResponse(['error' => 'Invalid directory.'], 400);
+        }
+        $fileName = (string) $request->query->get('file_name', '');
+        if (!WebSpacePathValidator::isSafeFilename($fileName)) {
+            return new JsonResponse(['error' => 'Invalid file_name.'], 400);
+        }
+        $len = $request->headers->get('Content-Length');
+        $diskMb = (int) ($resolved['space']['disk'] ?? 0);
+        $body = $request->getContent(true);
+        [$status, $out] = $store->append(
+            $dir,
+            (string) ($resolved['user']['uuid'] ?? ''),
+            $fileName,
+            $directory,
+            (int) $request->query->get('total_size', '-1'),
+            (int) $request->query->get('offset', '-1'),
+            $body,
+            $len !== null && is_numeric($len) ? (int) $len : null,
+            $maxChunk,
+            $diskMb > 0 ? $diskMb * 1024 * 1024 : null,
+        );
+
+        return new JsonResponse($out, $status);
+    }
+
+    public function completeChunkedUpload(Request $request, string $uuidShort): Response
+    {
+        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::FILE_CREATE);
+        if ($resolved instanceof Response) {
+            return $resolved;
+        }
+        $uploadId = (string) $request->query->get('upload_id', '');
+        if (!ChunkedUploadStore::isValidId($uploadId)) {
+            return new JsonResponse(['error' => 'Invalid upload_id.'], 400);
+        }
+        $sha = $request->query->get('sha256');
+        if ($sha !== null && $sha !== '' && preg_match('/^[a-fA-F0-9]{64}$/', (string) $sha) !== 1) {
+            return new JsonResponse(['error' => 'Invalid sha256.'], 400);
+        }
+        $store = new ChunkedUploadStore(ChunkedUploadStore::defaultBaseDir());
+        $dir = $store->dirFor((string) $resolved['uuid'], (string) ($resolved['user']['uuid'] ?? ''), $uploadId);
+
+        [$status, $out] = $store->complete($dir, $sha !== null ? (string) $sha : null, function (string $path, array $meta) use ($resolved): array {
+            $directory = (string) $meta['directory'];
+            if (WebSpacePathValidator::reject($directory, 'directory') !== null || !WebSpacePathValidator::isSafeFilename((string) $meta['file_name'])) {
+                return [400, ['error' => 'Invalid destination.']];
+            }
+            $daemon = FeatherQuilldClient::uploadWebSpaceFile($resolved['webNode'], $resolved['uuid'], $directory, (string) $meta['file_name'], $path, 'application/octet-stream');
+            if (!$daemon['ok']) {
+                $code = (int) $daemon['status'];
+
+                return [$code >= 400 && $code < 600 ? $code : 502, ['error' => (string) ($daemon['error'] ?? 'Daemon upload failed')]];
+            }
+            $this->logFileActivity($resolved, 'webspace.file.uploaded', ['directory' => $directory, 'file' => $meta['file_name'], 'chunked' => true]);
+
+            return [200, []];
+        });
+
+        return new JsonResponse($out, $status);
+    }
+
     public function listTrash(Request $request, string $uuidShort): Response
     {
         $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::FILE_READ);
@@ -1033,12 +1136,8 @@ class WebSpaceFilesController
 
     public function shareFile(Request $request, string $uuidShort): Response
     {
-        $resolved = $this->resolve(
-            $request,
-            $uuidShort,
-            WebSpaceSubuserPermissions::FILE_READ_CONTENT,
-            [WebSpaceSubuserPermissions::FILE_READ],
-        );
+        // Write-level: creating a share is a mutating action (same bar as deleting one).
+        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::FILE_UPDATE);
         if ($resolved instanceof Response) {
             return $resolved;
         }
@@ -1084,9 +1183,22 @@ class WebSpaceFilesController
 
     public function deleteShareJob(Request $request, string $uuidShort, string $shareId): Response
     {
-        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::FILE_READ);
+        // Write-level: read-only subusers must not cancel/delete shares.
+        $resolved = $this->resolve($request, $uuidShort, WebSpaceSubuserPermissions::FILE_UPDATE);
         if ($resolved instanceof Response) {
             return $resolved;
+        }
+
+        // Only shares that belong to the resolved WebSpace may be deleted (IDOR guard).
+        $owned = false;
+        foreach (WebSpaceFileShare::listForWebSpace($resolved['uuid']) as $share) {
+            if ((string) ($share['identifier'] ?? '') === $shareId) {
+                $owned = true;
+                break;
+            }
+        }
+        if (!$owned) {
+            return ApiResponse::error('Share job not found', 'NOT_FOUND', 404);
         }
 
         WebSpaceFileShare::delete($shareId);
@@ -1121,6 +1233,13 @@ class WebSpaceFilesController
         $daemon = FeatherQuilldClient::cancelWebSpacePullJob($resolved['webNode'], $resolved['uuid'], $identifier);
 
         return $this->daemonResponse($daemon, 'DAEMON_PULL_CANCEL_FAILED', $resolved, 'webspace.file.pull_cancelled');
+    }
+
+    private static function chunkSizeBytes(): int
+    {
+        return ChunkedUploadStore::chunkSizeBytes(
+            App::getInstance(true)->getConfig()->getSetting(ConfigInterface::SERVER_UPLOAD_CHUNK_SIZE_MB, '50')
+        );
     }
 
     private function isFileTrashEnabled(): bool
@@ -1219,13 +1338,13 @@ class WebSpaceFilesController
         // (list/search/pull-jobs return {"data": [...]} or {"data": {"entries": [...]}}).
         // ApiResponse::success() always wraps whatever we pass it in another "data" key, so
         // blindly forwarding the full daemon body for the latter group used to produce
-        // {"data": {"data": [...]}} — the frontend reads response.data and got the wrapper
+        // {"data": {"data": [...]}} - the frontend reads response.data and got the wrapper
         // object instead of the actual list, showing "No Files Found" even though the daemon
         // returned real entries. Unwrap the daemon's own "data" key only when it is the sole
         // top-level key AND itself an array/object, so there is always exactly one "data"
         // envelope for those endpoints. Endpoints that pair "data" with sibling keys (e.g.
         // "ok") keep both intact, and endpoints whose "data" value is a bare scalar (e.g.
-        // files/contents returning {"data": "<file text>"}) are left untouched — the frontend
+        // files/contents returning {"data": "<file text>"}) are left untouched - the frontend
         // already expects that shape as response.data.data for the file editor.
         $body = is_array($daemon['body']) ? $daemon['body'] : ['data' => $daemon['body']];
         if (array_keys($body) === ['data'] && is_array($body['data'])) {

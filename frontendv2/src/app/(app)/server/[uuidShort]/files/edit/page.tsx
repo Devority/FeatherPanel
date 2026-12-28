@@ -20,17 +20,21 @@ import { useRouter } from 'next/navigation';
 import type { OnMount } from '@monaco-editor/react';
 import { filesApi, isFileNotFoundError } from '@/lib/files-api';
 import { toast } from 'sonner';
-import { Save, Loader2, FileCode, Lock, CheckCircle2, Boxes, Monitor, Smartphone } from 'lucide-react';
+import { Save, Loader2, Lock, CheckCircle2, Boxes, Monitor, Smartphone, Sparkles, History, Users } from 'lucide-react';
 import { useServerPermissions } from '@/hooks/useServerPermissions';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { useFileEditorEngine } from '@/hooks/useFileEditorEngine';
-import { useSaveShortcut } from '@/hooks/useSaveShortcut';
+import { getSaveShortcutLabel, useSaveShortcut } from '@/hooks/useSaveShortcut';
+import { EditorFileInfo } from '@/components/server/files/EditorFileInfo';
 import { useTheme } from '@/contexts/ThemeContext';
 import { Button } from '@/components/featherui/Button';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { ServerPageHeader } from '@/components/server/ServerPageHeader';
 import { useTranslation } from '@/contexts/TranslationContext';
+import { useSettings } from '@/contexts/SettingsContext';
+import { isEnabledUnlessExplicitlyFalse } from '@/lib/utils';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
 import { FileTextEditor } from '@/components/server/files/FileTextEditor';
+import { EditorTabs, editorDrafts, editorTabs, queueFileSave } from '@/components/server/files/EditorTabs';
 import { MinecraftServerPropertiesEditor } from '@/components/server/files/editors/MinecraftServerPropertiesEditor';
 import { SpigotConfigurationEditor } from '@/components/server/files/editors/SpigotConfigurationEditor';
 import { OpsEditor } from '@/components/server/files/editors/OpsEditor';
@@ -42,6 +46,17 @@ import { CommandsEditor } from '@/components/server/files/editors/CommandsEditor
 import { isBinaryLikeFileName } from '@/lib/binary-like-file-names';
 import { safeBack } from '@/lib/safe-back';
 import { joinServerFilePath } from '@/lib/server-switch';
+import { AiHelperDialog, useAiHelperAvailable } from '@/components/server/AiHelperDialog';
+import type { AiHelperRequest } from '@/lib/api/aiEditorHelper';
+import { useServer } from '@/contexts/ServerContext';
+import { useSession } from '@/contexts/SessionContext';
+import { supportsDaemonFeature } from '@/lib/daemonCapabilities';
+import { FileHistorySheet } from '@/components/server/files/FileHistorySheet';
+import { CollaborativeFileEditor } from '@/components/server/files/CollaborativeFileEditor';
+import { CollabPresenceBar } from '@/components/server/files/CollabPresenceBar';
+import { useFileCollaboration } from '@/hooks/useFileCollaboration';
+
+const COLLAB_PREF_KEY = 'featherpanel:file-collab-enabled';
 
 export default function FileEditorPage({
     params,
@@ -50,13 +65,39 @@ export default function FileEditorPage({
     params: Promise<{ uuidShort: string }>;
     searchParams: Promise<{ file?: string; directory?: string }>;
 }) {
-    const { t } = useTranslation();
     const { uuidShort } = use(params);
     const { file: rawFileName, directory = '/' } = use(searchParams);
     const fileName = rawFileName?.trim() ?? '';
+    const fullPath = fileName ? joinServerFilePath(directory, fileName) : '';
+
+    // Switching tabs only changes the query string, so Next keeps this page mounted. A key per file
+    // gives every tab its own editor state (content, dirty flag, language, editor model) instead of
+    // carrying the previous file's buffer into the next one.
+    return (
+        <FileEditor
+            key={`${uuidShort}:${fullPath}`}
+            uuidShort={uuidShort}
+            fileName={fileName}
+            directory={directory}
+            fullPath={fullPath}
+        />
+    );
+}
+
+function FileEditor({
+    uuidShort,
+    fileName,
+    directory,
+    fullPath,
+}: {
+    uuidShort: string;
+    fileName: string;
+    directory: string;
+    fullPath: string;
+}) {
+    const { t } = useTranslation();
     const router = useRouter();
     const { theme } = useTheme();
-    const fullPath = fileName ? joinServerFilePath(directory, fileName) : '';
 
     const [content, setContent] = useState('');
     const [originalContent, setOriginalContent] = useState('');
@@ -71,14 +112,63 @@ export default function FileEditorPage({
     const [useBukkitEditor, setUseBukkitEditor] = useState(false);
     const [useCommandsEditor, setUseCommandsEditor] = useState(false);
     const [useRawEditor, setUseRawEditor] = useState(false);
+    const [aiOpen, setAiOpen] = useState(false);
+    const [aiRequest, setAiRequest] = useState<AiHelperRequest | null>(null);
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const editorRef = useRef<any>(null);
+    // Path whose content is currently loaded; drafts are only stored under that path.
+    const loadedPathRef = useRef<string | null>(null);
+    const discardedRef = useRef(false);
 
     const { engine, toggleEngine } = useFileEditorEngine();
 
     const { hasPermission } = useServerPermissions(uuidShort);
     const canEdit = hasPermission('file.update');
+    const canReadContent = hasPermission('file.read-content');
+    const aiHelperAvailable = useAiHelperAvailable();
+
+    const { server } = useServer();
+    const { user } = useSession();
+    const { settings } = useSettings();
+    const historySupported =
+        canReadContent &&
+        isEnabledUnlessExplicitlyFalse(settings?.server_file_history_enabled) &&
+        supportsDaemonFeature(server?.node?.capabilities, 'file_history', server?.node?.daemon_type);
+    const collabSupported =
+        canReadContent &&
+        isEnabledUnlessExplicitlyFalse(settings?.server_file_collaboration_enabled) &&
+        supportsDaemonFeature(server?.node?.capabilities, 'file_collaboration', server?.node?.daemon_type);
+    const [historyOpen, setHistoryOpen] = useState(false);
+    const [collabEnabled, setCollabEnabled] = useState(false);
+    useEffect(() => {
+        try {
+            setCollabEnabled(window.localStorage.getItem(COLLAB_PREF_KEY) === '1');
+        } catch {
+            // storage unavailable
+        }
+    }, []);
+    const toggleCollab = useCallback(() => {
+        setCollabEnabled((prev) => {
+            const next = !prev;
+            try {
+                window.localStorage.setItem(COLLAB_PREF_KEY, next ? '1' : '0');
+            } catch {
+                // storage unavailable
+            }
+            return next;
+        });
+    }, []);
+    const collabUser = useMemo(
+        () => ({ uuid: String(user?.id ?? ''), name: user?.username || t('files.collab.you') }),
+        [user?.id, user?.username, t],
+    );
+    const collab = useFileCollaboration({
+        enabled: collabEnabled && collabSupported && Boolean(fullPath),
+        path: fullPath,
+        user: collabUser,
+    });
+    const collabActive = collabEnabled && collabSupported && collab.status === 'synced' && collab.session !== null;
 
     const { fetchWidgets, getWidgets } = usePluginWidgets('server-file-editor');
 
@@ -242,8 +332,10 @@ export default function FileEditorPage({
             ]);
 
             clearTimeout(timeoutId);
-            setContent(data);
+            const draft = editorDrafts.get(uuidShort, fullPath);
+            setContent(draft !== null && draft !== data ? draft : data);
             setOriginalContent(data);
+            loadedPathRef.current = fullPath;
         } catch (error) {
             console.error(error);
             if (isFileNotFoundError(error)) {
@@ -274,15 +366,42 @@ export default function FileEditorPage({
         fetchWidgets();
     }, [fetchWidgets]);
 
+    useEffect(() => {
+        if (loading || !fullPath || loadedPathRef.current !== fullPath || discardedRef.current) return;
+        editorDrafts.set(uuidShort, fullPath, content !== originalContent ? content : null);
+    }, [content, originalContent, loading, fullPath, uuidShort]);
+
+    // Fall back to normal editing when live collaboration cannot start or drops.
+    useEffect(() => {
+        if (collabEnabled && collabSupported && collab.status === 'error') {
+            toast.warning(t('files.collab.fallback'));
+            setCollabEnabled(false);
+        }
+    }, [collabEnabled, collabSupported, collab.status, t]);
+
+    useEffect(() => {
+        if (collab.lastSavedAt) {
+            setOriginalContent(content);
+            toast.success(t('files.collab.saved'));
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [collab.lastSavedAt]);
+
     const handleSave = useCallback(
         async (newContent?: string) => {
             if (!canEdit) return;
+            if (collabActive && newContent === undefined) {
+                if (!collab.save()) toast.error(t('files.editor.save_error'));
+                return;
+            }
 
             const contentToSave = newContent ?? content;
             setSaving(true);
             const toastId = toast.loading(t('files.editor.saving'));
             try {
-                await filesApi.saveFileContent(uuidShort, fullPath, contentToSave);
+                await queueFileSave(uuidShort, fullPath, () =>
+                    filesApi.saveFileContent(uuidShort, fullPath, contentToSave),
+                );
                 setContent(contentToSave);
                 setOriginalContent(contentToSave);
                 toast.success(t('files.editor.save_success'), { id: toastId });
@@ -293,7 +412,7 @@ export default function FileEditorPage({
                 setSaving(false);
             }
         },
-        [canEdit, content, uuidShort, fullPath, t],
+        [canEdit, content, uuidShort, fullPath, t, collabActive, collab],
     );
 
     useSaveShortcut(
@@ -301,7 +420,7 @@ export default function FileEditorPage({
             void handleSave();
         },
         {
-            enabled: canEdit && content !== originalContent,
+            enabled: canEdit && (collabActive ? collab.dirty : content !== originalContent),
             disabled: saving,
         },
     );
@@ -350,27 +469,16 @@ export default function FileEditorPage({
         return (
             <div className='relative flex min-h-screen flex-col gap-6 overflow-hidden pb-20'>
                 <div className='animate-pulse'>
-                    <div className='mb-2 h-8 w-48 rounded-lg bg-white/5' />
-                    <div className='h-4 w-96 rounded-lg bg-white/5' />
+                    <div className='bg-muted/40 mb-2 h-8 w-48 rounded-lg' />
+                    <div className='bg-muted/40 h-4 w-96 rounded-lg' />
                 </div>
 
-                <div className='border-border/50 bg-card/50 relative flex min-h-[600px] flex-1 items-center justify-center overflow-hidden rounded-4xl border p-1 backdrop-blur-3xl'>
-                    <div className='from-primary/5 absolute inset-0 bg-linear-to-br via-transparent to-transparent opacity-30' />
-                    <div className='relative z-10 flex flex-col items-center gap-6'>
-                        <div className='relative'>
-                            <div className='bg-primary/10 border-primary/20 flex h-20 w-20 animate-pulse items-center justify-center rounded-3xl border'>
-                                <Loader2 className='text-primary h-10 w-10 animate-spin' />
-                            </div>
-                            <div className='bg-primary/5 absolute -top-4 -right-4 h-12 w-12 animate-pulse rounded-full blur-xl' />
-                            <div className='bg-primary/5 absolute -bottom-4 -left-4 h-12 w-12 animate-pulse rounded-full blur-xl delay-700' />
-                        </div>
+                <div className='fp-surface relative flex min-h-[600px] flex-1 items-center justify-center overflow-hidden rounded-lg border p-1'>
+                    <div className='relative z-10 flex flex-col items-center gap-3' role='status' aria-busy='true'>
+                        <Loader2 className='text-muted-foreground h-5 w-5 animate-spin' aria-hidden />
                         <div className='space-y-2 text-center'>
-                            <h3 className='text-foreground text-lg font-bold tracking-tight'>
-                                {t('files.editor.loading_title')}
-                            </h3>
-                            <p className='text-muted-foreground animate-pulse text-xs font-medium tracking-[0.3em] uppercase'>
-                                {t('files.editor.loading_description')}
-                            </p>
+                            <h3 className='text-foreground text-sm font-semibold'>{t('files.editor.loading_title')}</h3>
+                            <p className='text-muted-foreground text-sm'>{t('files.editor.loading_description')}</p>
                         </div>
                     </div>
                 </div>
@@ -381,11 +489,17 @@ export default function FileEditorPage({
     return (
         <div className='relative flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto pb-4'>
             <WidgetRenderer widgets={getWidgets('server-file-editor', 'top-of-page')} />
-            <PageHeader
+            <ServerPageHeader
                 title={t('files.editor.title', { file: fileName })}
                 description={t('files.editor.description', { path: fullPath })}
             />
             <WidgetRenderer widgets={getWidgets('server-file-editor', 'after-header')} />
+            <EditorTabs
+                serverUuid={uuidShort}
+                directory={directory}
+                file={fileName}
+                activeDirty={!loading && content !== originalContent}
+            />
 
             {!loading && content && useMinecraftEditor && shouldOfferMinecraftEditor ? (
                 <MinecraftServerPropertiesEditor
@@ -452,27 +566,48 @@ export default function FileEditorPage({
                     onSwitchToRaw={handleSwitchToRawEditor}
                 />
             ) : (
-                <div className='border-border/50 bg-card/50 group hover:border-border/80 relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-4xl border p-1 backdrop-blur-3xl transition-all'>
-                    <div className='border-border/10 bg-muted/30 flex shrink-0 items-center justify-between border-b p-3'>
-                        <div className='flex items-center gap-3'>
-                            <div className='bg-primary/10 text-primary border-primary/20 flex h-9 w-9 items-center justify-center rounded-xl border'>
-                                <FileCode className='h-5 w-5' />
-                            </div>
-                            <div className='flex flex-col'>
-                                <span className='text-foreground/80 text-xs font-bold tracking-widest uppercase'>
-                                    {fileName}
-                                </span>
-                                <span className='text-muted-foreground text-[10px] font-medium tracking-tighter uppercase'>
-                                    {editorEngineLabel}
-                                </span>
-                            </div>
-                        </div>
-                        <div className='flex flex-wrap items-center justify-end gap-2 sm:gap-3'>
+                <div className='fp-surface group hover:border-border/80 relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border p-1 transition-all'>
+                    <div className='border-border/40 bg-muted/30 flex shrink-0 flex-col gap-3 border-b p-3 sm:flex-row sm:items-center sm:justify-between'>
+                        <EditorFileInfo
+                            fileName={fileName}
+                            directory={directory}
+                            engineLabel={editorEngineLabel}
+                            dirty={collabActive ? collab.dirty : content !== originalContent}
+                            saving={saving}
+                        />
+                        <div className='flex flex-wrap items-center gap-2 sm:justify-end sm:gap-3'>
+                            {collabSupported && (
+                                <Button
+                                    size='sm'
+                                    variant={collabEnabled ? 'selected' : 'outline'}
+                                    className='gap-2'
+                                    onClick={toggleCollab}
+                                    aria-pressed={collabEnabled}
+                                    data-testid='collab-toggle'
+                                    title={collabEnabled ? t('files.collab.disable') : t('files.collab.enable')}
+                                >
+                                    <Users className='h-4 w-4' />
+                                    <span className='hidden sm:inline'>{t('files.collab.toggle')}</span>
+                                </Button>
+                            )}
+                            {historySupported && (
+                                <Button
+                                    size='sm'
+                                    variant='outline'
+                                    className='gap-2'
+                                    onClick={() => setHistoryOpen(true)}
+                                    data-testid='file-history-open'
+                                >
+                                    <History className='h-4 w-4' />
+                                    <span className='hidden sm:inline'>{t('files.history.open')}</span>
+                                </Button>
+                            )}
                             <Button
                                 size='sm'
                                 variant='outline'
                                 className='gap-2'
                                 onClick={toggleEngine}
+                                disabled={collabActive}
                                 title={
                                     engine === 'monaco'
                                         ? t('files.editor.switch_to_codemirror')
@@ -502,7 +637,7 @@ export default function FileEditorPage({
                                 </Button>
                             )}
                             {!canEdit && (
-                                <div className='flex items-center gap-2 rounded-lg border border-yellow-500/20 bg-yellow-500/10 px-3 py-1 text-xs font-bold tracking-wider text-yellow-600 uppercase dark:text-yellow-400'>
+                                <div className='text-foreground flex items-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.04] px-3 py-1 text-xs font-medium [&_svg]:text-amber-500'>
                                     <Lock className='h-3 w-3' />
                                     {t('files.editor.read_only')}
                                 </div>
@@ -526,6 +661,15 @@ export default function FileEditorPage({
                                 variant='ghost'
                                 size='sm'
                                 onClick={() => {
+                                    // Cancel discards this file's edits and closes its tab.
+                                    if (
+                                        content !== originalContent &&
+                                        !window.confirm(t('files.editor.unsaved_prompt'))
+                                    ) {
+                                        return;
+                                    }
+                                    discardedRef.current = true;
+                                    editorTabs.close(uuidShort, fullPath);
                                     const dir = directory || '/';
                                     const fallback =
                                         dir === '/'
@@ -537,11 +681,32 @@ export default function FileEditorPage({
                             >
                                 {t('files.editor.cancel')}
                             </Button>
+                            {aiHelperAvailable && canReadContent && (
+                                <Button
+                                    size='sm'
+                                    variant='outline'
+                                    className='gap-2'
+                                    disabled={loading || !content}
+                                    onClick={() => {
+                                        setAiRequest({
+                                            file_path: fullPath || fileName,
+                                            file_content: content,
+                                            question:
+                                                'Explain any issues in this file and suggest a safe fix as a full file body if needed.',
+                                        });
+                                        setAiOpen(true);
+                                    }}
+                                    title={t('servers.aiHelper.askAi')}
+                                >
+                                    <Sparkles className='h-4 w-4' />
+                                    <span className='hidden sm:inline'>{t('servers.aiHelper.askAi')}</span>
+                                </Button>
+                            )}
                             <Button
                                 className='bg-primary hover:bg-primary/90 text-primary-foreground transition-all active:scale-95'
                                 size='sm'
                                 onClick={() => handleSave()}
-                                disabled={saving || content === originalContent}
+                                disabled={saving || (collabActive ? !collab.dirty : content === originalContent)}
                             >
                                 {saving ? (
                                     <>
@@ -552,27 +717,82 @@ export default function FileEditorPage({
                                     <>
                                         <Save className='mr-2 h-4 w-4' />
                                         {t('files.editor.save_changes')}
+                                        <kbd className='ml-2 hidden rounded border border-current/25 px-1 font-mono text-xs leading-4 opacity-75 sm:inline'>
+                                            {getSaveShortcutLabel()}
+                                        </kbd>
                                     </>
                                 )}
                             </Button>
                         </div>
                     </div>
+                    {collabEnabled && collabSupported && (
+                        <CollabPresenceBar
+                            status={collab.status}
+                            participants={collab.participants}
+                            dirty={collab.dirty}
+                            conflict={collab.conflict !== null}
+                            canEdit={canEdit}
+                            onForceSave={() => collab.save(true)}
+                            onReload={() => collab.reload()}
+                        />
+                    )}
                     <div className='relative h-full min-h-[50vh] w-full flex-1 sm:min-h-0'>
                         <div className='absolute inset-0'>
-                            <FileTextEditor
-                                engine={engine}
-                                fileName={fileName}
-                                content={content}
-                                canEdit={canEdit}
-                                theme={theme}
-                                onChange={setContent}
-                                onMonacoMount={handleEditorMount}
-                            />
+                            {collabActive && collab.session ? (
+                                <CollaborativeFileEditor
+                                    key={collab.session.generation}
+                                    session={collab.session}
+                                    fileName={fileName}
+                                    canEdit={canEdit}
+                                    theme={theme}
+                                    onTextChange={setContent}
+                                />
+                            ) : (
+                                <FileTextEditor
+                                    engine={engine}
+                                    fileName={fileName}
+                                    path={fullPath}
+                                    content={content}
+                                    canEdit={canEdit}
+                                    theme={theme}
+                                    onChange={setContent}
+                                    onMonacoMount={handleEditorMount}
+                                />
+                            )}
                         </div>
                     </div>
                 </div>
             )}
             <WidgetRenderer widgets={getWidgets('server-file-editor', 'bottom-of-page')} />
+            {historySupported && (
+                <FileHistorySheet
+                    open={historyOpen}
+                    onOpenChange={setHistoryOpen}
+                    uuidShort={uuidShort}
+                    path={fullPath}
+                    currentContent={content}
+                    canRestore={canEdit}
+                    theme={theme}
+                    onRestored={(restored) => {
+                        if (collabActive) {
+                            collab.reload();
+                        } else {
+                            setContent(restored);
+                            setOriginalContent(restored);
+                        }
+                    }}
+                />
+            )}
+            <AiHelperDialog
+                uuidShort={uuidShort}
+                open={aiOpen}
+                onOpenChange={setAiOpen}
+                request={aiRequest}
+                canApply={canEdit}
+                onApplySuggestion={(next) => {
+                    setContent(next);
+                }}
+            />
         </div>
     );
 }

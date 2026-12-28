@@ -29,6 +29,7 @@ use App\Helpers\WingsUrlHelper;
 use App\Plugins\Events\Events\ServerEvent;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use App\Services\Servers\TransferPowerRestorer;
 
 /**
  * Wings Transfer Status Controller.
@@ -57,18 +58,18 @@ class WingsTransferStatusController
     public function setTransferStatus(Request $request, string $uuid): Response
     {
         $data = json_decode($request->getContent(), true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
             return ApiResponse::error('Invalid JSON in request body', 'INVALID_JSON', 400);
         }
 
-        // Validate required fields
-        if (!isset($data['successful'])) {
+        $parsed = self::parseTransferStatusPayload($data);
+        if (!$parsed['ok']) {
             return ApiResponse::error('Missing required field: successful', 'MISSING_FIELD', 400);
         }
 
-        $successful = (bool) $data['successful'];
-        $error = $data['error'] ?? null;
-        $destinationNodeId = $data['node_id'] ?? null;
+        $successful = $parsed['successful'];
+        $error = $parsed['error'];
+        $destinationNodeId = $parsed['node_id'];
 
         // Find server by UUID
         $server = Server::getServerByUuid($uuid);
@@ -98,6 +99,8 @@ class WingsTransferStatusController
             // Update server status to offline (waiting for it to be started on new node)
             Server::updateServerById($server['id'], $updateData);
 
+            $completedTransfer = ServerTransfer::getActiveByServerId($server['id']);
+
             // Update transfer record in database
             ServerTransfer::updateByServerId($server['id'], [
                 'status' => 'completed',
@@ -116,6 +119,10 @@ class WingsTransferStatusController
                         'destination_node_id' => $destinationNodeId,
                     ]
                 );
+            }
+
+            if ($completedTransfer) {
+                TransferPowerRestorer::onTransferSucceeded((int) $completedTransfer['id']);
             }
 
             $logger->info('Server transfer completed successfully: ' . $server['name'] . ' (UUID: ' . $uuid . ')');
@@ -260,6 +267,9 @@ class WingsTransferStatusController
         // 4. Delete the server from the old node via Wings API
         $this->deleteServerFromOldNode($server, $transfer, $logger);
 
+        // 5. Start the server again if it was running before the transfer
+        TransferPowerRestorer::onTransferSucceeded((int) $transfer['id']);
+
         // Emit event
         global $eventManager;
         if (isset($eventManager) && $eventManager !== null) {
@@ -399,10 +409,30 @@ class WingsTransferStatusController
      * Whether backup DB rows should be kept after a successful transfer.
      *
      * The keep/delete decision is recorded at transfer initiation in metadata.keep_backup_rows.
+     */
+    /**
+     * @param array<string, mixed> $data
      *
+     * @return array{ok: true, successful: bool, error: mixed, node_id: mixed}|array{ok: false}
+     */
+    public static function parseTransferStatusPayload(array $data): array
+    {
+        if (!isset($data['successful'])) {
+            return ['ok' => false];
+        }
+
+        return [
+            'ok' => true,
+            'successful' => (bool) $data['successful'],
+            'error' => $data['error'] ?? null,
+            'node_id' => $data['node_id'] ?? null,
+        ];
+    }
+
+    /**
      * @param array<string, mixed> $transfer
      */
-    private function shouldKeepBackupRowsAfterTransfer(array $transfer): bool
+    public static function shouldKeepBackupRowsAfterTransfer(array $transfer): bool
     {
         $metadata = $transfer['metadata'] ?? null;
         if (is_string($metadata)) {

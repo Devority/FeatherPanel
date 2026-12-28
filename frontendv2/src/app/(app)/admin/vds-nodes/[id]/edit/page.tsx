@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { cn } from '@/lib/utils';
+import { SIDE_TAB_TRIGGER, SIDE_TABS_LIST_MD } from '@/components/ui/side-tabs';
 import { useState, useEffect, useCallback } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import axios, { isAxiosError } from 'axios';
@@ -23,7 +25,8 @@ import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsContent, TabsTrigger } from '@/components/ui/tabs';
+import { ScrollableTabsList } from '@/components/ui/scrollable-tabs-list';
 import { toast } from 'sonner';
 import {
     Server,
@@ -55,6 +58,8 @@ import { StorageConfigurationTab } from './StorageConfigurationTab';
 import { DhcpAgentTab } from './DhcpAgentTab';
 import { FirewallTab } from './FirewallTab';
 import { InfoTab } from './InfoTab';
+import { UnsavedChangesBar } from '@/components/featherui/UnsavedChangesBar';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
 
 interface Location {
     id: number;
@@ -67,6 +72,9 @@ export interface KVPair {
     key: string;
     value: string;
 }
+
+/** Stored inside `additional_params` JSON; peeled into dedicated GUI fields. */
+export const VNC_UPSTREAM_PARAM_KEYS = ['vnc_upstream_host', 'vnc_upstream_port', 'vnc_upstream_scheme'] as const;
 
 export interface VdsNodeForm {
     name: string;
@@ -83,6 +91,16 @@ export interface VdsNodeForm {
     storage_tpm: string;
     storage_efi: string;
     storage_backups: string;
+    storage_iso_user: string;
+    storage_iso_allowed: string;
+    rescue_iso: string;
+    /** Direct PVE host for panel VNC proxy (bypass Cloudflare / Access on the API FQDN). Empty = use fqdn. */
+    vnc_upstream_host: string;
+    vnc_upstream_port: number;
+    vnc_upstream_scheme: 'http' | 'https' | '';
+    feathertail_enabled: boolean;
+    feathertail_url: string;
+    feathertail_tls_no_verify: boolean;
 }
 
 export default function EditVdsNodePage() {
@@ -106,7 +124,17 @@ export default function EditVdsNodePage() {
         storage_tpm: '',
         storage_efi: '',
         storage_backups: '',
+        storage_iso_user: '',
+        storage_iso_allowed: '',
+        rescue_iso: '',
+        vnc_upstream_host: '',
+        vnc_upstream_port: 8006,
+        vnc_upstream_scheme: '',
+        feathertail_enabled: false,
+        feathertail_url: '',
+        feathertail_tls_no_verify: false,
     });
+    const { dirty: unsaved, markClean, restore: restoreForm } = useFormBaseline(form);
     const [errors, setErrors] = useState<Record<string, string>>({});
     const [saving, setSaving] = useState(false);
     const [loadingNode, setLoadingNode] = useState(true);
@@ -175,6 +203,33 @@ export default function EditVdsNodePage() {
                 }
 
                 setNodeName(node.name);
+                let vncHost = '';
+                let vncPort = 8006;
+                let vncScheme: 'http' | 'https' | '' = '';
+                const otherParams: KVPair[] = [];
+
+                if (node.additional_params) {
+                    try {
+                        const parsed = JSON.parse(node.additional_params);
+                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                            for (const [key, value] of Object.entries(parsed)) {
+                                const str = String(value ?? '');
+                                if (key === 'vnc_upstream_host') {
+                                    vncHost = str;
+                                } else if (key === 'vnc_upstream_port') {
+                                    vncPort = parseInt(str, 10) || 8006;
+                                } else if (key === 'vnc_upstream_scheme') {
+                                    vncScheme = str === 'http' || str === 'https' ? str : '';
+                                } else {
+                                    otherParams.push({ key, value: str });
+                                }
+                            }
+                        }
+                    } catch {
+                        /* ignore */
+                    }
+                }
+
                 setForm({
                     name: node.name ?? '',
                     description: node.description ?? '',
@@ -190,7 +245,18 @@ export default function EditVdsNodePage() {
                     storage_tpm: node.storage_tpm ?? '',
                     storage_efi: node.storage_efi ?? '',
                     storage_backups: node.storage_backups ?? '',
+                    storage_iso_user: node.storage_iso_user ?? '',
+                    storage_iso_allowed: node.storage_iso_allowed ?? '',
+                    rescue_iso: node.rescue_iso ?? '',
+                    vnc_upstream_host: vncHost,
+                    vnc_upstream_port: vncPort,
+                    vnc_upstream_scheme: vncScheme,
+                    feathertail_enabled: Boolean(Number(node.feathertail_enabled ?? 0)),
+                    feathertail_url: node.feathertail_url ?? '',
+                    feathertail_tls_no_verify: Boolean(Number(node.feathertail_tls_no_verify ?? 0)),
                 });
+                setQueryParams(otherParams);
+                markClean();
 
                 if (node.addional_headers) {
                     try {
@@ -198,17 +264,9 @@ export default function EditVdsNodePage() {
                         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                             setHeaders(Object.entries(parsed).map(([key, value]) => ({ key, value: String(value) })));
                         }
-                    } catch {}
-                }
-                if (node.additional_params) {
-                    try {
-                        const parsed = JSON.parse(node.additional_params);
-                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                            setQueryParams(
-                                Object.entries(parsed).map(([key, value]) => ({ key, value: String(value) })),
-                            );
-                        }
-                    } catch {}
+                    } catch {
+                        /* ignore */
+                    }
                 }
             } catch (error) {
                 toast.error(getApiErrorMessage(error, t, 'admin.vdsNodes.errors.fetch_failed'));
@@ -228,10 +286,25 @@ export default function EditVdsNodePage() {
             const headersMap: Record<string, string> = {};
             headers.filter((h) => h.key).forEach((h) => (headersMap[h.key] = h.value));
             const paramsMap: Record<string, string> = {};
-            queryParams.filter((p) => p.key).forEach((p) => (paramsMap[p.key] = p.value));
+            queryParams
+                .filter((p) => p.key && !(VNC_UPSTREAM_PARAM_KEYS as readonly string[]).includes(p.key))
+                .forEach((p) => (paramsMap[p.key] = p.value));
+            if (form.vnc_upstream_host.trim()) {
+                paramsMap.vnc_upstream_host = form.vnc_upstream_host.trim();
+                paramsMap.vnc_upstream_port = String(form.vnc_upstream_port || 8006);
+                if (form.vnc_upstream_scheme === 'http' || form.vnc_upstream_scheme === 'https') {
+                    paramsMap.vnc_upstream_scheme = form.vnc_upstream_scheme;
+                }
+            }
 
+            const formRest: Record<string, unknown> = { ...form };
+            delete formRest.vnc_upstream_host;
+            delete formRest.vnc_upstream_port;
+            delete formRest.vnc_upstream_scheme;
             const payload: Record<string, unknown> = {
-                ...form,
+                ...formRest,
+                feathertail_enabled: form.feathertail_enabled ? 1 : 0,
+                feathertail_tls_no_verify: form.feathertail_tls_no_verify ? 1 : 0,
                 addional_headers: Object.keys(headersMap).length ? JSON.stringify(headersMap) : null,
                 additional_params: Object.keys(paramsMap).length ? JSON.stringify(paramsMap) : null,
             };
@@ -239,6 +312,7 @@ export default function EditVdsNodePage() {
 
             await axios.patch(`/api/admin/vm-nodes/${id}`, payload);
             setNodeName(form.name);
+            markClean();
             toast.success(t('admin.vdsNodes.messages.updated'));
         } catch (error) {
             if (isAxiosError(error) && error.response?.data?.errors) {
@@ -299,7 +373,7 @@ export default function EditVdsNodePage() {
         { value: 'storage', label: t('admin.vdsNodes.tabs.storage'), icon: HardDrive },
         { value: 'ip-pool', label: t('admin.vdsNodes.tabs.ip_pool'), icon: Globe },
         { value: 'templates', label: t('admin.vdsNodes.tabs.templates'), icon: Layers },
-        { value: 'dhcp', label: t('admin.vdsNodes.tabs.dhcp'), icon: Zap },
+        { value: 'dhcp', label: t('admin.vdsNodes.tabs.feathertail'), icon: Zap },
         { value: 'firewall', label: t('admin.vdsNodes.tabs.firewall'), icon: Shield },
         { value: 'info', label: t('admin.vdsNodes.tabs.info'), icon: Activity },
     ] as const;
@@ -338,26 +412,28 @@ export default function EditVdsNodePage() {
 
             {connectionResult && (
                 <div
-                    className={`space-y-3 rounded-2xl border-2 px-5 py-4 ${
-                        connectionResult.ok ? 'border-green-500/40 bg-green-500/5' : 'border-red-500/40 bg-red-500/5'
+                    className={`space-y-3 rounded-lg border-2 px-5 py-4 ${
+                        connectionResult.ok
+                            ? 'border-emerald-500/40 bg-emerald-500/5'
+                            : 'border-red-500/40 bg-red-500/5'
                     }`}
                 >
                     <div className='flex items-center gap-3'>
                         {connectionResult.ok ? (
-                            <Wifi className='h-5 w-5 shrink-0 text-green-500' />
+                            <Wifi className='h-5 w-5 shrink-0 text-emerald-500' />
                         ) : (
                             <WifiOff className='h-5 w-5 shrink-0 text-red-500' />
                         )}
                         <p
                             className={`text-sm font-semibold ${
-                                connectionResult.ok ? 'text-green-600' : 'text-red-600'
+                                connectionResult.ok ? 'text-emerald-600' : 'text-red-600'
                             }`}
                         >
                             {connectionResult.message}
                         </p>
                     </div>
                     {connectionResult.payload !== undefined && connectionResult.payload !== null && (
-                        <pre className='text-muted-foreground bg-background/60 border-border/50 max-h-64 overflow-auto rounded-xl border p-3 font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap'>
+                        <pre className='text-muted-foreground bg-background/60 border-border/50 max-h-64 overflow-auto rounded-lg border p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap'>
                             {JSON.stringify(connectionResult.payload, null, 2)}
                         </pre>
                     )}
@@ -368,23 +444,19 @@ export default function EditVdsNodePage() {
 
             <div className='block'>
                 <Tabs defaultValue='details' orientation='vertical' className='flex w-full flex-col gap-6 md:flex-row'>
-                    <aside className='w-full shrink-0 overflow-x-auto pb-2 md:w-64 md:overflow-visible md:pb-0'>
-                        <TabsList className='bg-card/30 border-border/50 flex h-auto w-max flex-row gap-2 rounded-2xl border p-2 md:w-full md:flex-col md:gap-1'>
+                    <aside className='w-full shrink-0 md:sticky md:top-24 md:w-64 md:self-start'>
+                        <ScrollableTabsList className={cn(SIDE_TABS_LIST_MD)}>
                             {tabs.map((tab) => {
                                 const Icon = tab.icon;
 
                                 return (
-                                    <TabsTrigger
-                                        key={tab.value}
-                                        value={tab.value}
-                                        className='data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:border-primary/10 h-auto w-auto justify-start rounded-xl border border-transparent px-4 py-3 text-sm font-normal whitespace-nowrap transition-all data-[state=active]:font-medium md:w-full md:text-base'
-                                    >
-                                        <Icon className='mr-3 h-4 w-4' />
+                                    <TabsTrigger key={tab.value} value={tab.value} className={cn(SIDE_TAB_TRIGGER)}>
+                                        <Icon className='h-4 w-4' />
                                         {tab.label}
                                     </TabsTrigger>
                                 );
                             })}
-                        </TabsList>
+                        </ScrollableTabsList>
                     </aside>
 
                     <div className='min-w-0 flex-1 space-y-6'>
@@ -433,11 +505,11 @@ export default function EditVdsNodePage() {
                         </TabsContent>
 
                         <TabsContent value='dhcp' className='mt-0 focus-visible:ring-0 focus-visible:outline-none'>
-                            <DhcpAgentTab />
+                            <DhcpAgentTab nodeId={id} form={form} setForm={setForm} />
                         </TabsContent>
 
                         <TabsContent value='firewall' className='mt-0 focus-visible:ring-0 focus-visible:outline-none'>
-                            <FirewallTab />
+                            <FirewallTab nodeId={id} />
                         </TabsContent>
 
                         <TabsContent value='templates' className='mt-0 focus-visible:ring-0 focus-visible:outline-none'>
@@ -465,12 +537,12 @@ export default function EditVdsNodePage() {
                                 placeholder={t('admin.vdsNodes.form.search_location')}
                                 value={locationSearch}
                                 onChange={(e) => setLocationSearch(e.target.value)}
-                                className='pl-10'
+                                className='pl-9'
                             />
                         </div>
                         <div className='max-h-[60vh] space-y-2 overflow-y-auto'>
                             {filteredLocations.length === 0 ? (
-                                <p className='text-muted-foreground py-6 text-center text-sm italic'>
+                                <p className='text-muted-foreground py-6 text-center text-sm'>
                                     {t('admin.vdsNodes.form.no_locations')}
                                 </p>
                             ) : (
@@ -483,7 +555,7 @@ export default function EditVdsNodePage() {
                                             setSelectedLocationName(loc.name);
                                             setLocationModalOpen(false);
                                         }}
-                                        className='border-border/50 hover:bg-muted/40 w-full rounded-xl border px-4 py-3 text-left transition-colors'
+                                        className='border-border/50 hover:bg-muted/40 w-full rounded-lg border px-4 py-3 text-left transition-colors'
                                     >
                                         <div className='text-sm font-medium'>{loc.name}</div>
                                         {loc.description && (
@@ -498,6 +570,16 @@ export default function EditVdsNodePage() {
                     </div>
                 </SheetContent>
             </Sheet>
+
+            <UnsavedChangesBar
+                dirty={unsaved}
+                saving={saving}
+                onSave={() => void handleSave()}
+                onDiscard={() => {
+                    const saved = restoreForm();
+                    if (saved) setForm(saved);
+                }}
+            />
         </div>
     );
 }

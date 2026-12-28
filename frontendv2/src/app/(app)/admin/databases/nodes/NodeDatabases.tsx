@@ -15,6 +15,8 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { AdminListToolbar } from '@/components/admin/AdminListToolbar';
+import { TipCard } from '@/components/featherui/TipCard';
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import { useTranslation } from '@/contexts/TranslationContext';
@@ -22,10 +24,10 @@ import { getApiErrorMessage } from '@/lib/api-errors';
 import { PageHeader } from '@/components/featherui/PageHeader';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
-import { PageCard } from '@/components/featherui/PageCard';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { ResourceCard, ResourceTable } from '@/components/featherui/ResourceCard';
 import { TableSkeleton } from '@/components/featherui/TableSkeleton';
 import { EmptyState } from '@/components/featherui/EmptyState';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetFooter } from '@/components/ui/sheet';
 import { Label } from '@/components/ui/label';
 import { Select } from '@/components/ui/select-native';
@@ -33,7 +35,6 @@ import { toast } from 'sonner';
 import {
     Database as DatabaseIcon,
     Plus,
-    Search,
     Eye,
     Pencil,
     Trash2,
@@ -45,6 +46,19 @@ import {
 } from 'lucide-react';
 import { usePluginWidgets } from '@/hooks/usePluginWidgets';
 import { WidgetRenderer } from '@/components/server/WidgetRenderer';
+import { useFormBaseline } from '@/hooks/useFormBaseline';
+import { useDiscardConfirm } from '@/hooks/useUnsavedChangesGuard';
+import { Sensitive } from '@/components/common/Sensitive';
+import {
+    FEATHERNEST_DEFAULT_PORT,
+    FEATHERNEST_TYPE,
+    FeatherNestHostFields,
+    defaultFeatherNestSettings,
+    parseFeatherNestSettings,
+} from './FeatherNestHostFields';
+import { FeatherNestNodeStatus } from './FeatherNestNodeStatus';
+import { ListPagination } from '@/components/featherui/ListPagination';
+import { formatApiDate } from '@/lib/dateUtils';
 
 interface Database {
     id: number;
@@ -58,6 +72,7 @@ interface Database {
     database_password?: string;
     database_host: string;
     database_subdomain?: string | null;
+    feathernest_settings?: string | null;
     created_at: string;
     updated_at: string;
     healthy?: boolean;
@@ -85,12 +100,19 @@ interface Pagination {
 interface NodeDatabasesProps {
     nodeId?: number;
     slug?: string;
+    /**
+     * `web` lists only the hosts webspaces can use (every host except FeatherNest ones, which serve
+     * game servers only), for the Database hosts tab of the Web hosting section.
+     */
+    scope?: 'all' | 'web';
 }
 
-export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDatabasesProps) {
+export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes', scope = 'all' }: NodeDatabasesProps) {
+    const webScope = scope === 'web';
     const { t } = useTranslation();
     const { fetchWidgets, getWidgets } = usePluginWidgets(slug);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [databases, setDatabases] = useState<Database[]>([]);
     const [node, setNode] = useState<Node | null>(null);
     const [searchQuery, setSearchQuery] = useState('');
@@ -122,7 +144,9 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
         database_port: 3306,
         database_username: '',
         database_password: '',
+        feathernest_settings: defaultFeatherNestSettings(),
     });
+    const isNestForm = formData.database_type === FEATHERNEST_TYPE;
 
     /** all = any server node; single = restrict to one Wings node */
     const [hostScope, setHostScope] = useState<'all' | 'single'>('all');
@@ -130,6 +154,14 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
     const [adminNodes, setAdminNodes] = useState<Node[]>([]);
     const [webNodes, setWebNodes] = useState<WebNodeOption[]>([]);
     const [webNodeId, setWebNodeId] = useState('');
+    const { dirty: hostFormDirty, markClean: markHostFormClean } = useFormBaseline(
+        { formData, hostScope, scopeNodeId, webNodeId },
+        { trackFromStart: true },
+    );
+    const guardClose = useDiscardConfirm(
+        (createOpen || editOpen) && hostFormDirty,
+        t('common.unsavedChanges.leaveConfirm'),
+    );
 
     useEffect(() => {
         const timer = setTimeout(() => {
@@ -205,6 +237,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
     const fetchDatabases = useCallback(async () => {
         setLoading(true);
         try {
+            setLoadError(null);
             const { data } = await axios.get('/api/admin/databases', {
                 params: {
                     page: 1,
@@ -216,6 +249,9 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
 
             if (nodeId) {
                 allDbs = allDbs.filter((db: Database) => db.node_id == null || Number(db.node_id) === Number(nodeId));
+            }
+            if (webScope) {
+                allDbs = allDbs.filter((db: Database) => db.database_type !== FEATHERNEST_TYPE);
             }
 
             const filteredDbs = allDbs.filter(
@@ -240,11 +276,11 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
             }));
         } catch (error) {
             console.error('Error fetching databases:', error);
-            toast.error(getApiErrorMessage(error, t, 'admin.node_databases.messages.fetch_failed'));
+            setLoadError(getApiErrorMessage(error, t, 'admin.node_databases.messages.fetch_failed'));
         } finally {
             setLoading(false);
         }
-    }, [pagination.page, pagination.pageSize, debouncedSearchQuery, nodeId, t]);
+    }, [pagination.page, pagination.pageSize, debouncedSearchQuery, nodeId, webScope, t]);
 
     useEffect(() => {
         fetchNode();
@@ -279,8 +315,10 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
         }
         setIsSubmitting(true);
         try {
+            const { feathernest_settings: nestSettings, ...createForm } = formData;
             await axios.put('/api/admin/databases', {
-                ...formData,
+                ...createForm,
+                ...(isNestForm ? { feathernest_settings: nestSettings } : {}),
                 node_id: payloadNodeId,
                 web_node_id: webNodeId ? Number(webNodeId) : null,
             });
@@ -295,7 +333,9 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                 database_port: 3306,
                 database_username: '',
                 database_password: '',
+                feathernest_settings: defaultFeatherNestSettings(),
             });
+            markHostFormClean();
             setRefreshKey((prev) => prev + 1);
         } catch (error) {
             console.error('Error creating database:', error);
@@ -315,9 +355,10 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
         }
         setIsSubmitting(true);
         try {
-            const { database_password: pwd, ...restForm } = formData;
+            const { database_password: pwd, feathernest_settings: nestSettings, ...restForm } = formData;
             const patchBody: Record<string, unknown> = {
                 ...restForm,
+                ...(isNestForm ? { feathernest_settings: nestSettings } : {}),
                 node_id: payloadNodeId,
                 web_node_id: webNodeId ? Number(webNodeId) : null,
             };
@@ -386,6 +427,8 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                 return 3306;
             case 'postgresql':
                 return 5432;
+            case FEATHERNEST_TYPE:
+                return FEATHERNEST_DEFAULT_PORT;
             default:
                 return 3306;
         }
@@ -400,9 +443,13 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                 title={
                     nodeId && node
                         ? t('admin.node_databases.viewAndManage_node', { node: node.name })
-                        : t('admin.node_databases.title')
+                        : webScope
+                          ? t('admin.node_databases.web.title')
+                          : t('admin.node_databases.title')
                 }
-                description={t('admin.node_databases.description')}
+                description={
+                    webScope ? t('admin.node_databases.web.description') : t('admin.node_databases.description')
+                }
                 icon={DatabaseIcon}
                 actions={
                     <Button onClick={() => setCreateOpen(true)}>
@@ -414,48 +461,24 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
 
             <WidgetRenderer widgets={getWidgets(slug, 'after-header')} context={widgetContext} />
 
-            <div className='bg-card/40 flex flex-col items-center gap-4 rounded-2xl p-4 shadow-sm backdrop-blur-md sm:flex-row'>
-                <div className='group relative w-full flex-1'>
-                    <Search className='text-muted-foreground group-focus-within:text-primary absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 transition-colors' />
-                    <Input
-                        placeholder={t('admin.node_databases.search_placeholder')}
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        className='h-11 w-full pl-10'
-                    />
-                </div>
-            </div>
+            <AdminListToolbar
+                searchPlaceholder={t('admin.node_databases.search_placeholder')}
+                searchValue={searchQuery}
+                onSearchChange={(value) => setSearchQuery(value)}
+            />
 
             {pagination.totalPages > 1 && !loading && (
-                <div className='border-border bg-card/50 flex items-center justify-between gap-4 rounded-xl border px-4 py-3'>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.hasPrev}
-                        onClick={() => setPagination((p) => ({ ...p, page: p.page - 1 }))}
-                        className='gap-1.5'
-                    >
-                        <ChevronLeft className='h-4 w-4' />
-                        {t('common.previous')}
-                    </Button>
-                    <span className='text-sm font-medium'>
-                        {pagination.page} / {pagination.totalPages}
-                    </span>
-                    <Button
-                        variant='outline'
-                        size='sm'
-                        disabled={!pagination.hasNext}
-                        onClick={() => setPagination((p) => ({ ...p, page: p.page + 1 }))}
-                        className='gap-1.5'
-                    >
-                        {t('common.next')}
-                        <ChevronRight className='h-4 w-4' />
-                    </Button>
-                </div>
+                <ListPagination
+                    page={pagination.page}
+                    totalPages={pagination.totalPages}
+                    onPageChange={(nextPage) => setPagination((p) => ({ ...p, page: nextPage }))}
+                />
             )}
 
             {loading ? (
                 <TableSkeleton count={5} />
+            ) : loadError && databases.length === 0 ? (
+                <ErrorState message={loadError} onRetry={() => void fetchDatabases()} />
             ) : databases.length === 0 ? (
                 <EmptyState
                     icon={DatabaseIcon}
@@ -464,7 +487,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                     action={<Button onClick={() => setCreateOpen(true)}>{t('admin.node_databases.create')}</Button>}
                 />
             ) : (
-                <div className='grid grid-cols-1 gap-4'>
+                <ResourceTable>
                     <WidgetRenderer widgets={getWidgets(slug, 'before-list')} context={widgetContext} />
                     {databases.map((db) => (
                         <ResourceCard
@@ -473,7 +496,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                             subtitle={
                                 <div className='flex items-center gap-2 text-xs'>
                                     <Calendar className='h-3 w-3' />
-                                    {new Date(db.created_at).toLocaleDateString()}
+                                    {formatApiDate(db.created_at)}
                                 </div>
                             }
                             icon={DatabaseIcon}
@@ -481,7 +504,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                 {
                                     label:
                                         db.healthy === undefined
-                                            ? 'Unknown'
+                                            ? t('common.unknown')
                                             : db.healthy
                                               ? t('admin.node_databases.status.healthy')
                                               : t('admin.node_databases.status.unhealthy'),
@@ -489,18 +512,19 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                         db.healthy === undefined
                                             ? 'bg-muted text-muted-foreground'
                                             : db.healthy
-                                              ? 'bg-green-500/10 text-green-500 border-green-500/20'
-                                              : 'bg-red-500/10 text-red-500 border-red-500/20',
+                                              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-400'
+                                              : 'bg-red-500/10 border-red-500/25 text-red-700 dark:text-red-400',
                                 },
                                 {
                                     label: db.database_type.toUpperCase(),
-                                    className: 'bg-blue-500/10 text-blue-500 border-blue-500/20',
+                                    className: 'bg-sky-500/10 border-sky-500/25 text-sky-700 dark:text-sky-400',
                                 },
                                 ...(db.node_id == null
                                     ? [
                                           {
                                               label: t('admin.node_databases.status.all_nodes'),
-                                              className: 'bg-slate-500/10 text-slate-300 border-slate-500/25',
+                                              className:
+                                                  'bg-zinc-500/10 text-zinc-300 border-[var(--fp-surface-border)]',
                                           },
                                       ]
                                     : [
@@ -508,7 +532,8 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                               label: t('admin.node_databases.status.node_label', {
                                                   name: db.node_name || `#${db.node_id}`,
                                               }),
-                                              className: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25',
+                                              className:
+                                                  'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-400',
                                           },
                                       ]),
                             ]}
@@ -520,7 +545,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                     </div>
                                     <div className='flex items-center gap-2 truncate'>
                                         <Activity className='h-3 w-3 shrink-0 opacity-50' />
-                                        {db.database_username}
+                                        <Sensitive>{db.database_username}</Sensitive>
                                     </div>
                                 </div>
                             }
@@ -530,11 +555,12 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                         size='sm'
                                         variant='ghost'
                                         onClick={() => handleHealthCheck(db)}
-                                        title='Check Health'
+                                        title={t('ui.admin.databases.nodes.nodeDatabases.checkHealth')}
                                     >
                                         <Activity className='h-4 w-4' />
                                     </Button>
                                     <Button
+                                        aria-label={t('common.view')}
                                         size='sm'
                                         variant='ghost'
                                         onClick={() => {
@@ -545,6 +571,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                         <Eye className='h-4 w-4' />
                                     </Button>
                                     <Button
+                                        aria-label={t('common.edit')}
                                         size='sm'
                                         variant='ghost'
                                         onClick={() => {
@@ -560,16 +587,19 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                                 database_port: db.database_port,
                                                 database_username: db.database_username,
                                                 database_password: '',
+                                                feathernest_settings: parseFeatherNestSettings(db.feathernest_settings),
                                             });
+                                            markHostFormClean();
                                             setEditOpen(true);
                                         }}
                                     >
                                         <Pencil className='h-4 w-4' />
                                     </Button>
                                     <Button
+                                        aria-label={t('common.delete')}
                                         size='sm'
                                         variant='ghost'
-                                        className='text-destructive hover:text-destructive hover:bg-destructive/10'
+                                        className='hover:text-destructive hover:bg-destructive/10'
                                         onClick={() => handleDelete(db)}
                                     >
                                         <Trash2 className='h-4 w-4' />
@@ -578,12 +608,13 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                             }
                         />
                     ))}
-                </div>
+                </ResourceTable>
             )}
 
             {pagination.totalPages > 1 && (
                 <div className='mt-8 flex items-center justify-center gap-2'>
                     <Button
+                        aria-label={t('common.previousPage')}
                         variant='outline'
                         size='icon'
                         disabled={!pagination.hasPrev}
@@ -595,6 +626,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                         {pagination.page} / {pagination.totalPages}
                     </span>
                     <Button
+                        aria-label={t('common.nextPage')}
                         variant='outline'
                         size='icon'
                         disabled={!pagination.hasNext}
@@ -606,16 +638,16 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
             )}
 
             <div className='pt-6'>
-                <PageCard title={t('admin.node_databases.help.about_databases.title')} icon={DatabaseIcon}>
+                <TipCard title={t('admin.node_databases.help.about_databases.title')} icon={DatabaseIcon}>
                     <p className='text-muted-foreground text-sm leading-relaxed'>
                         {t('admin.node_databases.help.about_databases.description')}
                     </p>
-                </PageCard>
+                </TipCard>
             </div>
 
             <WidgetRenderer widgets={getWidgets(slug, 'bottom-of-page')} context={widgetContext} />
 
-            <Sheet open={createOpen} onOpenChange={setCreateOpen}>
+            <Sheet open={createOpen} onOpenChange={guardClose(setCreateOpen)}>
                 <div className='space-y-6'>
                     <SheetHeader>
                         <SheetTitle>{t('admin.node_databases.form.create_title')}</SheetTitle>
@@ -647,11 +679,22 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                 <option value='mysql'>MySQL</option>
                                 <option value='mariadb'>MariaDB</option>
                                 <option value='postgresql'>PostgreSQL</option>
+                                {!webScope && <option value={FEATHERNEST_TYPE}>FeatherNest</option>}
                             </Select>
+                            {isNestForm && (
+                                <p className='text-muted-foreground text-xs'>
+                                    {t('admin.node_databases.feathernest.type_help')}
+                                </p>
+                            )}
                         </div>
                         <div className='space-y-2'>
-                            <Label>{t('admin.node_databases.form.host')}</Label>
+                            <Label>
+                                {isNestForm
+                                    ? t('admin.node_databases.feathernest.api_host')
+                                    : t('admin.node_databases.form.host')}
+                            </Label>
                             <Input
+                                data-fp-sensitive=''
                                 value={formData.database_host}
                                 onChange={(e) => setFormData({ ...formData, database_host: e.target.value })}
                                 placeholder={t('admin.node_databases.form.host_placeholder')}
@@ -682,8 +725,13 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                             <p className='text-muted-foreground text-xs'>{t('admin.node_databases.form.port_help')}</p>
                         </div>
                         <div className='space-y-2'>
-                            <Label>{t('admin.node_databases.form.username')}</Label>
+                            <Label>
+                                {isNestForm
+                                    ? t('admin.node_databases.feathernest.token_id')
+                                    : t('admin.node_databases.form.username')}
+                            </Label>
                             <Input
+                                data-fp-sensitive=''
                                 value={formData.database_username}
                                 onChange={(e) => setFormData({ ...formData, database_username: e.target.value })}
                                 placeholder={t('admin.node_databases.form.username_placeholder')}
@@ -691,15 +739,26 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                             />
                         </div>
                         <div className='space-y-2'>
-                            <Label>{t('admin.node_databases.form.password')}</Label>
+                            <Label>
+                                {isNestForm
+                                    ? t('admin.node_databases.feathernest.token')
+                                    : t('admin.node_databases.form.password')}
+                            </Label>
                             <Input
                                 type='password'
+                                data-fp-sensitive=''
                                 value={formData.database_password}
                                 onChange={(e) => setFormData({ ...formData, database_password: e.target.value })}
                                 placeholder={t('admin.node_databases.form.password_placeholder')}
                                 required
                             />
                         </div>
+                        {isNestForm && (
+                            <FeatherNestHostFields
+                                value={formData.feathernest_settings}
+                                onChange={(next) => setFormData({ ...formData, feathernest_settings: next })}
+                            />
+                        )}
                         <div className='space-y-2'>
                             <Label>{t('admin.node_databases.form.node_assignment')}</Label>
                             <Select
@@ -747,9 +806,11 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                             )}
                         </div>
                         <div className='space-y-2'>
-                            <Label>Web node (optional)</Label>
+                            <Label>{t('ui.admin.databases.nodes.nodeDatabases.webNodeOptional')}</Label>
                             <Select value={webNodeId} onChange={(e) => setWebNodeId(e.target.value)}>
-                                <option value=''>All web nodes (global)</option>
+                                <option value=''>
+                                    {t('ui.admin.databases.nodes.nodeDatabases.allWebNodesGlobal')}
+                                </option>
                                 {webNodes.map((n) => (
                                     <option key={n.id} value={String(n.id)}>
                                         {n.name}
@@ -757,7 +818,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                 ))}
                             </Select>
                             <p className='text-muted-foreground text-xs'>
-                                Scope this host to a FeatherQuilld web node, or leave global.
+                                {t('ui.admin.databases.nodes.nodeDatabases.scopeThisHostToAFeatherQuilld')}
                             </p>
                         </div>
                         <SheetFooter>
@@ -769,7 +830,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                 </div>
             </Sheet>
 
-            <Sheet open={editOpen} onOpenChange={setEditOpen}>
+            <Sheet open={editOpen} onOpenChange={guardClose(setEditOpen)}>
                 <div className='space-y-6'>
                     <SheetHeader>
                         <SheetTitle>{t('admin.node_databases.form.edit_title')}</SheetTitle>
@@ -797,11 +858,17 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                     <option value='mysql'>MySQL</option>
                                     <option value='mariadb'>MariaDB</option>
                                     <option value='postgresql'>PostgreSQL</option>
+                                    {!webScope && <option value={FEATHERNEST_TYPE}>FeatherNest</option>}
                                 </Select>
                             </div>
                             <div className='space-y-2'>
-                                <Label>{t('admin.node_databases.form.host')}</Label>
+                                <Label>
+                                    {isNestForm
+                                        ? t('admin.node_databases.feathernest.api_host')
+                                        : t('admin.node_databases.form.host')}
+                                </Label>
                                 <Input
+                                    data-fp-sensitive=''
                                     value={formData.database_host}
                                     onChange={(e) => setFormData({ ...formData, database_host: e.target.value })}
                                     required
@@ -827,17 +894,27 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                 />
                             </div>
                             <div className='space-y-2'>
-                                <Label>{t('admin.node_databases.form.username')}</Label>
+                                <Label>
+                                    {isNestForm
+                                        ? t('admin.node_databases.feathernest.token_id')
+                                        : t('admin.node_databases.form.username')}
+                                </Label>
                                 <Input
+                                    data-fp-sensitive=''
                                     value={formData.database_username}
                                     onChange={(e) => setFormData({ ...formData, database_username: e.target.value })}
                                     required
                                 />
                             </div>
                             <div className='space-y-2'>
-                                <Label>{t('admin.node_databases.form.password')}</Label>
+                                <Label>
+                                    {isNestForm
+                                        ? t('admin.node_databases.feathernest.token')
+                                        : t('admin.node_databases.form.password')}
+                                </Label>
                                 <Input
                                     type='password'
+                                    data-fp-sensitive=''
                                     value={formData.database_password}
                                     onChange={(e) => setFormData({ ...formData, database_password: e.target.value })}
                                     placeholder={t('admin.node_databases.form.password_placeholder')}
@@ -847,6 +924,12 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                     {t('admin.node_databases.form.password_edit_hint')}
                                 </p>
                             </div>
+                            {isNestForm && (
+                                <FeatherNestHostFields
+                                    value={formData.feathernest_settings}
+                                    onChange={(next) => setFormData({ ...formData, feathernest_settings: next })}
+                                />
+                            )}
                             <div className='space-y-2'>
                                 <Label>{t('admin.node_databases.form.node_assignment')}</Label>
                                 <Select
@@ -894,9 +977,11 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                 )}
                             </div>
                             <div className='space-y-2'>
-                                <Label>Web node (optional)</Label>
+                                <Label>{t('ui.admin.databases.nodes.nodeDatabases.webNodeOptional')}</Label>
                                 <Select value={webNodeId} onChange={(e) => setWebNodeId(e.target.value)}>
-                                    <option value=''>All web nodes (global)</option>
+                                    <option value=''>
+                                        {t('ui.admin.databases.nodes.nodeDatabases.allWebNodesGlobal')}
+                                    </option>
                                     {webNodes.map((n) => (
                                         <option key={n.id} value={String(n.id)}>
                                             {n.name}
@@ -904,7 +989,7 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                     ))}
                                 </Select>
                                 <p className='text-muted-foreground text-xs'>
-                                    Scope this host to a FeatherQuilld web node, or leave global.
+                                    {t('ui.admin.databases.nodes.nodeDatabases.scopeThisHostToAFeatherQuilld')}
                                 </p>
                             </div>
                             <SheetFooter>
@@ -926,28 +1011,28 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                         <div className='space-y-6 text-left'>
                             <div className='grid grid-cols-2 gap-4'>
                                 <div className='space-y-1'>
-                                    <Label className='text-muted-foreground text-xs uppercase'>
+                                    <Label className='text-muted-foreground text-xs'>
                                         {t('admin.node_databases.form.name')}
                                     </Label>
                                     <div className='font-medium'>{selectedDatabase.name}</div>
                                 </div>
                                 <div className='space-y-1'>
-                                    <Label className='text-muted-foreground text-xs uppercase'>
+                                    <Label className='text-muted-foreground text-xs'>
                                         {t('admin.node_databases.form.type')}
                                     </Label>
                                     <div className='font-medium'>{selectedDatabase.database_type.toUpperCase()}</div>
                                 </div>
                             </div>
                             <div className='space-y-1'>
-                                <Label className='text-muted-foreground text-xs uppercase'>
+                                <Label className='text-muted-foreground text-xs'>
                                     {t('admin.node_databases.form.host')}
                                 </Label>
                                 <div className='font-mono text-sm'>
-                                    {selectedDatabase.database_host}:{selectedDatabase.database_port}
+                                    <Sensitive>{`${selectedDatabase.database_host}:${selectedDatabase.database_port}`}</Sensitive>
                                 </div>
                             </div>
                             <div className='space-y-1'>
-                                <Label className='text-muted-foreground text-xs uppercase'>
+                                <Label className='text-muted-foreground text-xs'>
                                     {t('admin.node_databases.form.database_subdomain')}
                                 </Label>
                                 <div className='font-mono text-sm'>
@@ -955,13 +1040,18 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                                 </div>
                             </div>
                             <div className='space-y-1'>
-                                <Label className='text-muted-foreground text-xs uppercase'>
+                                <Label className='text-muted-foreground text-xs'>
                                     {t('admin.node_databases.form.username')}
                                 </Label>
-                                <div className='font-mono text-sm'>{selectedDatabase.database_username}</div>
+                                <div className='font-mono text-sm'>
+                                    <Sensitive>{selectedDatabase.database_username}</Sensitive>
+                                </div>
                             </div>
+                            {selectedDatabase.database_type === FEATHERNEST_TYPE && (
+                                <FeatherNestNodeStatus hostId={selectedDatabase.id} />
+                            )}
                             <div className='space-y-1'>
-                                <Label className='text-muted-foreground text-xs uppercase'>
+                                <Label className='text-muted-foreground text-xs'>
                                     {t('admin.node_databases.form.node_assignment')}
                                 </Label>
                                 <div className='text-sm'>
@@ -974,17 +1064,19 @@ export function NodeDatabases({ nodeId, slug = 'admin-databases-nodes' }: NodeDa
                             </div>
                             <div className='grid grid-cols-2 gap-4'>
                                 <div className='space-y-1'>
-                                    <Label className='text-muted-foreground text-xs uppercase'>
+                                    <Label className='text-muted-foreground text-xs'>
                                         {t('admin.node_databases.table.created')}
                                     </Label>
                                     <div className='text-muted-foreground text-sm'>
-                                        {new Date(selectedDatabase.created_at).toLocaleString()}
+                                        {formatApiDate(selectedDatabase.created_at, 'datetime')}
                                     </div>
                                 </div>
                                 <div className='space-y-1'>
-                                    <Label className='text-muted-foreground text-xs uppercase'>Updated</Label>
+                                    <Label className='text-muted-foreground text-xs'>
+                                        {t('ui.admin.databases.nodes.nodeDatabases.updated')}
+                                    </Label>
                                     <div className='text-muted-foreground text-sm'>
-                                        {new Date(selectedDatabase.updated_at).toLocaleString()}
+                                        {formatApiDate(selectedDatabase.updated_at, 'datetime')}
                                     </div>
                                 </div>
                             </div>

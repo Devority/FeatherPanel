@@ -21,11 +21,12 @@ import { Check, CircleX, LockKeyhole } from 'lucide-react';
 import { useSettings } from '@/contexts/SettingsContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { cn } from '@/lib/utils';
+import { useTranslation } from '@/contexts/TranslationContext';
 
 export function OAuthConsentShell({ children, className }: { children: ReactNode; className?: string }) {
     const { settings } = useSettings();
     const { theme } = useTheme();
-    const appName = settings?.app_name || 'FeatherPanel';
+    const appName = settings?.app_name || 'Panel';
     const logo =
         theme === 'dark'
             ? settings?.app_logo_dark || settings?.app_logo_white || '/assets/logo.png'
@@ -38,18 +39,10 @@ export function OAuthConsentShell({ children, className }: { children: ReactNode
                 className,
             )}
         >
-            <div
-                aria-hidden='true'
-                className='pointer-events-none absolute inset-0'
-                style={{
-                    background:
-                        'radial-gradient(ellipse at 50% 0%, hsl(var(--primary) / 0.18), transparent 58%), radial-gradient(ellipse at 100% 100%, hsl(var(--primary) / 0.08), transparent 48%)',
-                }}
-            />
             <div className='relative z-10 w-full max-w-xl'>
                 <header className='mb-6 flex items-center justify-between gap-4 px-1'>
                     <div className='flex min-w-0 items-center gap-3'>
-                        <div className='border-border/60 bg-card/90 relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border shadow-sm'>
+                        <div className='border-border/60 bg-card/90 relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border'>
                             <Image
                                 src={logo}
                                 alt={appName}
@@ -74,16 +67,7 @@ export function OAuthConsentShell({ children, className }: { children: ReactNode
 }
 
 function Panel({ children, className }: { children: ReactNode; className?: string }) {
-    return (
-        <section
-            className={cn(
-                'border-border/60 bg-card/90 rounded-2xl border p-5 shadow-2xl shadow-black/10 backdrop-blur-xl sm:p-7',
-                className,
-            )}
-        >
-            {children}
-        </section>
-    );
+    return <section className={cn('fp-surface rounded-lg border p-5 sm:p-7', className)}>{children}</section>;
 }
 
 export function OAuthConsentButton({
@@ -143,10 +127,11 @@ export function OAuthConsentCard({
     submitting?: boolean;
     footer?: ReactNode;
 }) {
+    const { t } = useTranslation();
     return (
         <Panel>
             <div className='flex items-start gap-4'>
-                <div className='border-border/60 bg-muted/40 flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-2xl border'>
+                <div className='border-border/60 bg-muted/40 flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-lg border'>
                     {appLogo ? (
                         <Image
                             src={appLogo}
@@ -167,15 +152,16 @@ export function OAuthConsentCard({
             </div>
 
             {signedInAs ? (
-                <div className='border-border/60 bg-background/40 text-muted-foreground mt-5 rounded-xl border px-3.5 py-3 text-sm'>
-                    Signed in as <span className='text-foreground font-medium'>{signedInAs}</span>
+                <div className='fp-surface-inset text-muted-foreground mt-5 rounded-lg border px-3.5 py-3 text-sm'>
+                    {t('ui.components.auth.oAuthConsentCard.signedInAs')}{' '}
+                    <span className='text-foreground font-medium'>{signedInAs}</span>
                 </div>
             ) : null}
 
             {permissions.length > 0 ? (
-                <div className='border-border/60 bg-background/35 mt-5 rounded-xl border p-4'>
-                    <p className='text-muted-foreground mb-3 text-xs font-semibold tracking-wide uppercase'>
-                        This app can
+                <div className='border-border/60 bg-background/35 mt-5 rounded-lg border p-4'>
+                    <p className='text-muted-foreground mb-3 text-xs font-medium'>
+                        {t('ui.components.auth.oAuthConsentCard.thisAppCan')}
                     </p>
                     <ul className='space-y-3'>
                         {permissions.map((item) => (

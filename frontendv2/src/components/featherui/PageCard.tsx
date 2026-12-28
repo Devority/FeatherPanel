@@ -29,38 +29,27 @@ interface PageCardProps {
     variant?: 'default' | 'danger' | 'warning';
     className?: string;
     action?: React.ReactNode;
+    /** Tighter padding and header for dense pages. */
+    compact?: boolean;
 }
 
 const variantStyles = {
+    // Icons sit next to the title without a tile; colour only marks danger cards and warning icons.
     default: {
-        bg: 'bg-card/50',
-        border: 'border-border/50',
-        iconBg: 'bg-primary/5',
-        iconBorder: 'border-primary/20',
-        iconColor: 'text-primary',
-        glow: 'bg-primary/5',
-        hoverBorder: 'group-hover:bg-primary/10',
+        surface: '',
+        iconColor: 'text-muted-foreground',
         title: '',
     },
     danger: {
-        bg: 'bg-red-500/5',
-        border: 'border-red-500/10 hover:border-red-500/30',
-        iconBg: 'bg-red-500/10',
-        iconBorder: 'border-red-500/20',
-        iconColor: 'text-red-500',
-        glow: 'bg-red-500/5',
-        hoverBorder: 'group-hover:opacity-100',
-        title: 'text-red-500',
+        surface: 'border-red-500/30',
+        iconColor: 'text-red-600 dark:text-red-400',
+        title: 'text-red-600 dark:text-red-400',
     },
+    // Warnings stay neutral; only the icon carries the colour.
     warning: {
-        bg: 'bg-orange-500/5',
-        border: 'border-orange-500/10 hover:border-orange-500/30',
-        iconBg: 'bg-orange-500/10',
-        iconBorder: 'border-orange-500/20',
-        iconColor: 'text-orange-500',
-        glow: 'bg-orange-500/5',
-        hoverBorder: 'group-hover:opacity-100',
-        title: 'text-orange-500',
+        surface: '',
+        iconColor: 'text-amber-600 dark:text-amber-400',
+        title: '',
     },
 };
 
@@ -75,54 +64,61 @@ export function PageCard({
     variant = 'default',
     className,
     action,
+    compact = false,
 }: PageCardProps) {
     const styles = variantStyles[variant];
+    // The title starts on the same vertical line as the content below it. A leading icon would add
+    // a second edge, so it only shows where it carries meaning: danger / warning cards and plugin logos.
+    const showIcon = Boolean(iconSrc) || (Boolean(Icon) && variant !== 'default');
+    // Untitled cards are plain containers: an empty header would leave a bare divider line on top.
+    const showHeader = Boolean(title || description || action);
 
     return (
         <div
             id={id}
             className={cn(
-                'group relative space-y-6 overflow-visible rounded-2xl border p-8 backdrop-blur-sm transition-all',
-                styles.bg,
-                styles.border,
+                'fp-surface relative overflow-visible rounded-lg border',
+                compact ? 'space-y-3 p-3 sm:p-4' : 'space-y-4 p-4 sm:p-5',
+                styles.surface,
                 className,
             )}
         >
-            <div className='border-border/10 relative z-10 flex min-w-0 items-start justify-between gap-4 border-b pb-6'>
-                <div className='flex min-w-0 flex-1 items-center gap-4'>
-                    {(Icon || iconSrc) && (
-                        <div
-                            className={cn(
-                                'flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border p-2',
-                                styles.iconBg,
-                                styles.iconBorder,
-                            )}
-                        >
-                            {iconSrc ? (
-                                // eslint-disable-next-line @next/next/no-img-element
-                                <img src={iconSrc} alt={title} className='h-full w-full object-contain' />
-                            ) : (
-                                Icon && <Icon className={cn('h-5 w-5', styles.iconColor)} />
+            {showHeader && (
+                <div
+                    className={cn(
+                        'relative flex min-w-0 flex-wrap items-start justify-between gap-3 border-b border-[var(--fp-surface-border)]',
+                        compact ? 'pb-2.5' : 'pb-3.5',
+                    )}
+                >
+                    <div className='flex min-w-48 flex-1 items-start gap-2.5'>
+                        {showIcon && (
+                            <div className='mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center overflow-hidden'>
+                                {iconSrc ? (
+                                    // eslint-disable-next-line @next/next/no-img-element
+                                    <img src={iconSrc} alt={title} className='h-full w-full object-contain' />
+                                ) : (
+                                    Icon && <Icon className={cn('h-4 w-4', styles.iconColor)} />
+                                )}
+                            </div>
+                        )}
+                        <div className='min-w-0 flex-1 space-y-0.5'>
+                            <h2 className={cn('text-sm leading-5 font-semibold', styles.title)} title={title}>
+                                <OverflowText>{title}</OverflowText>
+                            </h2>
+                            {description && (
+                                <p className='text-muted-foreground line-clamp-3 text-[13px] leading-snug break-words'>
+                                    {description}
+                                </p>
                             )}
                         </div>
-                    )}
-                    <div className='min-w-0 flex-1 space-y-0.5'>
-                        <h2 className={cn('text-lg font-semibold tracking-tight', styles.title)} title={title}>
-                            <OverflowText>{title}</OverflowText>
-                        </h2>
-                        {description && (
-                            <p className='text-muted-foreground line-clamp-3 text-xs leading-relaxed font-normal break-words'>
-                                {description}
-                            </p>
-                        )}
                     </div>
+                    {action && <div className='shrink-0'>{action}</div>}
                 </div>
-                {action && <div className='shrink-0'>{action}</div>}
-            </div>
+            )}
 
-            <div className='relative z-10'>{children}</div>
+            <div className='relative'>{children}</div>
 
-            {footer && <div className='border-border/10 relative z-10 border-t pt-4'>{footer}</div>}
+            {footer && <div className='relative border-t border-[var(--fp-surface-border)] pt-4'>{footer}</div>}
         </div>
     );
 }

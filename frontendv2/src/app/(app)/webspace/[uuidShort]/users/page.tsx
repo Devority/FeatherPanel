@@ -15,22 +15,31 @@ See the LICENSE file or <https://www.gnu.org/licenses/>.
 
 'use client';
 
+import { BlockedState } from '@/components/featherui/BlockedState';
+import { PageLoading } from '@/components/featherui/PageLoading';
+import { SubuserInviteManager } from '@/components/server/SubuserInviteManager';
+import { SubuserPresetPicker } from '@/components/server/SubuserPresetPicker';
+import { WEBSPACE_SUBUSER_PRESETS } from '@/lib/subuser-presets';
 import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import axios from 'axios';
 import { toast } from 'sonner';
-import { Plus, Trash2, Users, Mail, Loader2, RefreshCw, Shield } from 'lucide-react';
-import { PageHeader } from '@/components/featherui/PageHeader';
+import { Plus, Trash2, Users, Mail, RefreshCw, Shield } from 'lucide-react';
+import { ListPagination } from '@/components/featherui/ListPagination';
+import { useClientPagination } from '@/hooks/useClientPagination';
+import { WebSpacePageHeader as PageHeader } from '@/components/webspace/WebSpacePageHeader';
+import { WebSpacePageTips } from '@/components/webspace/WebSpacePageTips';
 import { Button } from '@/components/featherui/Button';
 import { Input } from '@/components/featherui/Input';
 import { EmptyState } from '@/components/featherui/EmptyState';
-import { ResourceCard } from '@/components/featherui/ResourceCard';
+import { ErrorState } from '@/components/featherui/ErrorState';
 import { Dialog, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { useWebSpacePermissions } from '@/hooks/useWebSpacePermissions';
 import { WebSpaceSubuserPermissions } from '@/lib/webspace-permissions';
 import { useTranslation } from '@/contexts/TranslationContext';
 import { WebSpacePageWidgets } from '@/components/webspace/WebSpacePageWidgets';
 import { getApiErrorMessage } from '@/lib/api-errors';
+import { Sensitive } from '@/components/common/Sensitive';
 
 interface SubuserRow {
     id: number;
@@ -47,7 +56,9 @@ export default function WebSpaceUsersPage() {
     const canUpdate = !permissionsLoading && hasPermission(WebSpaceSubuserPermissions['user.update']);
     const canCreate = !permissionsLoading && hasPermission(WebSpaceSubuserPermissions['user.create']);
     const canDelete = !permissionsLoading && hasPermission(WebSpaceSubuserPermissions['user.delete']);
+    const canRead = !permissionsLoading && hasPermission(WebSpaceSubuserPermissions['user.read']);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [subusers, setSubusers] = useState<SubuserRow[]>([]);
     const [email, setEmail] = useState('');
     const [busy, setBusy] = useState(false);
@@ -58,8 +69,13 @@ export default function WebSpaceUsersPage() {
     const [isAddOpen, setIsAddOpen] = useState(false);
 
     const load = useCallback(async () => {
+        if (!canRead) {
+            setLoading(false);
+            return;
+        }
         try {
             const { data } = await axios.get(`/api/user/webspaces/${uuidShort}/users`);
+            setLoadError(null);
             setSubusers((data.data?.subusers || []) as SubuserRow[]);
             const perms = (data.data?.permissions || []) as string[];
             setAllPermissions(perms);
@@ -69,15 +85,16 @@ export default function WebSpaceUsersPage() {
                     : ['file.read', 'file.read-content'].filter((p) => perms.includes(p) || perms.length === 0),
             );
         } catch (err) {
-            toast.error(getApiErrorMessage(err, t, 'webSpaces.users.loadFailed'));
+            setLoadError(getApiErrorMessage(err, t, 'webSpaces.users.loadFailed'));
         } finally {
             setLoading(false);
         }
-    }, [uuidShort, t]);
+    }, [uuidShort, t, canRead]);
 
     useEffect(() => {
+        if (permissionsLoading) return;
         void load();
-    }, [load]);
+    }, [load, permissionsLoading]);
 
     const addUser = async () => {
         if (!email.includes('@')) {
@@ -142,13 +159,13 @@ export default function WebSpaceUsersPage() {
         setEditPermissions((prev) => (prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]));
     };
 
+    const pageSubusers = useClientPagination(subusers);
     if (loading || permissionsLoading) {
-        return (
-            <div className='flex flex-col items-center justify-center py-24'>
-                <Loader2 className='text-primary h-12 w-12 animate-spin opacity-50' />
-                <p className='text-muted-foreground mt-4 font-medium'>{t('common.loading')}</p>
-            </div>
-        );
+        return <PageLoading />;
+    }
+
+    if (!canRead) {
+        return <BlockedState title={t('common.accessDenied')} description={t('common.noPermission')} />;
     }
 
     return (
@@ -158,81 +175,96 @@ export default function WebSpaceUsersPage() {
                     title={t('webSpaces.users.title')}
                     description={t('webSpaces.users.description')}
                     actions={
-                        <div className='flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3'>
+                        <div className='flex w-full items-center gap-2 sm:w-auto sm:gap-3'>
+                            {canCreate && <SubuserInviteManager uuidShort={uuidShort} kind='webspace' />}
                             {canCreate && subusers.length > 0 && (
                                 <Button onClick={() => setIsAddOpen(true)}>
-                                    <Plus className='mr-2 h-5 w-5' />
+                                    <Plus className='mr-2 h-4 w-4' />
                                     {t('webSpaces.users.add')}
                                 </Button>
                             )}
                             <Button variant='glass' onClick={() => void load()} aria-label={t('common.refresh')}>
-                                <RefreshCw className='h-5 w-5 sm:mr-2' />
+                                <RefreshCw className='h-4 w-4 sm:mr-2' />
                                 <span className='hidden sm:inline'>{t('common.refresh')}</span>
                             </Button>
                         </div>
                     }
                 />
+                <WebSpacePageTips page='users' />
 
-                {subusers.length === 0 ? (
+                {loadError && subusers.length === 0 ? (
+                    <ErrorState message={loadError} onRetry={() => void load()} />
+                ) : subusers.length === 0 ? (
                     <EmptyState
                         title={t('webSpaces.users.empty')}
                         description={t('webSpaces.users.description')}
                         icon={Users}
                         action={
                             canCreate ? (
-                                <Button
-                                    size='default'
-                                    onClick={() => setIsAddOpen(true)}
-                                    className='h-14 px-10 text-lg'
-                                >
-                                    <Plus className='mr-2 h-6 w-6' />
+                                <Button size='default' onClick={() => setIsAddOpen(true)}>
+                                    <Plus className='mr-2 h-4 w-4' />
                                     {t('webSpaces.users.add')}
                                 </Button>
                             ) : undefined
                         }
                     />
                 ) : (
-                    <div className='grid grid-cols-1 gap-4'>
-                        {subusers.map((su) => (
-                            <ResourceCard
-                                key={su.id}
-                                icon={Users}
-                                iconWrapperClassName='bg-primary/10 border-primary/20 text-primary'
-                                title={su.username || su.email || ''}
-                                description={
-                                    <div className='text-muted-foreground flex items-center gap-2 text-xs font-medium'>
-                                        <Mail className='h-3 w-3' />
-                                        <span>{su.email}</span>
+                    <>
+                        <div className='fp-surface divide-border/60 divide-y overflow-hidden rounded-lg border'>
+                            {pageSubusers.paged.map((su) => {
+                                const name = su.username || su.email || '';
+                                const perms = su.permissions || [];
+                                return (
+                                    <div
+                                        key={su.id}
+                                        className='flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:flex-nowrap'
+                                    >
+                                        <span className='bg-muted text-foreground flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-semibold uppercase'>
+                                            {name.charAt(0) || '?'}
+                                        </span>
+                                        <div className='min-w-0 flex-1'>
+                                            <p className='truncate text-sm font-medium'>{name}</p>
+                                            {su.username && su.email && (
+                                                <p className='text-muted-foreground truncate text-xs'>
+                                                    <Sensitive>{su.email}</Sensitive>
+                                                </p>
+                                            )}
+                                        </div>
+                                        <span className='text-muted-foreground hidden shrink-0 text-xs md:block'>
+                                            {t('webSpaces.users.permissionCount', { count: String(perms.length) })}
+                                        </span>
+                                        <div className='ml-auto flex shrink-0 items-center gap-1'>
+                                            {canUpdate && (
+                                                <Button variant='outline' size='sm' onClick={() => openEdit(su)}>
+                                                    <Shield className='mr-1.5 h-3.5 w-3.5' />
+                                                    {t('webSpaces.users.editPermissions')}
+                                                </Button>
+                                            )}
+                                            {canDelete && (
+                                                <Button
+                                                    aria-label={t('common.delete')}
+                                                    title={t('common.delete')}
+                                                    variant='ghost'
+                                                    size='icon'
+                                                    onClick={() => void removeUser(su.id)}
+                                                    className='hover:bg-destructive/10 hover:text-destructive h-8 w-8'
+                                                >
+                                                    <Trash2 className='h-4 w-4' />
+                                                </Button>
+                                            )}
+                                        </div>
                                     </div>
-                                }
-                                actions={
-                                    <div className='flex items-center gap-3'>
-                                        {canUpdate && (
-                                            <Button
-                                                variant='ghost'
-                                                size='sm'
-                                                onClick={() => openEdit(su)}
-                                                className='h-8 rounded-lg px-3 text-xs hover:bg-white/10'
-                                            >
-                                                <Shield className='mr-1.5 h-3.5 w-3.5' />
-                                                {t('webSpaces.users.editPermissions')}
-                                            </Button>
-                                        )}
-                                        {canDelete && (
-                                            <Button
-                                                variant='destructive'
-                                                size='sm'
-                                                onClick={() => void removeUser(su.id)}
-                                                className='h-8 w-8 p-0'
-                                            >
-                                                <Trash2 className='h-3.5 w-3.5' />
-                                            </Button>
-                                        )}
-                                    </div>
-                                }
-                            />
-                        ))}
-                    </div>
+                                );
+                            })}
+                        </div>
+                        <ListPagination
+                            page={pageSubusers.page}
+                            totalPages={pageSubusers.totalPages}
+                            totalItems={pageSubusers.totalItems}
+                            pageSize={pageSubusers.pageSize}
+                            onPageChange={pageSubusers.setPage}
+                        />
+                    </>
                 )}
 
                 <Dialog
@@ -246,15 +278,24 @@ export default function WebSpaceUsersPage() {
                     </DialogHeader>
                     <div className='space-y-4 py-4'>
                         <div className='relative'>
-                            <Mail className='text-muted-foreground absolute top-1/2 left-4 z-10 h-5 w-5 -translate-y-1/2' />
+                            <Mail className='text-muted-foreground absolute top-1/2 left-3 z-10 h-4 w-4 -translate-y-1/2' />
                             <Input
-                                className='h-14 pl-12'
+                                variant='surface'
+                                className='pl-9'
                                 placeholder={t('webSpaces.users.emailPlaceholder')}
                                 value={email}
                                 onChange={(e) => setEmail(e.target.value)}
                                 onKeyDown={(e) => e.key === 'Enter' && void addUser()}
                             />
                         </div>
+                        {allPermissions.length > 0 && (
+                            <SubuserPresetPicker
+                                available={allPermissions}
+                                onApply={setSelectedPermissions}
+                                presets={WEBSPACE_SUBUSER_PRESETS}
+                                i18nPrefix='webSpaces.users.presets'
+                            />
+                        )}
                         {allPermissions.length > 0 && (
                             <div className='flex max-h-60 flex-wrap gap-2 overflow-y-auto'>
                                 {allPermissions.map((perm) => (
@@ -290,7 +331,15 @@ export default function WebSpaceUsersPage() {
                     </DialogHeader>
                     {editUser && (
                         <div className='space-y-3 px-1'>
-                            <p className='text-sm'>{editUser.email || editUser.username}</p>
+                            <p className='text-sm'>
+                                {editUser.email ? <Sensitive>{editUser.email}</Sensitive> : editUser.username}
+                            </p>
+                            <SubuserPresetPicker
+                                available={allPermissions}
+                                onApply={setEditPermissions}
+                                presets={WEBSPACE_SUBUSER_PRESETS}
+                                i18nPrefix='webSpaces.users.presets'
+                            />
                             <div className='flex max-h-60 flex-wrap gap-2 overflow-y-auto'>
                                 {allPermissions.map((perm) => (
                                     <label
