@@ -391,10 +391,10 @@ class FeatherQuilldConfigBuilder
             if ($keyAlgorithm !== '') {
                 $sftp['key_algorithm'] = $keyAlgorithm;
             }
-        }
 
-        if ($disablePassword) {
-            $sftp['disable_password_auth'] = true;
+            // Always emit so toggling the node setting off propagates to the
+            // daemon's merged runtime config (deep-merge keeps stale true).
+            $sftp['disable_password_auth'] = $disablePassword;
         }
 
         return $sftp;
