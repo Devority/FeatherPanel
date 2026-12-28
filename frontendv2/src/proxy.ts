@@ -159,7 +159,14 @@ export async function proxy(request: NextRequest) {
 
     /* If the requested route is a public route (non-authenticated route) then we can pass the request onto further logic. */
     if (isPublicRoute) {
-        const response = NextResponse.next();
+        // Tell the RSC layout this page only renders anonymous chrome: it then ships a
+        // trimmed translation catalog instead of the whole ~1.4 MB bundle in every
+        // page payload (the client backfills the full catalog after hydration).
+        const requestHeaders = new Headers(request.headers);
+        if (isStaticPublicRoute(normalizedPath)) {
+            requestHeaders.set('x-feather-public-route', '1');
+        }
+        const response = NextResponse.next({ request: { headers: requestHeaders } });
 
         // For the public status page, conditionally control X-Frame-Options
         // to support iframe embedding when the admin has enabled it.
@@ -192,6 +199,6 @@ export async function proxy(request: NextRequest) {
 export const config = {
     /* Allow known asset/cdn paths and plugin static assets without auth gating. */
     matcher: [
-        '/((?!api|mcp|oauth|authorize|token|register|revoke|\\.well-known|_next/static|_next/image|favicon.ico|locales/|components/|addons/|attachments/).*)',
+        '/((?!api|mcp|oauth|authorize|token|register|revoke|\\.well-known|_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|locales/|components/|addons/|attachments/|pma/|webmail/).*)',
     ],
 };

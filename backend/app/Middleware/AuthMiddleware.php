@@ -46,7 +46,7 @@ class AuthMiddleware implements MiddlewareInterface
         if (isset($_COOKIE['remember_token'])) {
             $userInfo = User::getUserByRememberToken($_COOKIE['remember_token']);
             if ($userInfo == null) {
-                return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 400, []);
+                return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 401, []);
             }
             if ($userInfo['banned'] == 'true') {
                 return ApiResponse::error('User is banned', 'USER_BANNED');
@@ -222,7 +222,7 @@ class AuthMiddleware implements MiddlewareInterface
                     // Bookkeeping must never block the request.
                 }
             } else {
-                return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 400, []);
+                return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 401, []);
             }
         }
 

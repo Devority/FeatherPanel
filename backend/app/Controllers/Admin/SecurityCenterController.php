@@ -17,11 +17,13 @@
 
 namespace App\Controllers\Admin;
 
+use App\App;
 use App\Chat\Activity;
 use App\Helpers\ApiResponse;
 use App\Helpers\IpAddressMatcher;
 use App\Middleware\AuthMiddleware;
 use App\CloudFlare\CloudFlareRealIP;
+use App\Config\ConfigInterface;
 use App\Services\Security\SecurityPolicy;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -40,7 +42,52 @@ class SecurityCenterController
                 'users' => (int) ($stats['users'] ?? 0),
                 'with_2fa' => (int) ($stats['with_2fa'] ?? 0),
             ],
+            'posture' => $this->postureWarnings(),
         ], 'Security policy loaded');
+    }
+
+    /**
+     * Configuration-level warnings an admin should act on. The audit-driven one is
+     * REGISTRATION_UNPROTECTED: public sign-up without CAPTCHA and without e-mail
+     * verification invites bulk account creation (upstream auto-logs users in when
+     * verification is off).
+     *
+     * @return array<int, array{code: string, severity: string, message: string}>
+     */
+    private function postureWarnings(): array
+    {
+        $config = App::getInstance(true)->getConfig();
+        $truthy = fn (string $key): bool => strtolower(trim((string) ($config->getSetting($key, 'false') ?? 'false'))) === 'true';
+
+        $registration = $truthy(ConfigInterface::REGISTRATION_ENABLED);
+        $captcha = $truthy(ConfigInterface::TURNSTILE_ENABLED);
+        $smtp = $truthy(ConfigInterface::SMTP_ENABLED);
+        $emailVerification = $truthy(ConfigInterface::REGISTRATION_REQUIRE_EMAIL_VERIFICATION);
+
+        $warnings = [];
+        if ($registration && !$captcha && !$emailVerification) {
+            $warnings[] = [
+                'code' => 'REGISTRATION_UNPROTECTED',
+                'severity' => 'high',
+                'message' => 'Registration is enabled without CAPTCHA and without e-mail verification. New accounts are logged in automatically, which allows bulk account abuse. Enable Turnstile and/or require e-mail verification (needs SMTP).',
+            ];
+        }
+        if ($registration && $emailVerification && !$smtp) {
+            $warnings[] = [
+                'code' => 'EMAIL_VERIFICATION_WITHOUT_SMTP',
+                'severity' => 'medium',
+                'message' => 'E-mail verification is required but SMTP is disabled, so verification e-mails cannot be delivered.',
+            ];
+        }
+        if ($registration && !$captcha && $emailVerification) {
+            $warnings[] = [
+                'code' => 'REGISTRATION_NO_CAPTCHA',
+                'severity' => 'low',
+                'message' => 'Registration has e-mail verification but no CAPTCHA. Consider enabling Turnstile to slow automated sign-ups.',
+            ];
+        }
+
+        return $warnings;
     }
 
     public function update(Request $request): Response

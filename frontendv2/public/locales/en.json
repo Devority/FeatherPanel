@@ -444,6 +444,7 @@
             "ALREADY_REVIEWED": "You already reviewed this product",
             "AMOUNT_TOO_LOW": "Plan amount is too low for card payments",
             "API_CLIENT_CREATION_FAILED": "Couldn't create API client",
+            "API_CLIENT_CONFIG_FAILED": "API credentials could not be configured. Please try again.",
             "API_CLIENT_DELETION_FAILED": "Couldn't delete API client",
             "API_CLIENT_NOT_FOUND": "API client not found",
             "API_CLIENT_RETRIEVAL_FAILED": "API client created but failed to retrieve",

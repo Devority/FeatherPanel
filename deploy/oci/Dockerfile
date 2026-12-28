@@ -463,16 +463,31 @@ COPY <<'EOF' /etc/caddy/Caddyfile
 
     header X-Frame-Options "SAMEORIGIN"
     header X-Content-Type-Options "nosniff"
-    header X-XSS-Protection "1; mode=block"
     header Referrer-Policy "strict-origin-when-cross-origin"
+    header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
 
     @api path /api*
     handle @api {
         reverse_proxy 127.0.0.1:8080
     }
 
+    # phpMyAdmin signon bridge + phpMyAdmin itself. Restrict who can reach it with
+    # PMA_ALLOWED_IPS (space-separated IPs/CIDRs, default open for backwards compat).
+    # Set PMA_ALLOWED_IPS="127.0.0.1 ::1" to expose it only to localhost (i.e. disable
+    # it publicly). NOTE: remote_ip is the direct peer - behind another proxy/CDN you
+    # must configure trusted_proxies for this to see real client IPs.
     @pma path /pma*
     handle @pma {
+        @pma_blocked not remote_ip {$PMA_ALLOWED_IPS:0.0.0.0/0 ::/0}
+        respond @pma_blocked "Forbidden" 403
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    # Panel-managed Roundcube webmail SSO bridge (public/webmail). Without an
+    # installed module the backend falls back to a clean JSON 404 instead of an
+    # empty 500 from the frontend SPA.
+    @webmail path /webmail /webmail/*
+    handle @webmail {
         reverse_proxy 127.0.0.1:8080
     }
 
@@ -524,6 +539,10 @@ ENV PHP_MEMORY_LIMIT=512M \
     FRANKENPHP_MAX_WAIT_TIME=30s \
     FRANKENPHP_WORKER=true \
     FEATHERPANEL_WORKER_MAX_REQUESTS=1000
+
+# phpMyAdmin gate (see Caddyfile above): space-separated IPs/CIDRs allowed to reach
+# /pma/*. "0.0.0.0/0 ::/0" = public (backwards compatible); "127.0.0.1" = localhost only.
+ENV PMA_ALLOWED_IPS="0.0.0.0/0 ::/0"
 
 # MariaDB init
 COPY <<'EOF' /docker-entrypoint-initdb.d/init.sql

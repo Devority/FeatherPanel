@@ -68,23 +68,31 @@ class SettingsController
             }
         }
         $settings['app_version'] = str_replace('v', '', APP_VERSION);
+        // Public callers only get what the frontend needs to render. Runtime and build
+        // internals (PHP version, hostname, server software, kernel, channel, commit) are
+        // fingerprinting material, so they are revealed exclusively to requests that proved
+        // Mythic->panel credentials via PanelAccessSoftMiddleware.
         $core = [
             'version' => APP_VERSION,
-            'upstream' => APP_UPSTREAM,
-            'os' => PHP_OS,
-            'php_version' => PHP_VERSION,
-            'server_software' => $_SERVER['SERVER_SOFTWARE'] ?? 'Unknown',
-            'server_name' => $_SERVER['SERVER_NAME'] ?? 'Unknown',
-            'kernel' => SYSTEM_KERNEL_NAME,
-            'os_name' => SYSTEM_OS_NAME,
-            'hostname' => gethostname(),
             'telemetry' => UmamiTelemetry::configuration($appInstance->getConfig())['enabled'],
-            'startup' => number_format((microtime(true) - RequestContext::startTime()) * 1000, 2) . ' ms',
             'request_id' => RequestContext::id(),
-            'channel' => BuildInfo::channel(),
-            // Only development builds name their commit: a release is identified by its version.
-            'commit' => BuildInfo::isDevelopment() ? BuildInfo::commit() : null,
         ];
+        if ($request->attributes->get('feathercloud_mythic_authenticated') === true) {
+            $core += [
+                'upstream' => APP_UPSTREAM,
+                'os' => PHP_OS,
+                'php_version' => PHP_VERSION,
+                'server_software' => $_SERVER['SERVER_SOFTWARE'] ?? 'Unknown',
+                'server_name' => $_SERVER['SERVER_NAME'] ?? 'Unknown',
+                'kernel' => SYSTEM_KERNEL_NAME,
+                'os_name' => SYSTEM_OS_NAME,
+                'hostname' => gethostname(),
+                'startup' => number_format((microtime(true) - RequestContext::startTime()) * 1000, 2) . ' ms',
+                'channel' => BuildInfo::channel(),
+                // Only development builds name their commit: a release is identified by its version.
+                'commit' => BuildInfo::isDevelopment() ? BuildInfo::commit() : null,
+            ];
+        }
 
         return ApiResponse::success(['settings' => $settings, 'core' => $core], 'Providing settings', 200);
     }

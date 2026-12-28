@@ -58,22 +58,46 @@ const nextConfig: NextConfig = {
     // Enable standalone output for optimized Docker builds
     output: 'standalone',
 
+    // Do not advertise the framework in responses.
+    poweredByHeader: false,
+
     allowedDevOrigins: ['testingpanel.mythical.systems'],
 
     // Prevent caching of HTML so users always get fresh chunk references after deploys
     async headers() {
-        // Baseline response headers for panel pages. No script-src: plugins, custom JS and captcha
-        // providers load scripts from other hosts. The status page sets its own frame-ancestors (src/proxy.ts).
+        // Baseline response headers for panel pages. script-src stays permissive because
+        // plugins, admin custom_js and captcha providers load scripts from other hosts, and
+        // Next.js needs inline scripts for hydration. The status page sets its own
+        // frame-ancestors (src/proxy.ts).
         const pageHeaders = [
             {
                 key: 'Content-Security-Policy',
-                value: "frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
+                value: [
+                    "default-src 'self'",
+                    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https:",
+                    "style-src 'self' 'unsafe-inline' https:",
+                    "img-src 'self' data: blob: https: http:",
+                    "font-src 'self' data: https:",
+                    "connect-src 'self' https: http: wss: ws:",
+                    "media-src 'self' https:",
+                    "frame-src 'self' https:",
+                    "worker-src 'self' blob:",
+                    "manifest-src 'self'",
+                    "form-action 'self'",
+                    "frame-ancestors 'self'",
+                    "object-src 'none'",
+                    "base-uri 'self'",
+                ].join('; '),
             },
             { key: 'X-Content-Type-Options', value: 'nosniff' },
             { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+            {
+                key: 'Permissions-Policy',
+                value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=(), display-capture=()',
+            },
         ];
         const pageSource =
-            '/((?!_next/static)(?!_next/image)(?!api)(?!mcp)(?!attachments)(?!addons)(?!components)(?!pma)(?!status$)(?!status/).*)';
+            '/((?!_next/static)(?!_next/image)(?!api)(?!mcp)(?!attachments)(?!addons)(?!components)(?!pma)(?!webmail)(?!status$)(?!status/).*)';
 
         if (process.env.NODE_ENV === 'development') {
             return [
@@ -145,6 +169,10 @@ const nextConfig: NextConfig = {
             {
                 source: '/pma/:path*',
                 destination: 'http://localhost:8721/pma/:path*',
+            },
+            {
+                source: '/webmail/:path*',
+                destination: 'http://localhost:8721/webmail/:path*',
             },
             {
                 source: '/mcp',

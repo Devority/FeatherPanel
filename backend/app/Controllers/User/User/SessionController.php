@@ -391,8 +391,7 @@ class SessionController
                 description: 'Session information retrieved successfully',
                 content: new OA\JsonContent(ref: '#/components/schemas/SessionResponse')
             ),
-            new OA\Response(response: 400, description: 'Bad request - Invalid authentication token'),
-            new OA\Response(response: 401, description: 'Unauthorized - User not authenticated'),
+            new OA\Response(response: 401, description: 'Unauthorized - User not authenticated or invalid token'),
             new OA\Response(response: 500, description: 'Internal server error - Failed to retrieve session'),
         ]
     )]
@@ -401,7 +400,7 @@ class SessionController
         $app = App::getInstance(true);
         $user = AuthMiddleware::getCurrentUser($request);
         if ($user == null) {
-            return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 400, []);
+            return ApiResponse::error('You are not allowed to access this resource!', 'INVALID_ACCOUNT_TOKEN', 401, []);
         }
         // Same (request-memoised) lookup the permission checks below use.
         $permissions = PermissionHelper::effectiveNodesForUser($user);
